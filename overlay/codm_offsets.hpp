@@ -51,6 +51,12 @@ inline constexpr uint64_t kInfoUltSkillId           = 0x230ULL;
 inline constexpr uint64_t kInfoWildCardSkillId      = 0x234ULL;
 inline constexpr uint64_t kInfoSmallSkillId         = 0x280ULL;
 
+// Verified PlayerInfo skill getter RVAs (decoded read-only at runtime for BR ChipUltSkillID!)
+inline constexpr uint64_t kRvaGetUltSkillId         = 0xA0B712CULL;
+inline constexpr uint64_t kRvaGetChipUltSkillId     = 0xA0B72D4ULL;
+inline constexpr uint64_t kRvaGetWildCardSkillId    = 0xA0B72DCULL;
+inline constexpr uint64_t kRvaGetSmallUltSkillId    = 0xA0B9A18ULL;
+
 inline constexpr uint64_t kColliderBoxX             = 0x14ULL;
 inline constexpr uint64_t kColliderBoxY             = 0x18ULL;
 inline constexpr uint64_t kColliderBoxZ             = 0x1CULL;
