@@ -1,199 +1,226 @@
-import android.content.Context;
-import android.graphics.Color;
 import android.graphics.PixelFormat;
-import android.graphics.drawable.GradientDrawable;
-import android.os.Handler;
-import android.os.Looper;
-import android.view.Gravity;
-import android.view.MotionEvent;
+import android.os.Process;
 import android.view.Surface;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
-import android.view.View;
-import android.view.WindowManager;
-import android.widget.TextView;
+import android.view.SurfaceControl;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
-public class ByteOverlayHost {
-    private static native void nativeInit(String devPath);
-    private static native void nativeOnSurfaceCreated(Surface surface, int w, int h);
-    private static native void nativeOnSurfaceChanged(int w, int h);
-    private static native void nativeOnSurfaceDestroyed();
-    private static native void nativeOnTouch(int action, float x, float y);
-    private static native boolean nativeToggleMenu();
-    private static native boolean nativeShouldExit();
-    private static native void nativeShutdown();
+/**
+ * BYTE Stage 2.1 — Direct SurfaceControl Overlay Host (Zero WindowManager).
+ * Bypasses Android 14 QPR3 / Android 15+ IWindowManager.openSession() Unknown pid restriction
+ * by creating a top-most translucent SurfaceControl directly in SurfaceFlinger.
+ */
+public final class ByteOverlayHost {
+    private static native int nativeStart(String devPath, Surface surface, int width, int height, int rotation);
+    private static native void nativeSwapSurface(Surface surface, int width, int height, int rotation);
+    private static native void nativeStop();
+    private static native boolean nativeIsRunning();
 
-    private static WindowManager.LayoutParams makeOverlayParams(int type, int w, int h, int flags) {
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-            w, h, type, flags, PixelFormat.TRANSLUCENT);
-        lp.gravity = Gravity.TOP | Gravity.START;
-        lp.x = 0;
-        lp.y = 0;
-        return lp;
+    private static final class DisplayMetricsInfo {
+        int width = 2712;
+        int height = 1220;
+        int rotation = 1;
+        int layerStack = 0;
     }
 
-    private static WindowManager.LayoutParams addWithTypeFallback(WindowManager wm, View v, int w, int h, int flags) {
-        int[] types = new int[] {
-            2015, // TYPE_SECURE_SYSTEM_OVERLAY
-            2038, // TYPE_APPLICATION_OVERLAY
-            2006  // TYPE_SYSTEM_OVERLAY
-        };
-        RuntimeException last = null;
-        for (int t : types) {
+    private static DisplayMetricsInfo queryDisplayInfo(DisplayMetricsInfo fallback) {
+        DisplayMetricsInfo info = new DisplayMetricsInfo();
+        if (fallback != null) {
+            info.width = fallback.width;
+            info.height = fallback.height;
+            info.rotation = fallback.rotation;
+            info.layerStack = fallback.layerStack;
+        }
+        try {
+            Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Method getInst = dmgCls.getDeclaredMethod("getInstance");
+            Object dmg = getInst.invoke(null);
+            if (dmg != null) {
+                Method getInfo = dmgCls.getDeclaredMethod("getDisplayInfo", int.class);
+                Object di = getInfo.invoke(dmg, 0);
+                if (di != null) {
+                    Class<?> diCls = di.getClass();
+                    int lw = diCls.getField("logicalWidth").getInt(di);
+                    int lh = diCls.getField("logicalHeight").getInt(di);
+                    int rot = diCls.getField("rotation").getInt(di);
+                    int ls = 0;
+                    try {
+                        Field fLs = diCls.getField("layerStack");
+                        ls = fLs.getInt(di);
+                    } catch (Throwable ignored) {}
+                    if (lw > 100 && lh > 100) {
+                        info.width = lw;
+                        info.height = lh;
+                        info.rotation = rot & 3;
+                        info.layerStack = ls;
+                        return info;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // Fallback via `wm size` if DisplayManagerGlobal reflection ever fails
+        if (fallback == null) {
             try {
-                WindowManager.LayoutParams lp = makeOverlayParams(t, w, h, flags);
-                wm.addView(v, lp);
-                System.out.println("[OK] Overlay window attached with type=" + t);
-                return lp;
-            } catch (RuntimeException ex) {
-                last = ex;
+                java.lang.Process p = Runtime.getRuntime().exec(new String[]{"wm", "size"});
+                BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    int idx = line.lastIndexOf(':');
+                    if (idx >= 0) {
+                        String[] parts = line.substring(idx + 1).trim().split("x");
+                        if (parts.length == 2) {
+                            info.width = Integer.parseInt(parts[0].trim());
+                            info.height = Integer.parseInt(parts[1].trim());
+                            info.rotation = (info.width > info.height) ? 1 : 0;
+                        }
+                    }
+                }
+                br.close();
+            } catch (Throwable ignored) {}
+        }
+        return info;
+    }
+
+    private static SurfaceControl createSurfaceControl(int width, int height, int layerStack) throws Exception {
+        SurfaceControl sc = null;
+        Throwable lastErr = null;
+
+        // Attempt 1: Public SurfaceControl.Builder()
+        try {
+            SurfaceControl.Builder b = new SurfaceControl.Builder();
+            b.setName("byte_sc_overlay");
+            b.setBufferSize(width, height);
+            b.setFormat(PixelFormat.RGBA_8888);
+            b.setOpaque(false);
+            try {
+                Method mHidden = b.getClass().getDeclaredMethod("setHidden", boolean.class);
+                mHidden.setAccessible(true);
+                mHidden.invoke(b, false);
+            } catch (Throwable ignored) {}
+            sc = b.build();
+        } catch (Throwable t) {
+            lastErr = t;
+        }
+
+        // Attempt 2: Hidden SurfaceControl.Builder(SurfaceSession)
+        if (sc == null) {
+            try {
+                Class<?> ssCls = Class.forName("android.view.SurfaceSession");
+                Object session = ssCls.getDeclaredConstructor().newInstance();
+                Constructor<?> ctor = SurfaceControl.Builder.class.getDeclaredConstructor(ssCls);
+                ctor.setAccessible(true);
+                SurfaceControl.Builder b = (SurfaceControl.Builder) ctor.newInstance(session);
+                b.setName("byte_sc_overlay");
+                b.setBufferSize(width, height);
+                b.setFormat(PixelFormat.RGBA_8888);
+                b.setOpaque(false);
+                sc = b.build();
+            } catch (Throwable t) {
+                lastErr = t;
             }
         }
-        throw last != null ? last : new RuntimeException("Failed to attach overlay window");
+
+        if (sc == null) {
+            throw new IllegalStateException("Failed to create SurfaceControl: " + lastErr, lastErr);
+        }
+
+        SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+        tx.setLayer(sc, Integer.MAX_VALUE);
+        tx.setPosition(sc, 0.0f, 0.0f);
+        tx.setAlpha(sc, 1.0f);
+
+        // Bind to primary display layerStack & mark trusted overlay if methods exist
+        try {
+            Method mLs = SurfaceControl.Transaction.class.getDeclaredMethod(
+                "setLayerStack", SurfaceControl.class, int.class);
+            mLs.setAccessible(true);
+            mLs.invoke(tx, sc, layerStack);
+        } catch (Throwable ignored) {}
+
+        try {
+            Method mTrusted = SurfaceControl.Transaction.class.getDeclaredMethod(
+                "setTrustedOverlay", SurfaceControl.class, boolean.class);
+            mTrusted.setAccessible(true);
+            mTrusted.invoke(tx, sc, true);
+        } catch (Throwable ignored) {}
+
+        tx.show(sc);
+        tx.apply();
+        return sc;
+    }
+
+    private static void destroySurfaceControl(Surface surface, SurfaceControl sc) {
+        if (surface != null) {
+            try { surface.release(); } catch (Throwable ignored) {}
+        }
+        if (sc != null) {
+            try {
+                SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+                tx.remove(sc);
+                tx.apply();
+            } catch (Throwable ignored) {}
+            try { sc.release(); } catch (Throwable ignored) {}
+        }
     }
 
     public static void main(String[] args) {
-        String devPath = (args != null && args.length > 0 && args[0].length() > 0)
-            ? args[0] : "/dev/diag_ipc0";
-        String libPath = (args != null && args.length > 1 && args[1].length() > 0)
-            ? args[1] : "/data/local/tmp/libbyte_overlay.so";
+        final String devPath = (args.length > 0) ? args[0] : "/dev/diag_ipc0";
+        final String libPath = (args.length > 1) ? args[1] : "/data/local/tmp/libbyte_overlay.so";
 
+        System.out.println("[HOST] BYTE Stage 2.1 SurfaceControl Host starting (pid=" + Process.myPid() + ")");
         System.load(libPath);
-        Looper.prepareMainLooper();
+        System.out.println("[HOST] Loaded native library: " + libPath);
 
+        DisplayMetricsInfo cur = queryDisplayInfo(null);
+        System.out.println("[HOST] DisplayInfo: " + cur.width + "x" + cur.height
+            + " rot=" + cur.rotation + " layerStack=" + cur.layerStack);
+
+        SurfaceControl sc = null;
+        Surface surface = null;
         try {
-            Class<?> atCls = Class.forName("android.app.ActivityThread");
-            Method sysMain = atCls.getMethod("systemMain");
-            Object at = sysMain.invoke(null);
-            Method getCtx = atCls.getMethod("getSystemContext");
-            Context ctx = (Context) getCtx.invoke(at);
+            sc = createSurfaceControl(cur.width, cur.height, cur.layerStack);
+            surface = new Surface(sc);
+            System.out.println("[HOST] SurfaceControl active at z=MAX_INT (Zero WindowManager)");
 
-            final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
-            nativeInit(devPath);
+            int rc = nativeStart(devPath, surface, cur.width, cur.height, cur.rotation);
+            if (rc != 0) {
+                System.err.println("[HOST] nativeStart failed with rc=" + rc);
+                destroySurfaceControl(surface, sc);
+                return;
+            }
+            System.out.println("[HOST] Overlay running! Tap the floating violet BYTE pill on screen.");
 
-            final SurfaceView sv = new SurfaceView(ctx);
-            sv.setZOrderOnTop(true);
-            sv.getHolder().setFormat(PixelFormat.TRANSLUCENT);
-            sv.getHolder().addCallback(new SurfaceHolder.Callback() {
-                @Override
-                public void surfaceCreated(SurfaceHolder holder) {
-                    nativeOnSurfaceCreated(holder.getSurface(), sv.getWidth(), sv.getHeight());
-                }
-                @Override
-                public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                    nativeOnSurfaceChanged(width, height);
-                }
-                @Override
-                public void surfaceDestroyed(SurfaceHolder holder) {
-                    nativeOnSurfaceDestroyed();
-                }
-            });
-
-            final int baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
-
-            final WindowManager.LayoutParams svParams = addWithTypeFallback(
-                wm, sv,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                baseFlags
-            );
-
-            sv.setOnTouchListener(new View.OnTouchListener() {
-                @Override
-                public boolean onTouch(View v, MotionEvent ev) {
-                    int a = ev.getActionMasked();
-                    int code = 2;
-                    if (a == MotionEvent.ACTION_DOWN) code = 0;
-                    else if (a == MotionEvent.ACTION_UP) code = 1;
-                    else if (a == MotionEvent.ACTION_CANCEL) code = 3;
-                    nativeOnTouch(code, ev.getX(), ev.getY());
-                    return true;
-                }
-            });
-
-            final TextView pill = new TextView(ctx);
-            pill.setText("BYTE");
-            pill.setTextColor(Color.WHITE);
-            pill.setTextSize(12.0f);
-            pill.setGravity(Gravity.CENTER);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xD82A164A);
-            bg.setCornerRadius(40.0f);
-            bg.setStroke(3, 0xFF9B5CFF);
-            pill.setBackground(bg);
-
-            final WindowManager.LayoutParams pillParams = addWithTypeFallback(
-                wm, pill, 118, 62,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            );
-            pillParams.x = 24;
-            pillParams.y = 140;
-            wm.updateViewLayout(pill, pillParams);
-
-            pill.setOnTouchListener(new View.OnTouchListener() {
-                private int startX, startY;
-                private float touchX, touchY;
-                private boolean moved;
-
-                @Override
-                public boolean onTouch(View v, MotionEvent ev) {
-                    switch (ev.getActionMasked()) {
-                        case MotionEvent.ACTION_DOWN:
-                            startX = pillParams.x;
-                            startY = pillParams.y;
-                            touchX = ev.getRawX();
-                            touchY = ev.getRawY();
-                            moved = false;
-                            return true;
-                        case MotionEvent.ACTION_MOVE:
-                            float dx = ev.getRawX() - touchX;
-                            float dy = ev.getRawY() - touchY;
-                            if (Math.abs(dx) > 10.0f || Math.abs(dy) > 10.0f) moved = true;
-                            pillParams.x = startX + (int) dx;
-                            pillParams.y = startY + (int) dy;
-                            wm.updateViewLayout(pill, pillParams);
-                            return true;
-                        case MotionEvent.ACTION_UP:
-                            if (!moved) {
-                                boolean open = nativeToggleMenu();
-                                if (open) {
-                                    svParams.flags = baseFlags;
-                                } else {
-                                    svParams.flags = baseFlags | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                                }
-                                wm.updateViewLayout(sv, svParams);
-                            }
-                            return true;
-                    }
-                    return false;
-                }
-            });
-
-            final Handler handler = new Handler(Looper.getMainLooper());
-            handler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (nativeShouldExit()) {
-                        try { wm.removeView(pill); } catch (Throwable ignored) {}
-                        try { wm.removeView(sv); } catch (Throwable ignored) {}
-                        nativeShutdown();
-                        System.exit(0);
-                    } else {
-                        handler.postDelayed(this, 150);
+            while (nativeIsRunning()) {
+                Thread.sleep(250);
+                DisplayMetricsInfo next = queryDisplayInfo(cur);
+                if (next.width != cur.width || next.height != cur.height || next.rotation != cur.rotation) {
+                    System.out.println("[HOST] Orientation changed -> " + next.width + "x" + next.height
+                        + " rot=" + next.rotation);
+                    SurfaceControl oldSc = sc;
+                    Surface oldSurface = surface;
+                    try {
+                        SurfaceControl newSc = createSurfaceControl(next.width, next.height, next.layerStack);
+                        Surface newSurface = new Surface(newSc);
+                        nativeSwapSurface(newSurface, next.width, next.height, next.rotation);
+                        sc = newSc;
+                        surface = newSurface;
+                        cur = next;
+                        destroySurfaceControl(oldSurface, oldSc);
+                    } catch (Throwable t) {
+                        System.err.println("[HOST] Surface swap error: " + t);
                     }
                 }
-            }, 150);
-
-            System.out.println("[OK] BYTE Stage 2 External Luveun Overlay running! Tap the BYTE pill to toggle menu.");
-            Looper.loop();
+            }
         } catch (Throwable t) {
             t.printStackTrace();
-            nativeShutdown();
-            System.exit(1);
+        } finally {
+            try { nativeStop(); } catch (Throwable ignored) {}
+            destroySurfaceControl(surface, sc);
+            System.out.println("[HOST] Exited cleanly.");
         }
     }
 }
