@@ -1,4 +1,4 @@
-// Stage 2.10 - Pure-External LUV/EUN StudioUI (External Soft Aimlock + Live BR Skill Mapper & Probe)
+// Stage 2.11 - Pure-External LUV/EUN StudioUI (Write-Verified Soft Aimlock + 96-Insn ARM64 Decoder + Live BR Skill Map)
 // 100% Read-Only by Default (Zero .so injection, zero .text hooks)
 // Hardware-verified on Redmi Turbo 3 (Snapdragon 8s Gen 3, GKI 6.1 kcfi=1, byte_mem.ko v3.2)
 
@@ -49,7 +49,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr int kMaxSkeletonSegs = 16;
-static constexpr int kConfigVersion = 30;
+static constexpr int kConfigVersion = 31;
 static constexpr const char* kSkillMapPath = "/data/local/tmp/byte_skills.ini";
 static constexpr const char* kProbeOutPath = "/data/local/tmp/byte_probe.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.sys_cfg.dat";
@@ -144,14 +144,14 @@ struct OverlayConfig {
     bool esp_threat_warn = false;  // Close-range / behind-you directional threat banner
     float threat_dist_m = 25.0f;
 
-    // Stage 2.10 External Soft Aimlock (OFF by default -> 100% Read-Only until enabled!)
+    // Stage 2.11 Write-Verified External Soft Aimlock (OFF by default -> 100% Read-Only until enabled!)
     bool soft_aim_enabled = false;
     int soft_aim_trigger = 0;      // 0=Fire/ADS, 1=Fire Only, 2=ADS Only, 3=Always (In FOV)
     int soft_aim_bone = 0;         // 0=Head, 1=Neck, 2=Chest
-    float soft_aim_fov = 150.0f;   // px around crosshair
-    float soft_aim_smooth = 7.0f;  // Higher = softer / more human pull
-    float soft_aim_max_step = 2.8f;// Max degrees per 10ms tick (prevents snaps)
-    float soft_aim_max_dist = 140.0f;
+    float soft_aim_fov = 160.0f;   // px around crosshair
+    float soft_aim_smooth = 6.5f;  // Higher = softer / more human pull
+    float soft_aim_max_step = 3.2f;// Max degrees per 10ms tick (prevents snaps)
+    float soft_aim_max_dist = 150.0f;
     bool soft_aim_skip_bots = false;
     bool soft_aim_humanize = true;
 
@@ -201,6 +201,8 @@ struct WorldSnapshot {
     float cam_fwd_z = 1.0f;
     int32_t local_chip_skill = 0;
     int32_t local_ult_skill = 0;
+    int32_t local_wild_skill = 0;
+    int32_t local_small_skill = 0;
     bool has_cam_pos = false;
     byte_mem::Vec3 cam_pos{};
     bool has_local_pos = false;
@@ -211,6 +213,7 @@ struct WorldSnapshot {
     std::vector<std::string> udp_endpoints;
     std::string skill_decode_status;
     std::string aim_lock_status;
+    bool aim_is_writable = false;
     bool local_is_firing = false;
     bool local_is_aiming = false;
 };
@@ -289,24 +292,44 @@ struct EngineState {
         AIM_KIND_EULER_YP = 3    // Reversed {yaw, pitch} in degrees
     };
 
-    struct AimFieldTarget {
-        bool valid = false;
-        bool verified = false;
+    struct AimCand {
         bool on_ctrl = false;    // false = LocalPawn, true = LocalController
-        int hops = 0;
+        int hops = 1;            // 1 = base+off1, 2 = *(base+off1)+off2
         uint32_t off1 = 0;
         uint32_t off2 = 0;
         AimFieldKind kind = AIM_KIND_NONE;
-        bool yaw_360 = false;    // true if game stores yaw in [0, 360) instead of [-180, 180]
-        bool pitch_neg_up = true;// true for Unity YXZ (negative pitch = looking up)
+        bool yaw_360 = false;
+        bool pitch_neg_up = true;
+        bool from_setter = false;
+        bool rejected_ro = false; // Rejected because live +1.8 deg nudge didn't move ws.vp!
+        float last_delta_deg = 0.0f;
     };
 
-    struct ScanCand {
+    struct AimFieldTarget {
+        bool valid = false;
+        bool writable_verified = false;
         bool on_ctrl = false;
-        uint32_t off = 0;
+        int hops = 1;
+        uint32_t off1 = 0;
+        uint32_t off2 = 0;
         AimFieldKind kind = AIM_KIND_NONE;
         bool yaw_360 = false;
         bool pitch_neg_up = true;
+        float yaw_sign = 1.0f;   // +1 normal, -1 inverted if camera moved opposite to nudge
+    };
+
+    // Live write-verify nudge state machine (prevents locking read-only shadows like Pawn+0x3C0!)
+    struct WriteVerifyState {
+        bool testing = false;
+        size_t cand_idx = 0;
+        int ticks_left = 0;
+        uint64_t test_addr = 0;
+        uint8_t orig_bytes[16]{};
+        uint32_t orig_len = 0;
+        float base_cam_yaw = 0.0f;
+        float base_cam_pitch = 0.0f;
+        float nudged_yaw = 0.0f;
+        float nudged_pitch = 0.0f;
     };
 
     bool decoders_ready = false;
@@ -314,17 +337,22 @@ struct EngineState {
     FieldChain chain_ult_skill{};
     FieldChain chain_wild_skill{};
     FieldChain chain_small_skill{};
+    FieldChain chain_cur_weapon{};
     FieldChain chain_is_aiming{};
     FieldChain chain_is_firing{};
-    AimFieldTarget aim_field{};
-    std::string skill_decode_status = "waiting...";
-    std::string aim_decode_status = "waiting...";
 
-    // Two-pose live camera-angle correlation scanner (fallback if set_AimRotation is complex)
+    std::vector<AimCand> setter_cands;    // Directly decoded from Pawn::set_AimRotation
+    std::vector<AimCand> pose1_cands;     // Found at camera pose 1
+    std::vector<AimCand> verified_cands;  // Passed pose-2 match, ready for live write-verify
     bool scan_has_pose1 = false;
     float scan_pose1_pitch = 0.0f;
     float scan_pose1_yaw = 0.0f;
-    std::vector<ScanCand> scan_cands;
+    WriteVerifyState wv{};
+    AimFieldTarget aim_field{};
+
+    std::string skill_decode_status = "waiting...";
+    std::string aim_decode_status = "waiting...";
+
     std::atomic<bool> rescan_aim_req{false};
     std::atomic<bool> dump_probe_req{false};
 
@@ -363,7 +391,7 @@ struct EngineState {
     int phys_disp_w = 0;
     int phys_disp_h = 0;
 
-    // Stage 2.10 Locked Target (for Closest Lock HUD + Soft Aimlock)
+    // Stage 2.11 Locked Target (for Closest Lock HUD + Soft Aimlock)
     struct LockedTarget {
         bool valid = false;
         float sx = 0.0f;
@@ -614,6 +642,7 @@ static void LoadCustomSkillMap(bool show_toast = false) {
             if (id > 0 && !vs.empty()) {
                 exact[id] = vs;
                 if (id >= 100000000) family[id / 100] = vs;
+                else if (id >= 1500000 && id < 1600000) family[id] = vs;
                 ++loaded;
             }
         }
@@ -639,7 +668,7 @@ static std::string FormatOperatorSkillLabel(int32_t chip_id, int32_t ult_id,
     else if (small_id > 0 && small_id < 2000000000) id = small_id;
     if (id <= 0) return "";
 
-    // 1. Check live user/mapped dictionary (/data/local/tmp/byte_skills.ini) first (exact + family id/100)
+    // 1. Live dictionary (/data/local/tmp/byte_skills.ini) overrides everything (exact OR 7-digit family id/100)
     {
         std::lock_guard<std::mutex> lk(g_eng.skill_map_mtx);
         auto it = g_eng.custom_skill_exact.find(id);
@@ -650,55 +679,13 @@ static std::string FormatOperatorSkillLabel(int32_t chip_id, int32_t ult_id,
         }
     }
 
-    // 2. Built-in Garena CODM 9-digit BR Class / Skill families (1500XXX01 base & 1500XXX02 upgraded)
-    const int32_t fam = (id >= 150000000 && id < 160000000) ? (id / 100) : id;
-    switch (fam) {
-        case 1500001: case 1500010: return "SCOUT";
-        case 1500002: case 1500020: return "CLOWN";
-        case 1500003: case 1500030: return "MEDIC";
-        case 1500004: case 1500040: return "NINJA";
-        case 1500005: case 1500050: return "DEFEND";
-        case 1500006: case 1500060: return "MECHANIC";
-        case 1500007: case 1500070: return "AIRBORNE";
-        case 1500008: case 1500080: return "TRICKSTR";
-        case 1500009: case 1500090: return "TRAP";
-        case 1500011: case 1500100: return "POLTER";
-        case 1500012: case 1500110: return "SMOKE";
-        case 1500013: case 1500120: return "HACKER";
-        case 1500014: case 1500130: return "REFITTER";
-        case 1500015: case 1500140: return "DESPERAD";
-        case 1500016: case 1500150: return "SPOTTER";
-        case 1500017: case 1500160: return "REWIND";
-        case 1500018: case 1500170: return "PUMPED";
-        case 1500019: case 1500180: return "IGNITER";
-        case 1500021: case 1500190: return "RAVAGER";
-        case 1500022: case 1500200: return "SHOCK";
-        case 1500023: case 1500210: return "JETBOOST";
-        // Short numeric MP Operator IDs
-        case 1001: case 20001: return "PURIFIER";
-        case 1002: case 20002: return "WAR MACH";
-        case 1003: case 20003: return "DEATH M";
-        case 1004: case 20004: return "SHIELD";
-        case 1005: case 20005: return "TEMPEST";
-        case 1006: case 20006: return "SPARROW";
-        case 1007: case 20007: return "GRAV SPK";
-        case 1008: case 20008: return "HIVE";
-        case 1009: case 20009: return "ANNIHIL";
-        case 1010: case 20010: return "SHADOW";
-        case 1011: case 20011: return "EQUALIZ";
-        case 1012: case 20012: return "BALLISTA";
-        case 1013: case 20013: return "BULL CHG";
-        case 1014: case 20014: return "K9 UNIT";
-        case 1015: case 20015: return "KINETIC";
-        case 1016: case 20016: return "TAK-5";
-        case 1017: case 20017: return "CLAW";
-        case 1018: case 20018: return "REACTOR";
-        case 1019: case 20019: return "MISDRCT";
-        default: break;
-    }
-
     char buf[28];
-    std::snprintf(buf, sizeof(buf), "SK:%d", id);
+    if (id >= 150000000 && id < 160000000) {
+        // Show clean family#tier (e.g. "BR:039-L5" for 150003905) until mapped in byte_skills.ini
+        std::snprintf(buf, sizeof(buf), "BR:%03d", (id / 100) % 1000);
+    } else {
+        std::snprintf(buf, sizeof(buf), "SK:%d", id);
+    }
     return std::string(buf);
 }
 
@@ -1370,7 +1357,7 @@ static void TouchThreadMain() {
 }
 
 // =========================================================================
-// Stage 2.10 Read-Only ARM64 Decoders + VP-Verified External Soft Aimlock
+// Stage 2.11 Deep 96-Insn ARM64 Decoders + Live Write-Verified Soft Aimlock
 // =========================================================================
 static inline float WrapAngle180(float deg) {
     float a = std::fmod(deg + 180.0f, 360.0f);
@@ -1412,6 +1399,49 @@ static inline void QuatToUnityFwd(const float q[4], float& fx, float& fy, float&
     fz = 1.0f - 2.0f * (x * x + y * y);
 }
 
+static EngineState::FieldChain DecodeIl2CppPtrGetter(const byte_mem::Client& cli,
+                                                     uint64_t unity_base, uint64_t rva) {
+    EngineState::FieldChain res{};
+    if (!unity_base || !rva) return res;
+    uint64_t pc = unity_base + rva;
+    for (int hop = 0; hop < 3; ++hop) {
+        uint32_t insns[32]{};
+        if (!cli.ReadRaw(pc, insns, sizeof(insns))) break;
+        if ((insns[0] & 0xFC000000u) == 0x14000000u) {
+            int32_t imm26 = static_cast<int32_t>(insns[0] & 0x03FFFFFFu);
+            if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
+            pc = static_cast<uint64_t>(static_cast<int64_t>(pc) + static_cast<int64_t>(imm26) * 4LL);
+            continue;
+        }
+        bool from_x0[32]{};
+        uint32_t ptr_off[32]{};
+        bool is_ptr[32]{};
+        from_x0[0] = true;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t insn = insns[i];
+            if (insn == 0xD65F03C0u) break;
+            if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
+                const uint32_t rd = insn & 31u, rm = (insn >> 16) & 31u;
+                if (rd < 31u && rm < 31u) { from_x0[rd] = from_x0[rm]; is_ptr[rd] = is_ptr[rm]; ptr_off[rd] = ptr_off[rm]; }
+                continue;
+            }
+            if ((insn & 0xFFC00000u) == 0xF9400000u) {
+                const uint32_t rt = insn & 31u, rn = (insn >> 5) & 31u;
+                const uint32_t off = ((insn >> 10) & 0xFFFu) * 8u;
+                if (rt < 31u && rn < 31u && from_x0[rn] && off >= 0x10u && off <= 0x2400u) {
+                    if (rt == 0u) {
+                        if (!is_ptr[rn]) { res.valid = true; res.hops = 1; res.off1 = off; return res; }
+                        else { res.valid = true; res.hops = 2; res.off1 = ptr_off[rn]; res.off2 = off; return res; }
+                    }
+                    if (!is_ptr[rn]) { from_x0[rt] = true; is_ptr[rt] = true; ptr_off[rt] = off; }
+                }
+            }
+        }
+        break;
+    }
+    return res;
+}
+
 static EngineState::FieldChain DecodeIl2CppScalarGetter(const byte_mem::Client& cli,
                                                         uint64_t unity_base, uint64_t rva,
                                                         bool is_bool, uint32_t fallback_off) {
@@ -1419,7 +1449,7 @@ static EngineState::FieldChain DecodeIl2CppScalarGetter(const byte_mem::Client& 
     if (unity_base != 0 && rva != 0) {
         uint64_t pc = unity_base + rva;
         for (int branch_hops = 0; branch_hops < 3; ++branch_hops) {
-            uint32_t insns[16]{};
+            uint32_t insns[48]{};
             if (!cli.ReadRaw(pc, insns, sizeof(insns))) break;
 
             if ((insns[0] & 0xFC000000u) == 0x14000000u) {
@@ -1435,9 +1465,26 @@ static EngineState::FieldChain DecodeIl2CppScalarGetter(const byte_mem::Client& 
             bool reg_is_ptr[32]{};
             reg_from_x0[0] = true;
 
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < 48; ++i) {
                 const uint32_t insn = insns[i];
                 if (insn == 0xD65F03C0u) break;
+
+                // Recognize BL Pawn::get_CurrentWeapon -> result in X0 is [this + m_CurrentWeapon]!
+                if ((insn & 0xFC000000u) == 0x94000000u) {
+                    int32_t imm26 = static_cast<int32_t>(insn & 0x03FFFFFFu);
+                    if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
+                    const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc + static_cast<uint64_t>(i) * 4ULL) + static_cast<int64_t>(imm26) * 4LL);
+                    // Clear caller-saved regs X0..X15
+                    for (int r = 0; r < 16; ++r) { reg_from_x0[r] = false; reg_is_ptr[r] = false; }
+                    if (target == unity_base + codm::kRvaPawnGetCurrentWeapon &&
+                        g_eng.chain_cur_weapon.valid && g_eng.chain_cur_weapon.hops == 1) {
+                        reg_from_x0[0] = true;
+                        reg_is_ptr[0]  = true;
+                        reg_ptr_off[0] = g_eng.chain_cur_weapon.off1;
+                        reg_add_off[0] = 0;
+                    }
+                    continue;
+                }
 
                 if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
                     const uint32_t rd = insn & 31u;
@@ -1480,14 +1527,14 @@ static EngineState::FieldChain DecodeIl2CppScalarGetter(const byte_mem::Client& 
                         const uint32_t rt = insn & 31u;
                         const uint32_t rn = (insn >> 5) & 31u;
                         const uint32_t off = (insn >> 10) & 0xFFFu;
-                        if (rt == 0u && rn < 31u && reg_from_x0[rn]) {
+                        if (rt < 16u && rn < 31u && reg_from_x0[rn]) {
                             if (!reg_is_ptr[rn]) {
                                 const uint32_t total = reg_add_off[rn] + off;
                                 if (total >= 0x10u && total <= 0x2800u) {
                                     res.valid = true; res.hops = 1; res.off1 = total;
                                     return res;
                                 }
-                            } else if (off <= 0x1800u) {
+                            } else if (off >= 0x10u && off <= 0x1800u) {
                                 res.valid = true; res.hops = 2; res.off1 = reg_ptr_off[rn]; res.off2 = off;
                                 return res;
                             }
@@ -1559,14 +1606,23 @@ static bool ReadBoolChain(const byte_mem::Client& cli, uint64_t obj, const Engin
     return false;
 }
 
-static EngineState::AimFieldTarget DecodeAimRotationSetter(const byte_mem::Client& cli,
-                                                           uint64_t unity_base, uint64_t rva) {
-    EngineState::AimFieldTarget res{};
-    if (!unity_base || !rva) return res;
+// Deep 96-instruction ARM64 decoder for Pawn::set_AimRotation (scans past all 4 float.IsNaN checks!)
+static void DecodeAimRotationSetterCands(const byte_mem::Client& cli, uint64_t unity_base, uint64_t rva,
+                                         std::vector<EngineState::AimCand>& out_cands) {
+    out_cands.clear();
+    if (!unity_base || !rva) return;
+
+    auto add_unique = [&](const EngineState::AimCand& c) {
+        for (const auto& ex : out_cands) {
+            if (ex.on_ctrl == c.on_ctrl && ex.hops == c.hops && ex.off1 == c.off1 &&
+                ex.off2 == c.off2 && ex.kind == c.kind) return;
+        }
+        out_cands.push_back(c);
+    };
 
     uint64_t pc = unity_base + rva;
     for (int hop = 0; hop < 3; ++hop) {
-        uint32_t insns[32]{};
+        uint32_t insns[96]{};
         if (!cli.ReadRaw(pc, insns, sizeof(insns))) break;
 
         if ((insns[0] & 0xFC000000u) == 0x14000000u) {
@@ -1582,15 +1638,16 @@ static EngineState::AimFieldTarget DecodeAimRotationSetter(const byte_mem::Clien
         uint32_t reg_add_off[32]{};
         reg_from_x0[0] = true;
 
-        int scalar_store_cnt = 0;
-        uint32_t first_store_off = 0;
-        bool first_store_is_ptr = false;
-        uint32_t first_store_ptr_off = 0;
-
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < 96; ++i) {
             const uint32_t insn = insns[i];
-            if (insn == 0xD65F03C0u) break;
+            if (insn == 0xD65F03C0u) break; // RET
 
+            // BL: clear caller-saved X0..X15, keep callee-saved X19..X28 (where X19 holds `this`!)
+            if ((insn & 0xFC000000u) == 0x94000000u) {
+                for (int r = 0; r < 16; ++r) { reg_from_x0[r] = false; reg_is_ptr[r] = false; }
+                continue;
+            }
+            // MOV Xd, Xn
             if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
                 const uint32_t rd = insn & 31u, rm = (insn >> 16) & 31u;
                 if (rd < 31u && rm < 31u) {
@@ -1601,6 +1658,7 @@ static EngineState::AimFieldTarget DecodeAimRotationSetter(const byte_mem::Clien
                 }
                 continue;
             }
+            // ADD Xd, Xn, #imm12
             if ((insn & 0xFFC00000u) == 0x91000000u) {
                 const uint32_t rd = insn & 31u, rn = (insn >> 5) & 31u;
                 const uint32_t imm12 = (insn >> 10) & 0xFFFu;
@@ -1611,6 +1669,7 @@ static EngineState::AimFieldTarget DecodeAimRotationSetter(const byte_mem::Clien
                 }
                 continue;
             }
+            // LDR Xt, [Xn, #uimm12*8]
             if ((insn & 0xFFC00000u) == 0xF9400000u) {
                 const uint32_t rt = insn & 31u, rn = (insn >> 5) & 31u;
                 const uint32_t off = ((insn >> 10) & 0xFFFu) * 8u;
@@ -1623,98 +1682,88 @@ static EngineState::AimFieldTarget DecodeAimRotationSetter(const byte_mem::Clien
                 }
                 continue;
             }
+            // STR Qt, [Xn, #uimm12*16] (0x3D800000)
             if ((insn & 0xFFC00000u) == 0x3D800000u) {
                 const uint32_t rn = (insn >> 5) & 31u;
                 const uint32_t off = ((insn >> 10) & 0xFFFu) * 16u;
                 if (rn < 31u && reg_from_x0[rn]) {
-                    res.valid = true;
-                    res.kind = EngineState::AIM_KIND_QUAT;
-                    if (!reg_is_ptr[rn]) { res.hops = 1; res.off1 = reg_add_off[rn] + off; }
-                    else { res.hops = 2; res.off1 = reg_ptr_off[rn]; res.off2 = off; }
-                    return res;
+                    EngineState::AimCand c{};
+                    c.kind = EngineState::AIM_KIND_QUAT;
+                    c.from_setter = true;
+                    if (!reg_is_ptr[rn]) { c.hops = 1; c.off1 = reg_add_off[rn] + off; }
+                    else { c.hops = 2; c.off1 = reg_ptr_off[rn]; c.off2 = off; }
+                    if (c.off1 >= 0x10u && c.off1 <= 0x2400u) add_unique(c);
                 }
+                continue;
             }
+            // STP Dt1, Dt2, [Xn, #simm7*8] (0x6D000000)
             if ((insn & 0xFFC00000u) == 0x6D000000u) {
                 const uint32_t rn = (insn >> 5) & 31u;
                 int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
                 if (imm7 & 0x40) imm7 |= ~0x7F;
                 const int32_t off = imm7 * 8;
                 if (rn < 31u && reg_from_x0[rn] && off >= 0) {
-                    res.valid = true;
-                    res.kind = EngineState::AIM_KIND_QUAT;
-                    if (!reg_is_ptr[rn]) { res.hops = 1; res.off1 = reg_add_off[rn] + static_cast<uint32_t>(off); }
-                    else { res.hops = 2; res.off1 = reg_ptr_off[rn]; res.off2 = static_cast<uint32_t>(off); }
-                    return res;
+                    EngineState::AimCand c{};
+                    c.kind = EngineState::AIM_KIND_QUAT;
+                    c.from_setter = true;
+                    if (!reg_is_ptr[rn]) { c.hops = 1; c.off1 = reg_add_off[rn] + static_cast<uint32_t>(off); }
+                    else { c.hops = 2; c.off1 = reg_ptr_off[rn]; c.off2 = static_cast<uint32_t>(off); }
+                    if (c.off1 >= 0x10u && c.off1 <= 0x2400u) add_unique(c);
                 }
+                continue;
             }
-            if ((insn & 0xFFC00000u) == 0xFD000000u || (insn & 0xFFC00000u) == 0xBD000000u) {
-                const bool is_d = ((insn & 0xFFC00000u) == 0xFD000000u);
+            // STP St1, St2, [Xn, #simm7*4] (0x2D000000) or STR St, [Xn, #uimm12*4] (0xBD000000)
+            if ((insn & 0xFFC00000u) == 0x2D000000u || (insn & 0xFFC00000u) == 0xBD000000u) {
+                const bool is_stp = ((insn & 0xFFC00000u) == 0x2D000000u);
                 const uint32_t rn = (insn >> 5) & 31u;
-                const uint32_t off = ((insn >> 10) & 0xFFFu) * (is_d ? 8u : 4u);
-                if (rn < 31u && reg_from_x0[rn]) {
-                    const uint32_t eff = reg_is_ptr[rn] ? off : (reg_add_off[rn] + off);
-                    if (eff >= 0x10u && eff <= 0x2400u) {
-                        if (scalar_store_cnt == 0) {
-                            first_store_off = eff;
-                            first_store_is_ptr = reg_is_ptr[rn];
-                            first_store_ptr_off = reg_ptr_off[rn];
-                        }
-                        scalar_store_cnt += is_d ? 2 : 1;
-                    }
+                int32_t off = 0;
+                if (is_stp) {
+                    int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
+                    if (imm7 & 0x40) imm7 |= ~0x7F;
+                    off = imm7 * 4;
+                } else {
+                    off = static_cast<int32_t>(((insn >> 10) & 0xFFFu) * 4u);
                 }
-            }
-            if ((insn & 0xFFC00000u) == 0x2D000000u) {
-                const uint32_t rn = (insn >> 5) & 31u;
-                int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
-                if (imm7 & 0x40) imm7 |= ~0x7F;
-                const int32_t off = imm7 * 4;
                 if (rn < 31u && reg_from_x0[rn] && off >= 0) {
-                    const uint32_t eff = reg_is_ptr[rn] ? static_cast<uint32_t>(off)
-                                                        : (reg_add_off[rn] + static_cast<uint32_t>(off));
-                    if (eff >= 0x10u && eff <= 0x2400u) {
-                        if (scalar_store_cnt == 0) {
-                            first_store_off = eff;
-                            first_store_is_ptr = reg_is_ptr[rn];
-                            first_store_ptr_off = reg_ptr_off[rn];
-                        }
-                        scalar_store_cnt += 2;
+                    const uint32_t uoff = static_cast<uint32_t>(off);
+                    EngineState::AimCand cq{};
+                    cq.kind = EngineState::AIM_KIND_QUAT;
+                    cq.from_setter = true;
+                    if (!reg_is_ptr[rn]) { cq.hops = 1; cq.off1 = reg_add_off[rn] + uoff; }
+                    else { cq.hops = 2; cq.off1 = reg_ptr_off[rn]; cq.off2 = uoff; }
+                    if (cq.off1 >= 0x10u && cq.off1 <= 0x2400u) {
+                        add_unique(cq);
+                        EngineState::AimCand ce = cq;
+                        ce.kind = EngineState::AIM_KIND_EULER_PY;
+                        add_unique(ce);
                     }
                 }
             }
-        }
-
-        if (scalar_store_cnt >= 2) {
-            res.valid = true;
-            res.kind = (scalar_store_cnt >= 4) ? EngineState::AIM_KIND_QUAT : EngineState::AIM_KIND_EULER_PY;
-            if (!first_store_is_ptr) { res.hops = 1; res.off1 = first_store_off; }
-            else { res.hops = 2; res.off1 = first_store_ptr_off; res.off2 = first_store_off; }
-            return res;
         }
         break;
     }
-    return res;
 }
 
-static uint64_t ResolveAimFieldAddress(const byte_mem::Client& cli, const EngineState::AimFieldTarget& af,
-                                       uint64_t local_pawn, uint64_t local_ctrl) {
-    if (!af.valid) return 0;
-    const uint64_t base = af.on_ctrl ? local_ctrl : local_pawn;
+static uint64_t ResolveCandAddr(const byte_mem::Client& cli, bool on_ctrl, int hops,
+                                uint32_t off1, uint32_t off2,
+                                uint64_t local_pawn, uint64_t local_ctrl) {
+    const uint64_t base = on_ctrl ? local_ctrl : local_pawn;
     if (!byte_mem::Client::IsLikelyUserPtr(base)) return 0;
-    if (af.hops == 1) return base + static_cast<uint64_t>(af.off1);
-    if (af.hops == 2) {
+    if (hops == 1) return base + static_cast<uint64_t>(off1);
+    if (hops == 2) {
         uint64_t sub = 0;
-        if (!cli.Read<uint64_t>(base + static_cast<uint64_t>(af.off1), sub)) return 0;
+        if (!cli.Read<uint64_t>(base + static_cast<uint64_t>(off1), sub)) return 0;
         sub = byte_mem::Client::UntagUserPtr(sub);
         if (!byte_mem::Client::IsLikelyUserPtr(sub)) return 0;
-        return sub + static_cast<uint64_t>(af.off2);
+        return sub + static_cast<uint64_t>(off2);
     }
     return 0;
 }
 
-static bool ReadAimFieldPitchYaw(const byte_mem::Client& cli, const EngineState::AimFieldTarget& af,
-                                 uint64_t addr, float& out_pitch, float& out_yaw) {
+static bool ReadAimAngles(const byte_mem::Client& cli, EngineState::AimFieldKind kind,
+                          bool pitch_neg_up, uint64_t addr, float& out_pitch, float& out_yaw) {
     if (!byte_mem::Client::IsLikelyUserPtr(addr)) return false;
-    if (af.kind == EngineState::AIM_KIND_QUAT) {
+    if (kind == EngineState::AIM_KIND_QUAT) {
         float q[4]{};
         if (!cli.ReadRaw(addr, q, sizeof(q))) return false;
         const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
@@ -1723,47 +1772,48 @@ static bool ReadAimFieldPitchYaw(const byte_mem::Client& cli, const EngineState:
         QuatToUnityFwd(q, fx, fy, fz);
         DirToUnityPitchYaw(fx, fy, fz, out_pitch, out_yaw);
         return true;
-    } else if (af.kind == EngineState::AIM_KIND_EULER_PY || af.kind == EngineState::AIM_KIND_EULER_YP) {
+    } else if (kind == EngineState::AIM_KIND_EULER_PY || kind == EngineState::AIM_KIND_EULER_YP) {
         float v[2]{};
         if (!cli.ReadRaw(addr, v, sizeof(v))) return false;
         if (!std::isfinite(v[0]) || !std::isfinite(v[1])) return false;
-        const float raw_p = (af.kind == EngineState::AIM_KIND_EULER_PY) ? v[0] : v[1];
-        const float raw_y = (af.kind == EngineState::AIM_KIND_EULER_PY) ? v[1] : v[0];
+        const float raw_p = (kind == EngineState::AIM_KIND_EULER_PY) ? v[0] : v[1];
+        const float raw_y = (kind == EngineState::AIM_KIND_EULER_PY) ? v[1] : v[0];
         if (std::fabs(raw_p) > 95.0f || std::fabs(raw_y) > 365.0f) return false;
-        out_pitch = af.pitch_neg_up ? raw_p : -raw_p;
+        out_pitch = pitch_neg_up ? raw_p : -raw_p;
         out_yaw   = WrapAngle180(raw_y);
         return true;
     }
     return false;
 }
 
-static bool WriteAimFieldPitchYaw(const byte_mem::Client& cli, const EngineState::AimFieldTarget& af,
-                                  uint64_t addr, float pitch_deg, float yaw_deg) {
+static bool WriteAimAngles(const byte_mem::Client& cli, EngineState::AimFieldKind kind,
+                           bool yaw_360, bool pitch_neg_up, uint64_t addr,
+                           float pitch_deg, float yaw_deg) {
     if (!byte_mem::Client::IsLikelyUserPtr(addr)) return false;
     pitch_deg = std::clamp(pitch_deg, -85.0f, 85.0f);
-    if (af.kind == EngineState::AIM_KIND_QUAT) {
+    if (kind == EngineState::AIM_KIND_QUAT) {
         float q[4]{};
         UnityEulerToQuat(pitch_deg, WrapAngle180(yaw_deg), q);
         return cli.WriteRaw(addr, q, sizeof(q));
-    } else if (af.kind == EngineState::AIM_KIND_EULER_PY || af.kind == EngineState::AIM_KIND_EULER_YP) {
-        const float out_p = af.pitch_neg_up ? pitch_deg : -pitch_deg;
-        const float out_y = af.yaw_360 ? WrapAngle360(yaw_deg) : WrapAngle180(yaw_deg);
+    } else if (kind == EngineState::AIM_KIND_EULER_PY || kind == EngineState::AIM_KIND_EULER_YP) {
+        const float out_p = pitch_neg_up ? pitch_deg : -pitch_deg;
+        const float out_y = yaw_360 ? WrapAngle360(yaw_deg) : WrapAngle180(yaw_deg);
         float v[2];
-        if (af.kind == EngineState::AIM_KIND_EULER_PY) { v[0] = out_p; v[1] = out_y; }
+        if (kind == EngineState::AIM_KIND_EULER_PY) { v[0] = out_p; v[1] = out_y; }
         else { v[0] = out_y; v[1] = out_p; }
         return cli.WriteRaw(addr, v, sizeof(v));
     }
     return false;
 }
 
-static void StepLiveAimScanner(const byte_mem::Client& cli, uint64_t local_pawn, uint64_t local_ctrl,
+// Stage 2.11 Deep 2-Pose Scanner: collects ALL matching candidates across Pawn, LocalCtrl, AND 1-hop sub-components!
+static void StepDeepAimScanner(const byte_mem::Client& cli, uint64_t local_pawn, uint64_t local_ctrl,
                                float cam_pitch, float cam_yaw, float cam_fx, float cam_fy, float cam_fz) {
-    auto scan_region = [&](uint64_t base, bool on_ctrl, size_t bytes, std::vector<EngineState::ScanCand>& out) {
-        if (!byte_mem::Client::IsLikelyUserPtr(base)) return;
-        std::vector<float> buf(bytes / sizeof(float), 0.0f);
-        if (!cli.ReadRaw(base, buf.data(), static_cast<uint32_t>(bytes))) return;
-        const size_t n = buf.size();
+    auto scan_buf = [&](const float* buf, size_t n, bool on_ctrl, int hops, uint32_t off1_base,
+                        std::vector<EngineState::AimCand>& out) {
         for (size_t i = 4; i + 4 <= n; ++i) {
+            if (out.size() >= 180) return;
+            const uint32_t cur_off = static_cast<uint32_t>(i * 4);
             const float f0 = buf[i], f1 = buf[i + 1], f2 = buf[i + 2], f3 = buf[i + 3];
             if (std::isfinite(f0) && std::isfinite(f1) && std::isfinite(f2) && std::isfinite(f3)) {
                 const float n2 = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3;
@@ -1772,29 +1822,43 @@ static void StepLiveAimScanner(const byte_mem::Client& cli, uint64_t local_pawn,
                     QuatToUnityFwd(&buf[i], qfx, qfy, qfz);
                     const float dot = qfx * cam_fx + qfy * cam_fy + qfz * cam_fz;
                     if (dot > 0.975f) {
-                        out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_QUAT, false, true });
+                        EngineState::AimCand c{};
+                        c.on_ctrl = on_ctrl;
+                        c.hops = hops;
+                        c.off1 = (hops == 1) ? cur_off : off1_base;
+                        c.off2 = (hops == 1) ? 0u : cur_off;
+                        c.kind = EngineState::AIM_KIND_QUAT;
+                        out.push_back(c);
                     }
                 }
             }
             if (std::isfinite(f0) && std::isfinite(f1)) {
                 if (std::fabs(f0) <= 89.5f && std::fabs(f1) <= 360.5f && (std::fabs(f0) > 0.1f || std::fabs(f1) > 0.1f)) {
                     const float dy = std::fabs(WrapAngle180(f1 - cam_yaw));
-                    if (dy < 6.0f) {
-                        if (std::fabs(f0 - cam_pitch) < 6.0f) {
-                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_PY, (f1 > 180.0f), true });
-                        } else if (std::fabs(-f0 - cam_pitch) < 6.0f) {
-                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_PY, (f1 > 180.0f), false });
-                        }
+                    if (dy < 6.0f && (std::fabs(f0 - cam_pitch) < 6.0f || std::fabs(-f0 - cam_pitch) < 6.0f)) {
+                        EngineState::AimCand c{};
+                        c.on_ctrl = on_ctrl;
+                        c.hops = hops;
+                        c.off1 = (hops == 1) ? cur_off : off1_base;
+                        c.off2 = (hops == 1) ? 0u : cur_off;
+                        c.kind = EngineState::AIM_KIND_EULER_PY;
+                        c.yaw_360 = (f1 > 180.0f);
+                        c.pitch_neg_up = (std::fabs(f0 - cam_pitch) < 6.0f);
+                        out.push_back(c);
                     }
                 }
                 if (std::fabs(f1) <= 89.5f && std::fabs(f0) <= 360.5f && (std::fabs(f0) > 0.1f || std::fabs(f1) > 0.1f)) {
                     const float dy = std::fabs(WrapAngle180(f0 - cam_yaw));
-                    if (dy < 6.0f) {
-                        if (std::fabs(f1 - cam_pitch) < 6.0f) {
-                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_YP, (f0 > 180.0f), true });
-                        } else if (std::fabs(-f1 - cam_pitch) < 6.0f) {
-                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_YP, (f0 > 180.0f), false });
-                        }
+                    if (dy < 6.0f && (std::fabs(f1 - cam_pitch) < 6.0f || std::fabs(-f1 - cam_pitch) < 6.0f)) {
+                        EngineState::AimCand c{};
+                        c.on_ctrl = on_ctrl;
+                        c.hops = hops;
+                        c.off1 = (hops == 1) ? cur_off : off1_base;
+                        c.off2 = (hops == 1) ? 0u : cur_off;
+                        c.kind = EngineState::AIM_KIND_EULER_YP;
+                        c.yaw_360 = (f0 > 180.0f);
+                        c.pitch_neg_up = (std::fabs(f1 - cam_pitch) < 6.0f);
+                        out.push_back(c);
                     }
                 }
             }
@@ -1802,15 +1866,43 @@ static void StepLiveAimScanner(const byte_mem::Client& cli, uint64_t local_pawn,
     };
 
     if (!g_eng.scan_has_pose1) {
-        g_eng.scan_cands.clear();
-        scan_region(local_pawn, false, 0x2200, g_eng.scan_cands);
-        scan_region(local_ctrl, true,  0x0900, g_eng.scan_cands);
-        if (!g_eng.scan_cands.empty()) {
+        g_eng.pose1_cands.clear();
+        // Seed with decoded set_AimRotation candidates first!
+        for (const auto& sc : g_eng.setter_cands) g_eng.pose1_cands.push_back(sc);
+
+        std::vector<uint64_t> seen_sub;
+        auto scan_obj_and_subs = [&](uint64_t base, bool on_ctrl, size_t direct_bytes, size_t ptr_scan_bytes) {
+            if (!byte_mem::Client::IsLikelyUserPtr(base)) return;
+            std::vector<uint8_t> raw(direct_bytes, 0);
+            if (!cli.ReadRaw(base, raw.data(), static_cast<uint32_t>(direct_bytes))) return;
+            scan_buf(reinterpret_cast<const float*>(raw.data()), direct_bytes / 4, on_ctrl, 1, 0, g_eng.pose1_cands);
+
+            // Follow 1-hop sub-object pointers (CameraController / AimController / InputController)
+            const size_t ptr_end = std::min(direct_bytes, ptr_scan_bytes);
+            std::vector<float> sub_buf(0x280 / 4, 0.0f);
+            for (size_t off = 0x18; off + 8 <= ptr_end; off += 8) {
+                uint64_t ptr = 0;
+                std::memcpy(&ptr, raw.data() + off, sizeof(ptr));
+                ptr = byte_mem::Client::UntagUserPtr(ptr);
+                if (!byte_mem::Client::IsLikelyUserPtr(ptr) || ptr == base || ptr == local_pawn || ptr == local_ctrl) continue;
+                if (std::find(seen_sub.begin(), seen_sub.end(), ptr) != seen_sub.end()) continue;
+                seen_sub.push_back(ptr);
+                if (seen_sub.size() > 64) break;
+                if (cli.ReadRaw(ptr, sub_buf.data(), static_cast<uint32_t>(sub_buf.size() * 4))) {
+                    scan_buf(sub_buf.data(), sub_buf.size(), on_ctrl, 2, static_cast<uint32_t>(off), g_eng.pose1_cands);
+                }
+            }
+        };
+
+        scan_obj_and_subs(local_ctrl, true,  0x1000, 0x300);
+        scan_obj_and_subs(local_pawn, false, 0x2400, 0x900);
+
+        if (!g_eng.pose1_cands.empty()) {
             g_eng.scan_has_pose1 = true;
             g_eng.scan_pose1_pitch = cam_pitch;
             g_eng.scan_pose1_yaw   = cam_yaw;
             char sbuf[96];
-            std::snprintf(sbuf, sizeof(sbuf), "Turn camera >8 deg to lock (%zu cands)", g_eng.scan_cands.size());
+            std::snprintf(sbuf, sizeof(sbuf), "Turn camera >8 deg (%zu pose-1 cands)", g_eng.pose1_cands.size());
             g_eng.aim_decode_status = sbuf;
         } else {
             g_eng.aim_decode_status = "Waiting for in-match pawn...";
@@ -1821,35 +1913,129 @@ static void StepLiveAimScanner(const byte_mem::Client& cli, uint64_t local_pawn,
     const float turned = std::hypot(cam_pitch - g_eng.scan_pose1_pitch, WrapAngle180(cam_yaw - g_eng.scan_pose1_yaw));
     if (turned < 8.0f) return;
 
-    for (const auto& c : g_eng.scan_cands) {
-        EngineState::AimFieldTarget test{};
-        test.valid = true;
-        test.on_ctrl = c.on_ctrl;
-        test.hops = 1;
-        test.off1 = c.off;
-        test.kind = c.kind;
-        test.yaw_360 = c.yaw_360;
-        test.pitch_neg_up = c.pitch_neg_up;
-        const uint64_t addr = ResolveAimFieldAddress(cli, test, local_pawn, local_ctrl);
+    // Keep ALL pose-2 surviving candidates (do NOT stop at Pawn+0x3C0!)
+    g_eng.verified_cands.clear();
+    for (const auto& c : g_eng.pose1_cands) {
+        const uint64_t addr = ResolveCandAddr(cli, c.on_ctrl, c.hops, c.off1, c.off2, local_pawn, local_ctrl);
         float rp = 0.0f, ry = 0.0f;
-        if (ReadAimFieldPitchYaw(cli, test, addr, rp, ry)) {
-            if (std::fabs(rp - cam_pitch) < 5.0f && std::fabs(WrapAngle180(ry - cam_yaw)) < 5.0f) {
-                test.verified = true;
-                g_eng.aim_field = test;
-                g_eng.scan_has_pose1 = false;
-                g_eng.scan_cands.clear();
-                char sbuf[96];
-                std::snprintf(sbuf, sizeof(sbuf), "LOCKED [%s %s+0x%X]",
-                              c.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
-                              c.on_ctrl ? "Ctrl" : "Pawn", c.off);
-                g_eng.aim_decode_status = sbuf;
-                return;
+        if (ReadAimAngles(cli, c.kind, c.pitch_neg_up, addr, rp, ry)) {
+            if (std::fabs(rp - cam_pitch) < 6.0f && std::fabs(WrapAngle180(ry - cam_yaw)) < 6.0f) {
+                bool dup = false;
+                for (const auto& ex : g_eng.verified_cands) {
+                    if (ex.on_ctrl == c.on_ctrl && ex.hops == c.hops &&
+                        ex.off1 == c.off1 && ex.off2 == c.off2 && ex.kind == c.kind) {
+                        dup = true; break;
+                    }
+                }
+                if (!dup && g_eng.verified_cands.size() < 32) {
+                    g_eng.verified_cands.push_back(c);
+                }
             }
         }
     }
 
     g_eng.scan_has_pose1 = false;
-    g_eng.scan_cands.clear();
+    g_eng.pose1_cands.clear();
+    g_eng.wv = EngineState::WriteVerifyState{};
+
+    if (!g_eng.verified_cands.empty()) {
+        char sbuf[96];
+        std::snprintf(sbuf, sizeof(sbuf), "Found %zu live cands - verifying write...", g_eng.verified_cands.size());
+        g_eng.aim_decode_status = sbuf;
+    } else {
+        g_eng.aim_decode_status = "0 pose-2 matches - turn camera again";
+    }
+}
+
+// Live +1.8 deg yaw write-verify test: automatically rejects read-only copies like Pawn+0x3C0!
+static void StepWriteVerifyAim(const byte_mem::Client& cli, uint64_t local_pawn, uint64_t local_ctrl,
+                               float cam_pitch, float cam_yaw) {
+    if (g_eng.aim_field.writable_verified || g_eng.verified_cands.empty()) return;
+
+    auto& wv = g_eng.wv;
+    if (wv.testing) {
+        // Keep nudging for ticks_left ticks so CODM renders at least 2 frames
+        const auto& cand = g_eng.verified_cands[wv.cand_idx];
+        const float moved_yaw = WrapAngle180(cam_yaw - wv.base_cam_yaw);
+        if (--wv.ticks_left > 0) {
+            WriteAimAngles(cli, cand.kind, cand.yaw_360, cand.pitch_neg_up,
+                           wv.test_addr, wv.nudged_pitch, wv.nudged_yaw);
+            return;
+        }
+
+        // Restore original bytes cleanly first
+        if (wv.orig_len > 0) {
+            cli.WriteRaw(wv.test_addr, wv.orig_bytes, wv.orig_len);
+        }
+        wv.testing = false;
+        g_eng.verified_cands[wv.cand_idx].last_delta_deg = moved_yaw;
+
+        // Did CODM's REAL rendered camera (ws.vp) actually rotate by 0.45..12 deg?
+        if (std::fabs(moved_yaw) >= 0.45f && std::fabs(moved_yaw) <= 14.0f) {
+            g_eng.aim_field.valid = true;
+            g_eng.aim_field.writable_verified = true;
+            g_eng.aim_field.on_ctrl = cand.on_ctrl;
+            g_eng.aim_field.hops = cand.hops;
+            g_eng.aim_field.off1 = cand.off1;
+            g_eng.aim_field.off2 = cand.off2;
+            g_eng.aim_field.kind = cand.kind;
+            g_eng.aim_field.yaw_360 = cand.yaw_360;
+            g_eng.aim_field.pitch_neg_up = cand.pitch_neg_up;
+            g_eng.aim_field.yaw_sign = (moved_yaw >= 0.0f) ? 1.0f : -1.0f;
+
+            char abuf[96];
+            if (cand.hops == 2) {
+                std::snprintf(abuf, sizeof(abuf), "WRITABLE [%s %s+0x%X->0x%X]",
+                              cand.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
+                              cand.on_ctrl ? "Ctrl" : "Pawn", cand.off1, cand.off2);
+            } else {
+                std::snprintf(abuf, sizeof(abuf), "WRITABLE [%s %s+0x%X]",
+                              cand.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
+                              cand.on_ctrl ? "Ctrl" : "Pawn", cand.off1);
+            }
+            g_eng.aim_decode_status = abuf;
+            return;
+        }
+
+        // Didn't move ws.vp -> read-only shadow (like Pawn+0x3C0)! Reject and try next candidate!
+        g_eng.verified_cands[wv.cand_idx].rejected_ro = true;
+        ++wv.cand_idx;
+    }
+
+    // Start testing the next unrejected candidate
+    while (wv.cand_idx < g_eng.verified_cands.size()) {
+        const auto& cand = g_eng.verified_cands[wv.cand_idx];
+        if (cand.rejected_ro) { ++wv.cand_idx; continue; }
+        const uint64_t addr = ResolveCandAddr(cli, cand.on_ctrl, cand.hops, cand.off1, cand.off2, local_pawn, local_ctrl);
+        float rp = 0.0f, ry = 0.0f;
+        const uint32_t blen = (cand.kind == EngineState::AIM_KIND_QUAT) ? 16u : 8u;
+        if (!byte_mem::Client::IsLikelyUserPtr(addr) ||
+            !cli.ReadRaw(addr, wv.orig_bytes, blen) ||
+            !ReadAimAngles(cli, cand.kind, cand.pitch_neg_up, addr, rp, ry)) {
+            g_eng.verified_cands[wv.cand_idx].rejected_ro = true;
+            ++wv.cand_idx;
+            continue;
+        }
+
+        wv.testing = true;
+        wv.ticks_left = 4; // ~40 ms
+        wv.test_addr = addr;
+        wv.orig_len = blen;
+        wv.base_cam_yaw = cam_yaw;
+        wv.base_cam_pitch = cam_pitch;
+        wv.nudged_pitch = rp;
+        wv.nudged_yaw = WrapAngle180(ry + 1.8f);
+        WriteAimAngles(cli, cand.kind, cand.yaw_360, cand.pitch_neg_up,
+                       wv.test_addr, wv.nudged_pitch, wv.nudged_yaw);
+        char sbuf[96];
+        std::snprintf(sbuf, sizeof(sbuf), "Testing cand %zu/%zu (%s+0x%X)...",
+                      wv.cand_idx + 1, g_eng.verified_cands.size(),
+                      cand.on_ctrl ? "Ctrl" : "Pawn", cand.off1);
+        g_eng.aim_decode_status = sbuf;
+        return;
+    }
+
+    g_eng.aim_decode_status = "All cands read-only - tap Dump Probe!";
 }
 
 static void DumpLiveProbeFile(const byte_mem::Client& cli, const WorldSnapshot& ws) {
@@ -1858,36 +2044,71 @@ static void DumpLiveProbeFile(const byte_mem::Client& cli, const WorldSnapshot& 
         SetToast("Probe write failed");
         return;
     }
-    std::fprintf(f, "=== BYTE Stage 2.10 Live Probe ===\n");
+    std::fprintf(f, "=== BYTE Stage 2.11 Live Probe ===\n");
     std::fprintf(f, "PID=%d Unity=0x%llx MatchGame=0x%llx LocalCtrl=0x%llx LocalPawn=0x%llx\n",
                  ws.codm_pid,
                  static_cast<unsigned long long>(ws.unity_base),
                  static_cast<unsigned long long>(ws.match_game),
                  static_cast<unsigned long long>(ws.local_ctrl),
                  static_cast<unsigned long long>(ws.local_pawn));
-    std::fprintf(f, "SkillsDecoded: %s\n", g_eng.skill_decode_status.c_str());
-    std::fprintf(f, "AimStatus: %s (valid=%d verified=%d on_ctrl=%d hops=%d off1=0x%X off2=0x%X kind=%d)\n",
+    std::fprintf(f, "SkillsDecoded: %s | CurWeapon: valid=%d off1=0x%X\n",
+                 g_eng.skill_decode_status.c_str(),
+                 g_eng.chain_cur_weapon.valid ? 1 : 0, g_eng.chain_cur_weapon.off1);
+    std::fprintf(f, "AimStatus: %s (writable=%d on_ctrl=%d hops=%d off1=0x%X off2=0x%X kind=%d sign=%.1f)\n",
                  g_eng.aim_decode_status.c_str(),
-                 g_eng.aim_field.valid ? 1 : 0, g_eng.aim_field.verified ? 1 : 0,
+                 g_eng.aim_field.writable_verified ? 1 : 0,
                  g_eng.aim_field.on_ctrl ? 1 : 0, g_eng.aim_field.hops,
-                 g_eng.aim_field.off1, g_eng.aim_field.off2, static_cast<int>(g_eng.aim_field.kind));
+                 g_eng.aim_field.off1, g_eng.aim_field.off2,
+                 static_cast<int>(g_eng.aim_field.kind), g_eng.aim_field.yaw_sign);
     std::fprintf(f, "IsAiming: valid=%d hops=%d off1=0x%X off2=0x%X | IsFiring: valid=%d hops=%d off1=0x%X off2=0x%X\n",
                  g_eng.chain_is_aiming.valid ? 1 : 0, g_eng.chain_is_aiming.hops, g_eng.chain_is_aiming.off1, g_eng.chain_is_aiming.off2,
                  g_eng.chain_is_firing.valid ? 1 : 0, g_eng.chain_is_firing.hops, g_eng.chain_is_firing.off1, g_eng.chain_is_firing.off2);
-    std::fprintf(f, "LocalSkill: chip=%d ult=%d\n", ws.local_chip_skill, ws.local_ult_skill);
+    std::fprintf(f, "LocalSkill: chip=%d ult=%d wild=%d small=%d\n",
+                 ws.local_chip_skill, ws.local_ult_skill, ws.local_wild_skill, ws.local_small_skill);
 
-    auto dump_insns = [&](const char* name, uint64_t rva) {
-        uint32_t ins[16]{};
-        if (ws.unity_base && cli.ReadRaw(ws.unity_base + rva, ins, sizeof(ins))) {
-            std::fprintf(f, "%s (0x%llx):", name, static_cast<unsigned long long>(rva));
-            for (int i = 0; i < 16; ++i) std::fprintf(f, " %08X", ins[i]);
-            std::fprintf(f, "\n");
+    // Dump full instruction bodies so we never run short of bytes again!
+    auto dump_insns = [&](const char* name, uint64_t rva, int nwords) {
+        std::vector<uint32_t> ins(static_cast<size_t>(nwords), 0);
+        if (ws.unity_base && cli.ReadRaw(ws.unity_base + rva, ins.data(), static_cast<uint32_t>(nwords * 4))) {
+            std::fprintf(f, "\n%s (0x%llx, %d words):\n", name, static_cast<unsigned long long>(rva), nwords);
+            for (int i = 0; i < nwords; ++i) {
+                std::fprintf(f, "%08X%s", ins[static_cast<size_t>(i)], ((i % 16) == 15 || i == nwords - 1) ? "\n" : " ");
+            }
         }
     };
-    dump_insns("set_AimRotation", codm::kRvaPawnSetAimRotation);
-    dump_insns("IsAiming",        codm::kRvaPawnIsAiming);
-    dump_insns("get_IsFiring",    codm::kRvaPawnGetIsFiring);
-    dump_insns("GetAssitAimSpeed",codm::kRvaGetAssitAimSpeed);
+    dump_insns("set_AimRotation",   codm::kRvaPawnSetAimRotation, 80);
+    dump_insns("get_CurrentWeapon", codm::kRvaPawnGetCurrentWeapon, 32);
+    dump_insns("IsAiming",          codm::kRvaPawnIsAiming, 48);
+    dump_insns("get_IsFiring",      codm::kRvaPawnGetIsFiring, 48);
+    dump_insns("GetAssitAimSpeed",  codm::kRvaGetAssitAimSpeed, 48);
+
+    std::fprintf(f, "\n--- Setter Decoded Cands (%zu) ---\n", g_eng.setter_cands.size());
+    for (const auto& c : g_eng.setter_cands) {
+        std::fprintf(f, "  setter hops=%d off1=0x%X off2=0x%X kind=%d\n", c.hops, c.off1, c.off2, static_cast<int>(c.kind));
+    }
+    std::fprintf(f, "\n--- Pose-2 Verified Aim Cands (%zu) ---\n", g_eng.verified_cands.size());
+    for (const auto& c : g_eng.verified_cands) {
+        std::fprintf(f, "  %s hops=%d off1=0x%X off2=0x%X kind=%d ro=%d moved=%.2f deg\n",
+                     c.on_ctrl ? "Ctrl" : "Pawn", c.hops, c.off1, c.off2,
+                     static_cast<int>(c.kind), c.rejected_ro ? 1 : 0, c.last_delta_deg);
+    }
+
+    // Dump LocalPawn PlayerInfo+0x210..0x29C to spot any other BR skill IDs
+    if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
+        uint64_t pinfo = 0;
+        if (cli.Read<uint64_t>(ws.local_pawn + codm::kPawnPlayerInfo, pinfo)) {
+            pinfo = byte_mem::Client::UntagUserPtr(pinfo);
+            if (byte_mem::Client::IsLikelyUserPtr(pinfo)) {
+                int32_t vals[36]{};
+                if (cli.ReadRaw(pinfo + 0x210ULL, vals, sizeof(vals))) {
+                    std::fprintf(f, "\n--- Local PlayerInfo+0x210..0x29C ---\n");
+                    for (int i = 0; i < 36; ++i) {
+                        if (vals[i] != 0) std::fprintf(f, "  +0x%X = %d\n", 0x210 + i * 4, vals[i]);
+                    }
+                }
+            }
+        }
+    }
 
     std::fprintf(f, "\n--- Live Enemy Skill IDs (%zu enemies) ---\n", ws.enemies.size());
     for (const auto& e : ws.enemies) {
@@ -1934,9 +2155,12 @@ static void ReaderThreadMain() {
                 g_eng.orig_bounds.clear();
                 g_eng.hitbox_applied_any = false;
                 g_eng.decoders_ready = false;
-                g_eng.aim_field = EngineState::AimFieldTarget{};
+                g_eng.setter_cands.clear();
+                g_eng.pose1_cands.clear();
+                g_eng.verified_cands.clear();
                 g_eng.scan_has_pose1 = false;
-                g_eng.scan_cands.clear();
+                g_eng.wv = EngineState::WriteVerifyState{};
+                g_eng.aim_field = EngineState::AimFieldTarget{};
                 g_eng.skill_decode_status = "waiting...";
                 g_eng.aim_decode_status = "waiting...";
             }
@@ -1955,40 +2179,37 @@ static void ReaderThreadMain() {
 
         if (cached_pid > 0 && cached_unity != 0) {
             if (!g_eng.decoders_ready) {
+                g_eng.chain_cur_weapon  = DecodeIl2CppPtrGetter(cli, cached_unity, codm::kRvaPawnGetCurrentWeapon);
                 g_eng.chain_chip_skill  = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetChipUltSkillId, false, 0);
                 g_eng.chain_ult_skill   = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetUltSkillId, false, static_cast<uint32_t>(codm::kInfoUltSkillId));
                 g_eng.chain_wild_skill  = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetWildCardSkillId, false, static_cast<uint32_t>(codm::kInfoWildCardSkillId));
                 g_eng.chain_small_skill = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetSmallUltSkillId, false, static_cast<uint32_t>(codm::kInfoSmallSkillId));
                 g_eng.chain_is_aiming   = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaPawnIsAiming, true, 0);
                 g_eng.chain_is_firing   = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaPawnGetIsFiring, true, 0);
-                g_eng.aim_field         = DecodeAimRotationSetter(cli, cached_unity, codm::kRvaPawnSetAimRotation);
+                DecodeAimRotationSetterCands(cli, cached_unity, codm::kRvaPawnSetAimRotation, g_eng.setter_cands);
                 g_eng.decoders_ready    = true;
 
                 char sbuf[96];
-                if (g_eng.chain_chip_skill.valid) {
-                    std::snprintf(sbuf, sizeof(sbuf), "Chip:0x%X Ult:0x%X",
-                                  g_eng.chain_chip_skill.off1, g_eng.chain_ult_skill.off1);
-                } else {
-                    std::snprintf(sbuf, sizeof(sbuf), "Ult:0x%X Wild:0x%X",
-                                  g_eng.chain_ult_skill.off1, g_eng.chain_wild_skill.off1);
-                }
+                std::snprintf(sbuf, sizeof(sbuf), "Chip:0x%X Ult:0x%X",
+                              g_eng.chain_chip_skill.valid ? g_eng.chain_chip_skill.off1 : 0u,
+                              g_eng.chain_ult_skill.off1);
                 g_eng.skill_decode_status = sbuf;
 
-                if (g_eng.aim_field.valid) {
+                if (!g_eng.setter_cands.empty()) {
                     char abuf[96];
-                    std::snprintf(abuf, sizeof(abuf), "DECODED [%s 0x%X] - verifying...",
-                                  g_eng.aim_field.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
-                                  g_eng.aim_field.off1);
+                    std::snprintf(abuf, sizeof(abuf), "Setter decoded (%zu) - turn cam >8 deg", g_eng.setter_cands.size());
                     g_eng.aim_decode_status = abuf;
                 } else {
-                    g_eng.aim_decode_status = "Turn camera in-match to auto-lock";
+                    g_eng.aim_decode_status = "Turn camera in-match >8 deg to lock";
                 }
             }
 
             if (g_eng.rescan_aim_req.exchange(false)) {
                 g_eng.aim_field = EngineState::AimFieldTarget{};
+                g_eng.pose1_cands.clear();
+                g_eng.verified_cands.clear();
                 g_eng.scan_has_pose1 = false;
-                g_eng.scan_cands.clear();
+                g_eng.wv = EngineState::WriteVerifyState{};
                 g_eng.aim_decode_status = "Rescanning - turn camera >8 deg";
             }
 
@@ -2017,8 +2238,10 @@ static void ReaderThreadMain() {
                     lp_info = byte_mem::Client::UntagUserPtr(lp_info);
                     if (byte_mem::Client::IsLikelyUserPtr(lp_info)) {
                         cli.Read<uint32_t>(lp_info + codm::kInfoPlayerId, local_player_id);
-                        ws.local_chip_skill = ReadIntChain(cli, lp_info, g_eng.chain_chip_skill);
-                        ws.local_ult_skill  = ReadIntChain(cli, lp_info, g_eng.chain_ult_skill);
+                        ws.local_chip_skill  = ReadIntChain(cli, lp_info, g_eng.chain_chip_skill);
+                        ws.local_ult_skill   = ReadIntChain(cli, lp_info, g_eng.chain_ult_skill);
+                        ws.local_wild_skill  = ReadIntChain(cli, lp_info, g_eng.chain_wild_skill);
+                        ws.local_small_skill = ReadIntChain(cli, lp_info, g_eng.chain_small_skill);
                     }
                 }
                 ws.local_is_aiming = ReadBoolChain(cli, ws.local_pawn, g_eng.chain_is_aiming);
@@ -2186,7 +2409,7 @@ static void ReaderThreadMain() {
                 RestoreAllHitboxes(cli);
             }
 
-            // Stage 2.10 External Soft Aimlock: verify/scan aim field & apply smooth angular pull (100 Hz)
+            // Stage 2.11 Write-Verified External Soft Aimlock
             if (ws.has_vp && ws.has_cam_pos && byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
                 const float flen3 = std::sqrt(ws.vp[3] * ws.vp[3] + ws.vp[7] * ws.vp[7] + ws.vp[11] * ws.vp[11]);
                 const float cfx = (flen3 > 0.05f) ? (ws.vp[3] / flen3) : ws.cam_fwd_x;
@@ -2195,30 +2418,21 @@ static void ReaderThreadMain() {
                 float cam_p = 0.0f, cam_y = 0.0f;
                 DirToUnityPitchYaw(cfx, cfy, cfz, cam_p, cam_y);
 
-                if (g_eng.aim_field.valid && !g_eng.aim_field.verified) {
-                    const uint64_t addr = ResolveAimFieldAddress(cli, g_eng.aim_field, ws.local_pawn, ws.local_ctrl);
-                    float rp = 0.0f, ry = 0.0f;
-                    if (ReadAimFieldPitchYaw(cli, g_eng.aim_field, addr, rp, ry) &&
-                        std::fabs(rp - cam_p) < 12.0f && std::fabs(WrapAngle180(ry - cam_y)) < 12.0f) {
-                        g_eng.aim_field.verified = true;
-                        char abuf[96];
-                        std::snprintf(abuf, sizeof(abuf), "LOCKED [%s 0x%X]",
-                                      g_eng.aim_field.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
-                                      g_eng.aim_field.off1);
-                        g_eng.aim_decode_status = abuf;
-                    } else {
-                        g_eng.aim_field.valid = false;
-                        g_eng.aim_decode_status = "Auto-scanning - turn camera >8 deg";
-                    }
-                }
-
-                if (!g_eng.aim_field.verified && (cfg.soft_aim_enabled || (cfg.menu_open && cfg.active_page == 2))) {
+                // Phase 1: Deep 2-pose scan (read-only) whenever Soft Aim is ON or Aim tab is open
+                if (!g_eng.aim_field.writable_verified && g_eng.verified_cands.empty() &&
+                    (cfg.soft_aim_enabled || (cfg.menu_open && cfg.active_page == 2))) {
                     if ((g_eng.reader_tick % 10u) == 0u) {
-                        StepLiveAimScanner(cli, ws.local_pawn, ws.local_ctrl, cam_p, cam_y, cfx, cfy, cfz);
+                        StepDeepAimScanner(cli, ws.local_pawn, ws.local_ctrl, cam_p, cam_y, cfx, cfy, cfz);
                     }
                 }
 
-                if (cfg.soft_aim_enabled && g_eng.aim_field.verified && !cfg.menu_open) {
+                // Phase 2: Live +1.8 deg write-verify nudge (only when Soft Aim is ON!) to skip read-only shadows like Pawn+0x3C0
+                if (cfg.soft_aim_enabled && !g_eng.aim_field.writable_verified && !g_eng.verified_cands.empty()) {
+                    StepWriteVerifyAim(cli, ws.local_pawn, ws.local_ctrl, cam_p, cam_y);
+                }
+
+                // Phase 3: Smooth humanized Soft Aimlock on PROVEN WRITABLE aim field!
+                if (cfg.soft_aim_enabled && g_eng.aim_field.writable_verified && !cfg.menu_open) {
                     bool trigger_ok = false;
                     const bool have_fire_dec = g_eng.chain_is_firing.valid;
                     const bool have_ads_dec  = g_eng.chain_is_aiming.valid;
@@ -2263,9 +2477,10 @@ static void ReaderThreadMain() {
                         }
 
                         if (has_best) {
-                            const uint64_t addr = ResolveAimFieldAddress(cli, g_eng.aim_field, ws.local_pawn, ws.local_ctrl);
+                            const auto& af = g_eng.aim_field;
+                            const uint64_t addr = ResolveCandAddr(cli, af.on_ctrl, af.hops, af.off1, af.off2, ws.local_pawn, ws.local_ctrl);
                             float cur_p = 0.0f, cur_y = 0.0f;
-                            if (ReadAimFieldPitchYaw(cli, g_eng.aim_field, addr, cur_p, cur_y) &&
+                            if (ReadAimAngles(cli, af.kind, af.pitch_neg_up, addr, cur_p, cur_y) &&
                                 std::fabs(cur_p - cam_p) < 35.0f && std::fabs(WrapAngle180(cur_y - cam_y)) < 35.0f) {
                                 float tgt_p = 0.0f, tgt_y = 0.0f;
                                 DirToUnityPitchYaw(best_pt.x - ws.cam_pos.x,
@@ -2273,7 +2488,7 @@ static void ReaderThreadMain() {
                                                    best_pt.z - ws.cam_pos.z,
                                                    tgt_p, tgt_y);
                                 const float dp = tgt_p - cur_p;
-                                const float dy = WrapAngle180(tgt_y - cur_y);
+                                const float dy = WrapAngle180(tgt_y - cur_y) * af.yaw_sign;
                                 const float ang_err = std::hypot(dp, dy);
                                 const float dz = cfg.soft_aim_humanize ? 0.30f : 0.08f;
                                 if (ang_err > dz && ang_err < 45.0f) {
@@ -2287,7 +2502,8 @@ static void ReaderThreadMain() {
                                         step_p *= k;
                                         step_y *= k;
                                     }
-                                    WriteAimFieldPitchYaw(cli, g_eng.aim_field, addr, cur_p + step_p, cur_y + step_y);
+                                    WriteAimAngles(cli, af.kind, af.yaw_360, af.pitch_neg_up,
+                                                   addr, cur_p + step_p, cur_y + step_y);
                                 }
                             }
                         }
@@ -2296,6 +2512,7 @@ static void ReaderThreadMain() {
             }
 
             ws.aim_lock_status = g_eng.aim_decode_status;
+            ws.aim_is_writable = g_eng.aim_field.writable_verified;
             if (g_eng.dump_probe_req.exchange(false)) {
                 DumpLiveProbeFile(cli, ws);
             }
@@ -2681,7 +2898,8 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
     // Draw Soft Aimlock FOV circle when Soft Aim is active
     if (cfg.soft_aim_enabled && cfg.soft_aim_fov > 10.0f) {
         const ImVec2 center(sw * 0.5f, sh * 0.5f);
-        draw->AddCircle(center, cfg.soft_aim_fov, WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.52f), 44, 1.5f);
+        const ImU32 fovC = ws.aim_is_writable ? ThemeAccentCol(cfg.theme_id) : IM_COL32(242, 164, 56, 255);
+        draw->AddCircle(center, cfg.soft_aim_fov, WithAlphaU32(fovC, 0.55f), 44, 1.5f);
     }
     if (cfg.esp_enabled && cfg.crosshair_fov && cfg.fov_radius > 1.0f) {
         const ImVec2 center(sw * 0.5f, sh * 0.5f);
@@ -3856,11 +4074,14 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(accent, 0.45f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "Stage 2.10 - Pure External Engine", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "Stage 2.11 - Pure External Engine", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "CODM PID: %d  |  PLY: %d  BOT: %d  |  VP: %s",
                               ws.codm_pid, ws.total_real, ws.total_bots, ws.has_vp ? "LOCKED" : "WAIT");
-                const int32_t my_sk = (ws.local_chip_skill > 0) ? ws.local_chip_skill : ws.local_ult_skill;
+                int32_t my_sk = ws.local_chip_skill;
+                if (my_sk <= 0) my_sk = ws.local_ult_skill;
+                if (my_sk <= 0) my_sk = ws.local_wild_skill;
+                if (my_sk <= 0) my_sk = ws.local_small_skill;
                 std::snprintf(st2, sizeof(st2), "Skills: %s  |  MySkill: %d",
                               ws.skill_decode_status.empty() ? "wait" : ws.skill_decode_status.c_str(), my_sk);
                 DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 38.0f * S), 13.0f * S, WithAlphaU32(accent, op), st1, true);
@@ -3957,17 +4178,18 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 const ImVec2 ab1(ab0.x + availW, ab0.y + 58.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 char astat[128];
-                std::snprintf(astat, sizeof(astat), "External Soft Aimlock: %s",
+                std::snprintf(astat, sizeof(astat), "Soft Aimlock: %s",
                               ws.aim_lock_status.empty() ? "waiting..." : ws.aim_lock_status.c_str());
-                DrawStudioRect(cd, ab0, ab1, 13.0f * S, cardBg, WithAlphaU32(accent, 0.55f * op), 1.1f, dark, op, false);
+                const ImU32 bannerCol = ws.aim_is_writable ? IM_COL32(74, 214, 136, 255) : accent;
+                DrawStudioRect(cd, ab0, ab1, 13.0f * S, cardBg, WithAlphaU32(bannerCol, 0.65f * op), 1.2f, dark, op, false);
                 DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 9.0f * S), 13.5f * S, ink, astat, true);
                 char asub[128];
-                std::snprintf(asub, sizeof(asub), "Zero touch bugs & zero .text hooks | Fire:%s ADS:%s",
+                std::snprintf(asub, sizeof(asub), "Live write-verified (skips read-only Pawn+0x3C0) | Fire:%s ADS:%s",
                               ws.local_is_firing ? "YES" : "no", ws.local_is_aiming ? "YES" : "no");
-                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 31.0f * S), 11.6f * S, muted, asub, false);
+                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 31.0f * S), 11.4f * S, muted, asub, false);
                 ImGui::SetCursorScreenPos(ImVec2(ab0.x, ab1.y + 10.0f * S));
 
-                two_col_toggles("##am_en", "Enable Soft Aimlock", "Smooth angle pull", &cfg.soft_aim_enabled,
+                two_col_toggles("##am_en", "Enable Soft Aimlock", "Write-verified pull", &cfg.soft_aim_enabled,
                                 "##am_hm", "Humanize Deadzone", "No crosshair jitter", &cfg.soft_aim_humanize);
                 two_col_toggles("##am_sb", "Skip Bots", "Real players only", &cfg.soft_aim_skip_bots,
                                 "##am_lk", "Show Lock Reticle", "FOV diamond + HUD", &cfg.esp_closest_lock);
@@ -3989,10 +4211,10 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 ImGui::InvisibleButton("##am_rescan", ImVec2(halfW, bh));
                 if (IsScrollSafeTap()) {
                     g_eng.rescan_aim_req.store(true);
-                    SetToast("Turn camera in-match to lock");
+                    SetToast("Turn camera in-match >8 deg");
                 }
                 DrawStudioRect(cd, btnRow, ImVec2(btnRow.x + halfW, btnRow.y + bh), 12.0f * S, cardBg, border, 1.0f, dark, op, false);
-                const char* rsTxt = "Re-Scan Aim Field";
+                const char* rsTxt = "Re-Scan Writable Aim";
                 const ImVec2 rsSz = CalcFontSz(rsTxt, 13.0f * S, true);
                 DrawUiText(cd, ImVec2(btnRow.x + (halfW - rsSz.x) * 0.5f, btnRow.y + (bh - rsSz.y) * 0.5f), 13.0f * S, ink, rsTxt, true);
 
@@ -4003,7 +4225,7 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                     g_eng.dump_probe_req.store(true);
                 }
                 DrawStudioRect(cd, dp0, ImVec2(dp0.x + halfW, dp0.y + bh), 12.0f * S, WithAlphaU32(accent, 0.85f * op), border, 1.0f, dark, op, false);
-                const char* dpTxt = "Dump Probe & Skill IDs";
+                const char* dpTxt = "Dump Full Probe (80w)";
                 const ImVec2 dpSz = CalcFontSz(dpTxt, 13.0f * S, true);
                 DrawUiText(cd, ImVec2(dp0.x + (halfW - dpSz.x) * 0.5f, dp0.y + (bh - dpSz.y) * 0.5f), 13.0f * S, IM_COL32(255, 255, 255, 255), dpTxt, true);
                 ImGui::SetCursorScreenPos(ImVec2(btnRow.x, btnRow.y + bh + 14.0f * S));
