@@ -1,4 +1,4 @@
-name: GKI 6.1 Module & Overlay Pipeline (v4.8)
+name: GKI 6.1 Module & Overlay Pipeline (v4.9)
 
 on:
   workflow_dispatch:
@@ -131,7 +131,7 @@ jobs:
           ls -lh out_ab_sdk/
       - uses: actions/upload-artifact@v4
         with:
-          name: ab_sdk_dump-arm64-v1_2
+          name: ab_sdk_dump-arm64-v1_3
           path: out_ab_sdk/
 
   build_ab_overlay:
@@ -176,5 +176,5 @@ jobs:
           ls -lh out_ab_overlay/
       - uses: actions/upload-artifact@v4
         with:
-          name: ab_overlay-arm64-v1_2
+          name: ab_overlay-arm64-v1_3
           path: out_ab_overlay/

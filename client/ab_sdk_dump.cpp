@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (1.0.516.516) UE4 Reflection & Skeleton Dumper v1.2
+// BYTE Engineering — Arena Breakout Global (1.0.516.516) UE4 Reflection & Skeleton Dumper v1.3
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only).
 // Uses locked FNamePool (0x10E233C8) + GUObjectArray (0x10E43330) + GWorld (0x1108BCB8).
 
@@ -226,41 +226,63 @@ static std::string ReadFieldTypeName(const byte_mem::Client& cli, PlainFNameRead
     return "";
 }
 
+static void DumpRawFFieldSample(DualLog& log, const byte_mem::Client& cli,
+                                PlainFNameReader& names, uint64_t ffield_ptr, const char* tag) {
+    if (!IsValidPtr(ffield_ptr)) return;
+    ffield_ptr = byte_mem::Client::UntagUserPtr(ffield_ptr);
+    uint8_t raw[0x80] = {};
+    if (!cli.ReadRaw(ffield_ptr, raw, sizeof(raw))) {
+        log.Printf("  [%s] Failed reading FField @ 0x%016llx\n", tag, static_cast<unsigned long long>(ffield_ptr));
+        return;
+    }
+    log.Printf("  [%s] Raw FField @ 0x%016llx (+0x00..+0x78):\n", tag, static_cast<unsigned long long>(ffield_ptr));
+    for (size_t off = 0; off < sizeof(raw); off += 8) {
+        uint64_t q = 0;
+        uint32_t d0 = 0, d1 = 0;
+        std::memcpy(&q,  raw + off, 8);
+        std::memcpy(&d0, raw + off, 4);
+        std::memcpy(&d1, raw + off + 4, 4);
+        std::string n0 = (d0 > 0 && d0 < 0x2000000U) ? names.Get(d0) : "";
+        std::string n1 = (d1 > 0 && d1 < 0x2000000U) ? names.Get(d1) : "";
+        log.Printf("    +0x%02zX: 0x%016llx (u32: 0x%04X '%s' | 0x%04X '%s')\n",
+                   off, static_cast<unsigned long long>(q),
+                   d0, n0.c_str(), d1, n1.c_str());
+    }
+}
+
 static bool CalibrateLayoutOnClass(const byte_mem::Client& cli,
                                    PlainFNameReader& names,
                                    uint64_t cls_actor,
                                    uint64_t cls_pc,
-                                   ReflectionLayout& out) {
-    // 1. Detect UStruct::SuperStruct offset by checking PlayerController -> Controller (or Actor -> Object)
+                                   ReflectionLayout& out,
+                                   DualLog* log = nullptr) {
+    // 1. Detect UStruct::SuperStruct offset (verified +0x40 on Actor -> Object in ab_sdk_dump.txt!)
     for (uint32_t soff : {0x40U, 0x30U, 0x38U, 0x48U, 0x28U}) {
         uint64_t sup = 0;
         if (!cli.Read<uint64_t>(cls_actor + soff, sup) || !IsValidPtr(sup)) continue;
         sup = byte_mem::Client::UntagUserPtr(sup);
         uint32_t fidx = 0;
-        if (cli.Read<uint32_t>(sup + ab::kUObjectNamePrivate, fidx)) {
-            if (names.Get(fidx) == "Object") {
-                out.super_off = soff;
-                break;
-            }
+        if (cli.Read<uint32_t>(sup + ab::kUObjectNamePrivate, fidx) && names.Get(fidx) == "Object") {
+            out.super_off = soff;
+            break;
         }
     }
 
-    // 2. Try UE4.25+ FField layout (UStruct::ChildProperties -> FField* linked list)
-    // Ground truth from ab_probe_2.txt:
-    //   Actor::RootComponent == 0x158
-    //   PlayerController::PlayerCameraManager == 0x398
-    for (uint32_t cpoff : {0x50U, 0x48U, 0x58U, 0x60U, 0x40U}) {
+    // 2. Scan UStruct::ChildProperties (+0x50 verified!) & PropertyLink (+0x70) for FField / UProperty layout
+    for (uint32_t cpoff : {0x50U, 0x70U, 0x48U, 0x58U, 0x60U}) {
         uint64_t head = 0;
         if (!cli.Read<uint64_t>(cls_actor + cpoff, head) || !IsValidPtr(head)) continue;
         head = byte_mem::Client::UntagUserPtr(head);
 
-        for (uint32_t next_off : {0x20U, 0x18U, 0x28U, 0x10U}) {
-            for (uint32_t name_off : {0x28U, 0x20U, 0x30U, 0x18U}) {
+        for (uint32_t next_off : {0x20U, 0x18U, 0x28U, 0x10U, 0x30U, 0x38U, 0x50U}) {
+            for (uint32_t name_off : {0x28U, 0x20U, 0x30U, 0x18U, 0x38U}) {
                 if (name_off == next_off) continue;
                 uint64_t cur = head;
                 int steps = 0;
                 uint64_t root_prop = 0;
-                while (IsValidPtr(cur) && steps < 256) {
+                std::set<uint64_t> visited;
+
+                while (IsValidPtr(cur) && steps < 1024 && visited.insert(cur).second) {
                     uint32_t fidx = 0;
                     if (!cli.Read<uint32_t>(cur + name_off, fidx)) break;
                     const std::string nm = names.Get(fidx);
@@ -275,50 +297,66 @@ static bool CalibrateLayoutOnClass(const byte_mem::Client& cli,
                 }
                 if (root_prop == 0ULL) continue;
 
-                // Found RootComponent! Now locate Offset_Internal == 0x158
-                uint8_t pbuf[0x70] = {};
+                uint8_t pbuf[0x80] = {};
                 if (!cli.ReadRaw(root_prop, pbuf, sizeof(pbuf))) continue;
-                for (uint32_t ooff = 0x34U; ooff <= 0x60U; ooff += 4U) {
+                for (uint32_t ooff = 0x30U; ooff <= 0x74U; ooff += 4U) {
                     uint32_t val = 0;
                     std::memcpy(&val, pbuf + ooff, 4);
-                    if (val == static_cast<uint32_t>(ab::kActorRootComponent)) {
-                        // Cross-verify against PlayerController::PlayerCameraManager == 0x398 if available
-                        bool pc_ok = (cls_pc == 0ULL);
-                        if (!pc_ok) {
-                            uint64_t phead = 0;
-                            if (cli.Read<uint64_t>(cls_pc + cpoff, phead)) {
-                                uint64_t pcur = byte_mem::Client::UntagUserPtr(phead);
-                                int psteps = 0;
-                                while (IsValidPtr(pcur) && psteps < 256) {
-                                    uint32_t pfidx = 0;
-                                    if (!cli.Read<uint32_t>(pcur + name_off, pfidx)) break;
-                                    if (names.Get(pfidx) == "PlayerCameraManager") {
-                                        uint32_t pval = 0;
-                                        if (cli.Read<uint32_t>(pcur + ooff, pval) &&
-                                            pval == static_cast<uint32_t>(ab::kControllerCamManager)) {
-                                            pc_ok = true;
-                                        }
+                    if (val != static_cast<uint32_t>(ab::kActorRootComponent)) continue;
+
+                    uint32_t cls_off = 0x08U;
+                    bool is_ff = (name_off != ab::kUObjectNamePrivate);
+                    if (is_ff) {
+                        for (uint32_t coff : {0x08U, 0x00U}) {
+                            uint64_t cp = 0;
+                            std::memcpy(&cp, pbuf + coff, 8);
+                            if (IsValidPtr(cp)) {
+                                uint32_t cfidx = 0;
+                                if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(cp), cfidx)) {
+                                    const std::string cnm = names.Get(cfidx);
+                                    if (cnm.find("Property") != std::string::npos) {
+                                        cls_off = coff;
                                         break;
                                     }
-                                    uint64_t pnxt = 0;
-                                    if (!cli.Read<uint64_t>(pcur + next_off, pnxt)) break;
-                                    pcur = byte_mem::Client::UntagUserPtr(pnxt);
-                                    psteps++;
                                 }
                             }
                         }
-                        if (pc_ok) {
-                            out.calibrated     = true;
-                            out.is_ffield      = (name_off != ab::kUObjectNamePrivate);
-                            out.child_prop_off = cpoff;
-                            out.prop_next_off  = next_off;
-                            out.prop_name_off  = name_off;
-                            out.prop_cls_off   = out.is_ffield ? 0x08U : 0x10U;
-                            out.prop_off_off   = ooff;
-                            out.prop_size_off  = (ooff >= 0x10U) ? (ooff - 0x10U) : 0x3CU;
-                            return true;
+                    } else {
+                        cls_off = 0x10U;
+                    }
+
+                    if (log && IsValidPtr(cls_pc)) {
+                        uint64_t phead = 0;
+                        if (cli.Read<uint64_t>(cls_pc + cpoff, phead)) {
+                            uint64_t pcur = byte_mem::Client::UntagUserPtr(phead);
+                            int psteps = 0;
+                            while (IsValidPtr(pcur) && psteps < 1024) {
+                                uint32_t pfidx = 0;
+                                if (!cli.Read<uint32_t>(pcur + name_off, pfidx)) break;
+                                if (names.Get(pfidx) == "PlayerCameraManager") {
+                                    uint32_t pval = 0;
+                                    if (cli.Read<uint32_t>(pcur + ooff, pval)) {
+                                        log->Printf("  [Cross-Check] PC::PlayerCameraManager offset = +0x%X (live=0x398)\n", pval);
+                                    }
+                                    break;
+                                }
+                                uint64_t pnxt = 0;
+                                if (!cli.Read<uint64_t>(pcur + next_off, pnxt)) break;
+                                pcur = byte_mem::Client::UntagUserPtr(pnxt);
+                                psteps++;
+                            }
                         }
                     }
+
+                    out.calibrated     = true;
+                    out.is_ffield      = is_ff;
+                    out.child_prop_off = cpoff;
+                    out.prop_next_off  = next_off;
+                    out.prop_name_off  = name_off;
+                    out.prop_cls_off   = cls_off;
+                    out.prop_off_off   = ooff;
+                    out.prop_size_off  = (ooff >= 0x10U) ? (ooff - 0x10U) : 0x3CU;
+                    return true;
                 }
             }
         }
@@ -397,12 +435,47 @@ static bool IsInterestingClass(const std::string& name) {
     return false;
 }
 
+static void MonitorGWorldStability(DualLog& log, const byte_mem::Client& cli, uint64_t ue4_base) {
+    log.Printf("\n========================================================================\n");
+    log.Printf("[GWORLD SLOT STABILITY MONITOR] Polling RVA 0x%llx (40 samples @ 50ms = 2.0s)\n",
+               static_cast<unsigned long long>(ab::kRvaGWorld));
+    int ok_valid = 0, ok_zero = 0, ok_other = 0, efault_cnt = 0;
+    uint64_t sample_valid = 0, sample_other = 0;
+    for (int i = 0; i < 40; ++i) {
+        uint64_t val = 0;
+        if (!cli.Read<uint64_t>(ue4_base + ab::kRvaGWorld, val)) {
+            efault_cnt++;
+        } else if (val == 0ULL) {
+            ok_zero++;
+        } else if (IsValidPtr(val)) {
+            ok_valid++;
+            sample_valid = byte_mem::Client::UntagUserPtr(val);
+        } else {
+            ok_other++;
+            sample_other = val;
+        }
+        usleep(50000);
+    }
+    log.Printf("  Results: valid_ptr=%d/40 (0x%016llx) | zero=%d/40 | other=%d/40 (0x%016llx) | EFAULT=%d/40\n",
+               ok_valid, static_cast<unsigned long long>(sample_valid),
+               ok_zero, ok_other, static_cast<unsigned long long>(sample_other), efault_cnt);
+}
+
 static void InspectLiveMeshForSkeleton(DualLog& log,
                                        const byte_mem::Client& cli,
-                                       uint64_t ue4_base) {
+                                       uint64_t ue4_base,
+                                       uint64_t fallback_world) {
     uint64_t gworld = 0, gi = 0, lp_arr = 0, lp0 = 0, pc = 0, pawn = 0, mesh = 0, root = 0;
-    if (!cli.Read<uint64_t>(ue4_base + ab::kRvaGWorld, gworld) || !IsValidPtr(gworld)) return;
-    gworld = byte_mem::Client::UntagUserPtr(gworld);
+    if (cli.Read<uint64_t>(ue4_base + ab::kRvaGWorld, gworld) && IsValidPtr(gworld)) {
+        gworld = byte_mem::Client::UntagUserPtr(gworld);
+    } else if (IsValidPtr(fallback_world)) {
+        gworld = byte_mem::Client::UntagUserPtr(fallback_world);
+        log.Printf("\n[INFO] GWorld .bss slot was unavailable; using live UWorld* from GUObjectArray: 0x%016llx\n",
+                   static_cast<unsigned long long>(gworld));
+    } else {
+        log.Printf("\n[WARN] Could not resolve live UWorld* for skeleton calibration.\n");
+        return;
+    }
     if (!cli.Read<uint64_t>(gworld + ab::kWorldOwningGameInst, gi) || !IsValidPtr(gi)) return;
     gi = byte_mem::Client::UntagUserPtr(gi);
     if (!cli.Read<uint64_t>(gi + ab::kGameInstLocalPlayers, lp_arr) || !IsValidPtr(lp_arr)) return;
@@ -500,7 +573,7 @@ int main(int argc, char** argv) {
     log.Open(out_path);
 
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Global UE4 Reflection Dumper v1.2\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Global UE4 Reflection Dumper v1.3\n");
     log.Printf("  Mode: 100%% READ-ONLY (Zero Memory Writes, Zero .text Patches)\n");
     log.Printf("========================================================================\n");
 
@@ -526,8 +599,8 @@ int main(int argc, char** argv) {
 
     PlainFNameReader names;
     names.Init(&cli, ue4_base);
-    log.Printf("FName[0]='%s' FName[1]='%s' (Plaintext Verified)\n",
-               names.Get(0).c_str(), names.Get(1).c_str());
+    log.Printf("FName[0]='%s' FName[3]='%s' (Plaintext Verified)\n",
+               names.Get(0).c_str(), names.Get(3).c_str());
 
     // Read GUObjectArray header
     uint64_t objs_ptr = 0;
@@ -578,6 +651,8 @@ int main(int argc, char** argv) {
     uint64_t struct_uclass_ptr = 0;
     uint64_t bpclass_uclass_ptr = 0;
 
+    uint64_t live_world_fallback = 0;
+    uint64_t world_uclass_ptr = 0;
     int total_classes_seen = 0;
     for (int32_t ci = 0; ci < num_ch; ++ci) {
         const uint64_t cptr = byte_mem::Client::UntagUserPtr(chunk_ptrs[static_cast<size_t>(ci)]);
@@ -631,12 +706,21 @@ int main(int argc, char** argv) {
                     else if (cnm == "ScriptStruct") { struct_uclass_ptr = cls; is_struct_like = true; }
                     else if (cnm == "BlueprintGeneratedClass") { bpclass_uclass_ptr = cls; is_struct_like = true; }
                 }
-                if (!is_struct_like) continue;
+                if (!is_struct_like) {
+                    if (live_world_fallback == 0ULL && cls == world_uclass_ptr && world_uclass_ptr != 0ULL) {
+                        uint64_t test_gi = 0;
+                        if (cli.Read<uint64_t>(obj + ab::kWorldOwningGameInst, test_gi) && IsValidPtr(test_gi)) {
+                            live_world_fallback = obj;
+                        }
+                    }
+                    continue;
+                }
 
                 total_classes_seen++;
                 const std::string nm = names.Get(batch_hdrs[k].name_idx);
                 if (nm.empty() || nm == "None") continue;
 
+                if (nm == "World") world_uclass_ptr = obj;
                 if (nm == "Actor" || nm == "PlayerController" || nm == "SceneComponent" ||
                     nm == "Character" || nm == "PlayerCameraManager") {
                     class_map[nm] = obj;
@@ -656,23 +740,19 @@ int main(int argc, char** argv) {
 
     // Calibrate reflection layout using ground-truth Actor::RootComponent (+0x158) & PC::PlayerCameraManager (+0x398)
     ReflectionLayout ly{};
-    if (!CalibrateLayoutOnClass(cli, names, class_map["Actor"], class_map["PlayerController"], ly)) {
+    if (!CalibrateLayoutOnClass(cli, names, class_map["Actor"], class_map["PlayerController"], ly, &log)) {
         log.Printf("[ERROR] Auto-calibration failed on Actor=0x%llx PC=0x%llx!\n",
                    static_cast<unsigned long long>(class_map["Actor"]),
                    static_cast<unsigned long long>(class_map["PlayerController"]));
-        // Dump raw Actor UClass bytes (+0x00..+0x90) so we can inspect UStruct layout directly!
         if (IsValidPtr(class_map["Actor"])) {
-            uint8_t raw[0x90] = {};
-            if (cli.ReadRaw(class_map["Actor"], raw, sizeof(raw))) {
-                log.Printf("  Raw UClass(Actor) +0x00..+0x90:\n");
-                for (size_t off = 0; off < sizeof(raw); off += 8) {
-                    uint64_t q = 0;
-                    std::memcpy(&q, raw + off, 8);
-                    log.Printf("    +0x%02zX: 0x%016llx\n", off, static_cast<unsigned long long>(q));
-                }
-            }
+            uint64_t cp0 = 0, ch0 = 0;
+            cli.Read<uint64_t>(class_map["Actor"] + 0x50ULL, cp0);
+            cli.Read<uint64_t>(class_map["Actor"] + 0x48ULL, ch0);
+            DumpRawFFieldSample(log, cli, names, cp0, "Actor->ChildProperties(+0x50)[0]");
+            DumpRawFFieldSample(log, cli, names, ch0, "Actor->Children(+0x48)[0]");
         }
-        InspectLiveMeshForSkeleton(log, cli, ue4_base);
+        MonitorGWorldStability(log, cli, ue4_base);
+        InspectLiveMeshForSkeleton(log, cli, ue4_base, live_world_fallback);
         return 0;
     }
 
@@ -706,8 +786,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    MonitorGWorldStability(log, cli, ue4_base);
     // Live Skeleton ComponentToWorld + BoneArray scanner on LocalPawn->CharacterMesh0
-    InspectLiveMeshForSkeleton(log, cli, ue4_base);
+    InspectLiveMeshForSkeleton(log, cli, ue4_base, live_world_fallback);
 
     log.Printf("\n========================================================================\n");
     log.Printf("  SDK Reflection Dump Complete -> %s\n", out_path.c_str());

@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 1 Pure-External Visuals Overlay v1.2
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 1 Pure-External Visuals Overlay v1.3 (Zero-Blink Heap World Cache)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -143,6 +143,7 @@ struct WorldSnapshot {
     uint64_t local_pawn = 0;
     uint32_t root_loc_off = static_cast<uint32_t>(ab::kSceneRelLocation);
     std::string map_name = "WAIT";
+    std::string gw_diag = "WAIT";
     Ue4Camera cam{};
     bool has_local_pos = false;
     byte_mem::Vec3 local_pos{};
@@ -809,6 +810,11 @@ static void ReaderThreadMain() {
 
     int32_t cached_pid = -1;
     uint64_t cached_ue4 = 0;
+    uint64_t cached_gworld = 0;       // Heap UWorld* kept alive across transient .bss PROT_NONE/0x0 drops!
+    uint64_t cached_cam_mgr = 0;      // Heap PlayerCameraManager* fallback
+    Ue4Camera last_good_cam{};
+    int cam_miss_ticks = 0;
+    int gw_miss_ticks = 0;
     uint32_t pid_tick = 0;
     uint32_t verified_loc_off = static_cast<uint32_t>(ab::kSceneRelLocation);
     bool loc_off_calibrated = false;
@@ -826,6 +832,11 @@ static void ReaderThreadMain() {
             if (pid != cached_pid) {
                 cached_pid = pid;
                 cached_ue4 = 0;
+                cached_gworld = 0;
+                cached_cam_mgr = 0;
+                last_good_cam = Ue4Camera{};
+                cam_miss_ticks = 0;
+                gw_miss_ticks = 0;
                 loc_off_calibrated = false;
                 verified_loc_off = static_cast<uint32_t>(ab::kSceneRelLocation);
                 fnames.Reset(0);
@@ -849,9 +860,33 @@ static void ReaderThreadMain() {
         ws.root_loc_off = verified_loc_off;
 
         if (cached_pid > 0 && cached_ue4 != 0) {
+            uint64_t raw_gw = 0;
+            const bool gw_rd_ok = cli.Read<uint64_t>(cached_ue4 + ab::kRvaGWorld, raw_gw);
             uint64_t gworld = 0;
-            if (cli.Read<uint64_t>(cached_ue4 + ab::kRvaGWorld, gworld) && IsValidPtr(gworld)) {
-                gworld = byte_mem::Client::UntagUserPtr(gworld);
+
+            if (gw_rd_ok && IsValidPtr(raw_gw)) {
+                gworld = byte_mem::Client::UntagUserPtr(raw_gw);
+                cached_gworld = gworld;
+                gw_miss_ticks = 0;
+                ws.gw_diag = "LIVE";
+            } else if (cached_gworld != 0) {
+                // Verify cached heap UWorld* is still alive (PersistentLevel pointer intact on heap)
+                uint64_t chk_lvl = 0;
+                if (cli.Read<uint64_t>(cached_gworld + ab::kWorldPersistentLevel, chk_lvl) && IsValidPtr(chk_lvl)) {
+                    gworld = cached_gworld;
+                    gw_miss_ticks = 0;
+                    ws.gw_diag = gw_rd_ok ? "CACHE(0x0)" : "CACHE(EFAULT)";
+                } else if (++gw_miss_ticks > 25) {
+                    cached_gworld = 0;
+                    cached_cam_mgr = 0;
+                    last_good_cam = Ue4Camera{};
+                    ws.gw_diag = "EXPIRED";
+                }
+            } else {
+                ws.gw_diag = gw_rd_ok ? "SLOT=0x0" : "SLOT=EFAULT";
+            }
+
+            if (gworld != 0) {
                 ws.gworld = gworld;
 
                 uint32_t wfidx = 0;
@@ -876,13 +911,24 @@ static void ReaderThreadMain() {
                                 }
                                 if (cli.Read<uint64_t>(pc + ab::kControllerCamManager, cam_mgr) && IsValidPtr(cam_mgr)) {
                                     cam_mgr = byte_mem::Client::UntagUserPtr(cam_mgr);
-                                    if (!ReadValidPov(cli, cam_mgr, ab::kCamMgrPovPrimary, ws.cam)) {
-                                        ReadValidPov(cli, cam_mgr, ab::kCamMgrPovFallback, ws.cam);
-                                    }
+                                    cached_cam_mgr = cam_mgr;
                                 }
                             }
                         }
                     }
+                }
+
+                // Read live CameraCachePrivate.POV from PlayerCameraManager (using cached heap pointer if chain blips)
+                if (cached_cam_mgr != 0) {
+                    if (!ReadValidPov(cli, cached_cam_mgr, ab::kCamMgrPovPrimary, ws.cam)) {
+                        ReadValidPov(cli, cached_cam_mgr, ab::kCamMgrPovFallback, ws.cam);
+                    }
+                }
+                if (ws.cam.valid) {
+                    last_good_cam = ws.cam;
+                    cam_miss_ticks = 0;
+                } else if (last_good_cam.valid && ++cam_miss_ticks <= 15) {
+                    ws.cam = last_good_cam;
                 }
 
                 // 2. Auto-verify RootComponent RelativeLocation offset against live camera on LocalPawn
@@ -1822,12 +1868,12 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v1.2", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v1.3", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "PID: %d | Map: %s | Cam: %s | Root:+0x%X",
                               ws.pid, ws.map_name.c_str(), ws.cam.valid ? "LOCKED" : "WAIT", ws.root_loc_off);
-                std::snprintf(st2, sizeof(st2), "Actors:%d | Hostiles:%d | Containers:%d | Items:%d",
-                              ws.total_actors, ws.count_chars, ws.count_containers, ws.count_items);
+                std::snprintf(st2, sizeof(st2), "GW:%s | Actors:%d | Hostiles:%d | C:%d I:%d",
+                              ws.gw_diag.c_str(), ws.total_actors, ws.count_chars, ws.count_containers, ws.count_items);
                 DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 37.0f * S), 12.8f * S, WithAlphaU32(acc, op), st1, true);
                 DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 57.0f * S), 12.0f * S, muted, st2, false);
                 ImGui::SetCursorScreenPos(ImVec2(hp0.x, hp1.y + 10.0f * S));
