@@ -9,7 +9,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
- * BYTE Stage 2.4 — Direct SurfaceControl Overlay Host (Zero WindowManager).
+ * BYTE Stage 2.5 — Direct SurfaceControl Overlay Host (Zero WindowManager).
  * - ALWAYS keeps setTrustedOverlay(true) so Android 12-15 InputDispatcher NEVER blocks
  *   game touches underneath the overlay when toggling Screenshot visibility!
  * - Uses z=100000 when visible in screenshots and z=MAX_INT + SECURE + SKIP_SCREENSHOT when Streamproof is ON.
@@ -202,7 +202,7 @@ public final class ByteOverlayHost {
         final String devPath = (args.length > 0) ? args[0] : "/dev/diag_ipc0";
         final String libPath = (args.length > 1) ? args[1] : "/data/local/tmp/libbyte_overlay.so";
 
-        System.out.println("[HOST] BYTE Stage 2.4 Pure-External SurfaceControl Host starting (pid=" + Process.myPid() + ")");
+        System.out.println("[HOST] BYTE Stage 2.5 Pure-External SurfaceControl Host starting (pid=" + Process.myPid() + ")");
         System.load(libPath);
         System.out.println("[HOST] Loaded native library: " + libPath);
 

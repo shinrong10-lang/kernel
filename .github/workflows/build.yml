@@ -1,4 +1,4 @@
-name: GKI 6.1 Module & Overlay Pipeline (v3.9)
+name: GKI 6.1 Module & Overlay Pipeline (v4.0)
 
 on:
   workflow_dispatch:
@@ -69,6 +69,7 @@ jobs:
             -DIMGUI_IMPL_OPENGL_ES3 \
             -Iinclude -Iclient -Ioverlay -Ithird_party/imgui -Ithird_party/imgui/backends \
             overlay/byte_overlay.cpp \
+            overlay/StudioFonts.cpp \
             third_party/imgui/imgui.cpp \
             third_party/imgui/imgui_draw.cpp \
             third_party/imgui/imgui_tables.cpp \
@@ -91,5 +92,5 @@ jobs:
           ls -lh out_stage2/
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_overlay-arm64-stage2_4
+          name: byte_overlay-arm64-stage2_5
           path: out_stage2/
