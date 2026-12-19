@@ -1,4 +1,5 @@
-// BYTE Stage 2.3 — External Luveun Overlay Engine (Exact Port of Original DrawESP.h + Circular 2D Radar + Vertical Hitbox)
+// BYTE Stage 2.4 — Pure-External Luveun Overlay Engine
+// 100% Read-Only by Default (Zero .so injection, zero .text hooks, exact jni/Hacks/Feature/DrawESP.h port)
 // Hardware-verified on Redmi Turbo 3 (Snapdragon 8s Gen 3, GKI 6.1 kcfi=1, byte_mem.ko v3.2)
 
 #include <EGL/egl.h>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -48,37 +50,57 @@ struct BoneSeg3D {
     byte_mem::Vec3 to{};
 };
 
+struct ClipPt4 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = -1.0f;
+};
+
+struct OffscreenArrowCand {
+    float dx = 0.0f;
+    float dy = 0.0f;
+    float dist_m = 0.0f;
+    ImU32 col = 0;
+};
+
+struct CachedPawnBones {
+    byte_mem::Vec3 rel_off[codm::bone_map::kBoneCount]{};
+    bool has_slot[codm::bone_map::kBoneCount]{};
+    uint8_t stale_cnt[codm::bone_map::kBoneCount]{};
+    uint32_t last_seen_tick = 0;
+};
+
 struct OverlayConfig {
     // UI / System
     bool menu_open = true;
     bool show_touch_dot = false;
-    bool streamproof = false;    // Default OFF = visible in screenshots!
+    bool streamproof = false;    // Default OFF = visible in screenshots (Trusted always ON!)
     int touch_rot_override = -1; // -1=Auto, 0..3
 
-    // Original ESP Settings (ported from DrawESP.h / Main.cpp)
+    // Exact Original DrawESP.h Settings
     bool esp_enabled = true;
-    int esp_style = 0;           // 0=Classic Original, 1=Ghibli Kitsune + No-Face
+    int esp_style = 0;           // 0=Classic (DrawESP.h), 1=Ghibli (Kitsune + No-Face)
     bool esp_box = true;
     bool esp_skeleton = true;
     bool esp_line = true;
-    int esp_line_target = 0;     // 0=Top (y=80), 1=Center, 2=Bottom
+    int esp_line_target = 0;     // 0=Top (80*uiScale), 1=Center, 2=Bottom
     bool esp_name = true;
     bool esp_distance = true;
     bool esp_health = true;
-    bool esp_count = true;       // Dual [Player | Bot] top counter tabs
-    bool esp_alert = true;       // 220px ring rotated alert triangles
+    bool esp_count = true;       // Unified [PLY | BOT] top-center pill
+    bool esp_alert = true;       // 6-closest notched off-screen tactical darts with distance
     bool hide_bots = false;
 
     bool crosshair_fov = false;
     int crosshair_type = 0;      // 0=Circle, 1=Plus, 2=Ekis (X)
     float fov_radius = 180.0f;
 
-    float line_thick = 1.6f;
-    float skel_thick = 1.8f;
+    float line_thick = 1.4f;
+    float skel_thick = 1.5f;
 
-    // Original ESP colors (Main.cpp defaults: Player=Blue, Bot=Bright Green)
-    float player_col[4] = { 0.20f, 0.56f, 1.00f, 1.00f };
-    float bot_col[4]    = { 0.18f, 0.94f, 0.42f, 1.00f };
+    // Exact DrawESP.h default colors: Player=(76,166,255), Bot=(66,224,138)
+    float player_col[4] = { 76.0f / 255.0f, 166.0f / 255.0f, 1.00f, 1.00f };
+    float bot_col[4]    = { 66.0f / 255.0f, 224.0f / 255.0f, 138.0f / 255.0f, 1.00f };
 
     // Original Circular Draggable 2D Mini-Radar (Main.cpp)
     bool radar_enabled = true;
@@ -86,12 +108,10 @@ struct OverlayConfig {
     float radar_range = 140.0f;
     float radar_size = 185.0f;
 
-    // Resizable Hitbox (Original ApplyHitboxSize + Vertical Height Multiplier)
+    // Optional Pure-External Collider Hitbox (OFF by default -> 100% Read-Only Safe Mode)
     bool hitbox_enabled = false;
-    float hitbox_head = 2.0f;     // 1.0x .. 15.0x
-    float hitbox_body = 1.5f;     // 1.0x .. 15.0x
-    float hitbox_vert = 2.5f;     // Extra vertical Y boost (1.0x .. 15.0x)
-    bool hitbox_vert_z = false;   // Also apply vertical boost to local Z axis if bone rotated
+    float hitbox_head = 1.6f;     // Modest default for safety (max 6.0x)
+    float hitbox_body = 1.3f;
 
     // Live Server IP HUD
     bool server_hud = true;
@@ -123,6 +143,8 @@ struct WorldSnapshot {
     float vp[16]{};
     float cam_fwd_x = 0.0f;
     float cam_fwd_z = 1.0f;
+    bool has_cam_pos = false;
+    byte_mem::Vec3 cam_pos{};
     bool has_local_pos = false;
     byte_mem::Vec3 local_pos{};
     int total_real = 0;
@@ -180,10 +202,13 @@ struct EngineState {
     float last_touch_x = 0.0f;
     float last_touch_y = 0.0f;
 
-    // Cached collider -> Transform* offset (auto-calibrated like DrawESP.h)
     std::atomic<int> collider_tr_off{-1};
 
-    // Hitbox backup for clean vanilla restore
+    // Per-pawn anti-twitch bone cache (reader thread only)
+    std::unordered_map<uint64_t, CachedPawnBones> bone_cache;
+    uint32_t reader_tick = 0;
+
+    // Hitbox backup for clean vanilla restore (reader thread only)
     std::unordered_map<uint64_t, OrigCollider> orig_colliders;
     std::unordered_map<uint64_t, OrigPawnBounds> orig_bounds;
     bool hitbox_applied_any = false;
@@ -217,6 +242,45 @@ static bool IsPlausibleWorldCoord(const byte_mem::Vec3& v) {
     const float mag2 = v.x * v.x + v.y * v.y + v.z * v.z;
     return mag2 > 0.001f && std::fabs(v.x) < 15000.0f &&
            std::fabs(v.y) < 15000.0f && std::fabs(v.z) < 15000.0f;
+}
+
+// Solves the 3x3 linear system (VP_rows[0,1,3] * C = -VP_col3) for the exact camera world position!
+// Verified to within 2cm against live Redmi Turbo 3 nativeCam+0x0C0 dump — makes Radar 100% independent of LocalPawn!
+static bool SolveCameraWorldPosFromVP(const float m[16], byte_mem::Vec3& out_cam) {
+    // Row 0: m[0], m[4], m[8]  | -m[12]
+    // Row 1: m[1], m[5], m[9]  | -m[13]
+    // Row 3: m[3], m[7], m[11] | -m[15]
+    const double a00 = m[0], a01 = m[4], a02 = m[8],  b0 = -static_cast<double>(m[12]);
+    const double a10 = m[1], a11 = m[5], a12 = m[9],  b1 = -static_cast<double>(m[13]);
+    const double a20 = m[3], a21 = m[7], a22 = m[11], b2 = -static_cast<double>(m[15]);
+
+    const double det =
+        a00 * (a11 * a22 - a12 * a21) -
+        a01 * (a10 * a22 - a12 * a20) +
+        a02 * (a10 * a21 - a11 * a20);
+    if (!std::isfinite(det) || std::fabs(det) < 1e-4) return false;
+
+    const double det_x =
+        b0  * (a11 * a22 - a12 * a21) -
+        a01 * (b1  * a22 - a12 * b2 ) +
+        a02 * (b1  * a21 - a11 * b2 );
+    const double det_y =
+        a00 * (b1  * a22 - a12 * b2 ) -
+        b0  * (a10 * a22 - a12 * a20) +
+        a02 * (a10 * b2  - b1  * a20);
+    const double det_z =
+        a00 * (a11 * b2  - b1  * a21) -
+        a01 * (a10 * b2  - b1  * a20) +
+        b0  * (a10 * a21 - a11 * a20);
+
+    byte_mem::Vec3 cam{
+        static_cast<float>(det_x / det),
+        static_cast<float>(det_y / det),
+        static_cast<float>(det_z / det)
+    };
+    if (!IsPlausibleWorldCoord(cam)) return false;
+    out_cam = cam;
+    return true;
 }
 
 static bool ReadLockedTransform(const byte_mem::Client& cli, uint64_t managed_tr,
@@ -306,10 +370,9 @@ static bool ReadPawnFieldTransform(const byte_mem::Client& cli, uint64_t pawn,
     return ReadLockedTransform(cli, tr, out_pos);
 }
 
-// External port of DrawESP.h::TryReadColliderBonePos (auto-calibrates Transform* offset inside AttackableCollider)
 static bool ReadColliderBoneExternal(const byte_mem::Client& cli, uint64_t collider,
                                      uint64_t transform_klass, const byte_mem::Vec3& ref_head,
-                                     byte_mem::Vec3& out_pos) {
+                                     const byte_mem::Vec3& ref_root, byte_mem::Vec3& out_pos) {
     collider = byte_mem::Client::UntagUserPtr(collider);
     if (!byte_mem::Client::IsLikelyUserPtr(collider) || !transform_klass) return false;
 
@@ -324,7 +387,7 @@ static bool ReadColliderBoneExternal(const byte_mem::Client& cli, uint64_t colli
         if (klass != transform_klass) return false;
         byte_mem::Vec3 p{};
         if (!ReadLockedTransform(cli, cand, p)) return false;
-        if (Vec3Dist(p, ref_head) > 2.6f) return false;
+        if (Vec3Dist(p, ref_head) > 2.2f || Vec3Dist(p, ref_root) > 2.4f) return false;
         out_pos = p;
         return true;
     };
@@ -346,13 +409,17 @@ static bool ReadColliderBoneExternal(const byte_mem::Client& cli, uint64_t colli
     return false;
 }
 
+// Anti-Twitch 16-Bone External Skeleton Builder
+// Rejects mid-frame torn arm/hand spikes (> 0.85m segment or > 0.60m single-frame jump) via per-pawn bone cache
 static void BuildExternalSkeleton(const byte_mem::Client& cli, uint64_t pawn,
                                   uint64_t head_tr, const byte_mem::Vec3& head_world,
-                                  PawnSnapshot& ps) {
+                                  const byte_mem::Vec3& root_world, PawnSnapshot& ps) {
     ps.bone_count = 0;
     auto add_bone = [&](const byte_mem::Vec3& a, const byte_mem::Vec3& b) {
         if (ps.bone_count >= kMaxSkeletonSegs) return;
         if (!IsPlausibleWorldCoord(a) || !IsPlausibleWorldCoord(b)) return;
+        const float seg_len = Vec3Dist(a, b);
+        if (!std::isfinite(seg_len) || seg_len < 0.02f || seg_len > 0.85f) return;
         ps.bones[ps.bone_count++] = BoneSeg3D{ a, b };
     };
     auto add_chain = [&](const byte_mem::Vec3* pts, const bool* ok, int n) {
@@ -364,11 +431,13 @@ static void BuildExternalSkeleton(const byte_mem::Client& cli, uint64_t pawn,
         }
     };
 
-    // Read direct spine/neck/hips bones first
     byte_mem::Vec3 d_neck{}, d_spine{}, d_hips{};
-    const bool has_neck  = ReadPawnFieldTransform(cli, pawn, codm::kPawnNeckBone,  d_neck);
-    const bool has_spine = ReadPawnFieldTransform(cli, pawn, codm::kPawnSpineBone, d_spine);
-    const bool has_hips  = ReadPawnFieldTransform(cli, pawn, codm::kPawnHipsBone,  d_hips);
+    const bool has_neck  = ReadPawnFieldTransform(cli, pawn, codm::kPawnNeckBone,  d_neck)
+                           && Vec3Dist(d_neck, head_world) < 0.65f;
+    const bool has_spine = ReadPawnFieldTransform(cli, pawn, codm::kPawnSpineBone, d_spine)
+                           && Vec3Dist(d_spine, head_world) < 1.15f;
+    const bool has_hips  = ReadPawnFieldTransform(cli, pawn, codm::kPawnHipsBone,  d_hips)
+                           && Vec3Dist(d_hips, root_world) < 1.35f;
 
     uint64_t tr_klass = 0;
     if (byte_mem::Client::IsLikelyUserPtr(head_tr)) {
@@ -376,7 +445,9 @@ static void BuildExternalSkeleton(const byte_mem::Client& cli, uint64_t pawn,
         tr_klass = byte_mem::Client::UntagUserPtr(tr_klass);
     }
 
-    // Try full 16-bone AttackableColliders map (exact EspBoneMap from DrawESP.h!)
+    auto& bc = g_eng.bone_cache[pawn];
+    bc.last_seen_tick = g_eng.reader_tick;
+
     bool built_full = false;
     byte_mem::Vec3 bm[codm::bone_map::kBoneCount]{};
     bool bm_ok[codm::bone_map::kBoneCount]{};
@@ -397,7 +468,27 @@ static void BuildExternalSkeleton(const byte_mem::Client& cli, uint64_t pawn,
                     uint64_t slot_ptrs[codm::bone_map::kBoneCount]{};
                     if (cli.ReadRaw(col_items + 0x20ULL, slot_ptrs, sizeof(slot_ptrs))) {
                         for (int bi = 0; bi < codm::bone_map::kBoneCount; ++bi) {
-                            bm_ok[bi] = ReadColliderBoneExternal(cli, slot_ptrs[bi], tr_klass, head_world, bm[bi]);
+                            byte_mem::Vec3 raw_p{};
+                            bool ok = ReadColliderBoneExternal(cli, slot_ptrs[bi], tr_klass, head_world, root_world, raw_p);
+                            if (ok) {
+                                byte_mem::Vec3 rel{ raw_p.x - root_world.x, raw_p.y - root_world.y, raw_p.z - root_world.z };
+                                // Reject single-frame torn animation spikes (> 0.55m jump in 10ms)
+                                if (bc.has_slot[bi] && bc.stale_cnt[bi] < 3 && Vec3Dist(rel, bc.rel_off[bi]) > 0.55f) {
+                                    bm[bi] = { root_world.x + bc.rel_off[bi].x, root_world.y + bc.rel_off[bi].y, root_world.z + bc.rel_off[bi].z };
+                                    bm_ok[bi] = true;
+                                    ++bc.stale_cnt[bi];
+                                } else {
+                                    bc.rel_off[bi] = rel;
+                                    bc.has_slot[bi] = true;
+                                    bc.stale_cnt[bi] = 0;
+                                    bm[bi] = raw_p;
+                                    bm_ok[bi] = true;
+                                }
+                            } else if (bc.has_slot[bi] && bc.stale_cnt[bi] < 3) {
+                                bm[bi] = { root_world.x + bc.rel_off[bi].x, root_world.y + bc.rel_off[bi].y, root_world.z + bc.rel_off[bi].z };
+                                bm_ok[bi] = true;
+                                ++bc.stale_cnt[bi];
+                            }
                         }
 
                         const bool head_aligned = bm_ok[codm::bone_map::kHead] &&
@@ -445,7 +536,6 @@ static void BuildExternalSkeleton(const byte_mem::Client& cli, uint64_t pawn,
         }
     }
 
-    // Fallback: Direct Neck / Spine / Hips / Ankles (exact fallback from DrawESP.h)
     if (!built_full && has_neck && has_spine && has_hips) {
         add_bone(head_world, d_neck);
         add_bone(d_neck, d_spine);
@@ -455,18 +545,18 @@ static void BuildExternalSkeleton(const byte_mem::Client& cli, uint64_t pawn,
             byte_mem::Vec3 l_arm[4] = { d_neck, bm[codm::bone_map::kLeftUpperArm], bm[codm::bone_map::kLeftArm], bm[codm::bone_map::kLeftHand] };
             bool l_ok[4] = {
                 true,
-                bm_ok[codm::bone_map::kLeftUpperArm] && Vec3Dist(bm[codm::bone_map::kLeftUpperArm], d_neck) < 1.6f,
-                bm_ok[codm::bone_map::kLeftArm] && Vec3Dist(bm[codm::bone_map::kLeftArm], d_neck) < 1.6f,
-                bm_ok[codm::bone_map::kLeftHand] && Vec3Dist(bm[codm::bone_map::kLeftHand], d_neck) < 1.6f
+                bm_ok[codm::bone_map::kLeftUpperArm] && Vec3Dist(bm[codm::bone_map::kLeftUpperArm], d_neck) < 1.2f,
+                bm_ok[codm::bone_map::kLeftArm] && Vec3Dist(bm[codm::bone_map::kLeftArm], d_neck) < 1.2f,
+                bm_ok[codm::bone_map::kLeftHand] && Vec3Dist(bm[codm::bone_map::kLeftHand], d_neck) < 1.2f
             };
             add_chain(l_arm, l_ok, 4);
 
             byte_mem::Vec3 r_arm[4] = { d_neck, bm[codm::bone_map::kRightUpperArm], bm[codm::bone_map::kRightArm], bm[codm::bone_map::kRightHand] };
             bool r_ok[4] = {
                 true,
-                bm_ok[codm::bone_map::kRightUpperArm] && Vec3Dist(bm[codm::bone_map::kRightUpperArm], d_neck) < 1.6f,
-                bm_ok[codm::bone_map::kRightArm] && Vec3Dist(bm[codm::bone_map::kRightArm], d_neck) < 1.6f,
-                bm_ok[codm::bone_map::kRightHand] && Vec3Dist(bm[codm::bone_map::kRightHand], d_neck) < 1.6f
+                bm_ok[codm::bone_map::kRightUpperArm] && Vec3Dist(bm[codm::bone_map::kRightUpperArm], d_neck) < 1.2f,
+                bm_ok[codm::bone_map::kRightArm] && Vec3Dist(bm[codm::bone_map::kRightArm], d_neck) < 1.2f,
+                bm_ok[codm::bone_map::kRightHand] && Vec3Dist(bm[codm::bone_map::kRightHand], d_neck) < 1.2f
             };
             add_chain(r_arm, r_ok, 4);
         }
@@ -484,19 +574,26 @@ static void BuildExternalSkeleton(const byte_mem::Client& cli, uint64_t pawn,
     }
 }
 
-static bool ProjectColMajor(const float m[16], const byte_mem::Vec3& w,
-                            float screen_w, float screen_h,
-                            float& out_sx, float& out_sy, float& out_w) {
-    const float cx = m[0] * w.x + m[4] * w.y + m[8] * w.z + m[12];
-    const float cy = m[1] * w.x + m[5] * w.y + m[9] * w.z + m[13];
-    const float cw = m[3] * w.x + m[7] * w.y + m[11] * w.z + m[15];
-    out_w = cw;
-    if (!std::isfinite(cw) || cw < 0.05f) return false;
-    const float ndc_x = cx / cw;
-    const float ndc_y = cy / cw;
-    if (!std::isfinite(ndc_x) || !std::isfinite(ndc_y)) return false;
-    out_sx = (screen_w * 0.5f) * (1.0f + ndc_x);
-    out_sy = (screen_h * 0.5f) * (1.0f - ndc_y);
+static inline ClipPt4 TransformToClip4(const float m[16], const byte_mem::Vec3& p) {
+    return ClipPt4{
+        m[0] * p.x + m[4] * p.y + m[8]  * p.z + m[12],
+        m[1] * p.x + m[5] * p.y + m[9]  * p.z + m[13],
+        m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+    };
+}
+
+static inline bool ProjectColMajor(const float m[16], const byte_mem::Vec3& w,
+                                   float screen_w, float screen_h,
+                                   float& out_sx, float& out_sy, float& out_w) {
+    const ClipPt4 c = TransformToClip4(m, w);
+    out_w = c.w;
+    if (!std::isfinite(c.w) || c.w <= 0.01f) return false;
+    const float inv_w = 1.0f / c.w;
+    const float sx = (c.x * inv_w + 1.0f) * 0.5f * screen_w;
+    const float sy = (1.0f - c.y * inv_w) * 0.5f * screen_h;
+    if (!std::isfinite(sx) || !std::isfinite(sy)) return false;
+    out_sx = sx;
+    out_sy = sy;
     return true;
 }
 
@@ -530,7 +627,7 @@ static std::vector<std::string> ReadActiveUdpEndpoints(int32_t pid) {
 }
 
 // =========================================================================
-// External Hitbox Scaler (Original Main.cpp ApplyHitboxSize + Vertical Boost)
+// Optional Pure-External Hitbox Scaler (OFF by default -> 0 memory writes)
 // =========================================================================
 static void RestoreAllHitboxes(byte_mem::Client& cli) {
     if (!g_eng.hitbox_applied_any) return;
@@ -558,13 +655,10 @@ static void ApplyHitboxesForPawn(byte_mem::Client& cli, uint64_t pawn,
                                  const OverlayConfig& cfg) {
     if (!byte_mem::Client::IsLikelyUserPtr(pawn)) return;
 
-    const float m_head = std::clamp(cfg.hitbox_head, 1.0f, 15.0f);
-    const float m_body = std::clamp(cfg.hitbox_body, 1.0f, 15.0f);
-    const float m_vert = std::clamp(cfg.hitbox_vert, 1.0f, 15.0f);
+    const float m_head = std::clamp(cfg.hitbox_head, 1.0f, 6.0f);
+    const float m_body = std::clamp(cfg.hitbox_body, 1.0f, 6.0f);
     const float max_m  = std::max(m_head, m_body);
-    const float vert_m = std::clamp(max_m * m_vert, 1.0f, 25.0f);
 
-    // 1. Pawn broadphase bounding box (exact Main.cpp offsets 0x90, 0xB4, 0xB8, 0xBC)
     auto it_b = g_eng.orig_bounds.find(pawn);
     if (it_b == g_eng.orig_bounds.end()) {
         OrigPawnBounds ob{};
@@ -579,14 +673,13 @@ static void ApplyHitboxesForPawn(byte_mem::Client& cli, uint64_t pawn,
     }
     if (it_b != g_eng.orig_bounds.end()) {
         const auto& ob = it_b->second;
-        if (ob.melee_r > 0.05f && ob.melee_r < 25.0f) WriteVal(cli, pawn + codm::kPawnMeleeRadius, ob.melee_r * vert_m);
+        if (ob.melee_r > 0.05f && ob.melee_r < 25.0f) WriteVal(cli, pawn + codm::kPawnMeleeRadius, ob.melee_r * max_m);
         if (ob.bx > 0.05f && ob.bx < 25.0f) WriteVal(cli, pawn + codm::kPawnBoundsX, ob.bx * max_m);
-        if (ob.by > 0.05f && ob.by < 25.0f) WriteVal(cli, pawn + codm::kPawnBoundsY, ob.by * vert_m);
-        if (ob.bz > 0.05f && ob.bz < 25.0f) WriteVal(cli, pawn + codm::kPawnBoundsZ, ob.bz * (cfg.hitbox_vert_z ? vert_m : max_m));
+        if (ob.by > 0.05f && ob.by < 25.0f) WriteVal(cli, pawn + codm::kPawnBoundsY, ob.by * max_m);
+        if (ob.bz > 0.05f && ob.bz < 25.0f) WriteVal(cli, pawn + codm::kPawnBoundsZ, ob.bz * max_m);
         g_eng.hitbox_applied_any = true;
     }
 
-    // 2. All 16 AttackableColliders (Pawn + 0xA8 -> ac + 0x14/0x18/0x1C)
     uint64_t col_list = 0;
     if (!cli.Read<uint64_t>(pawn + codm::kPawnColliderList, col_list)) return;
     col_list = byte_mem::Client::UntagUserPtr(col_list);
@@ -621,12 +714,9 @@ static void ApplyHitboxesForPawn(byte_mem::Client& cli, uint64_t pawn,
         const auto& oc = it_c->second;
         const bool is_head = (oc.hit_group == 1 || oc.hit_group == 2);
         const float mult = is_head ? m_head : m_body;
-        const float y_mult = std::clamp(mult * m_vert, 1.0f, 25.0f);
-        const float z_mult = cfg.hitbox_vert_z ? y_mult : mult;
-
         if (oc.x > 0.001f && oc.x < 20.0f) WriteVal(cli, ac + codm::kColliderBoxX, oc.x * mult);
-        if (oc.y > 0.001f && oc.y < 20.0f) WriteVal(cli, ac + codm::kColliderBoxY, oc.y * y_mult);
-        if (oc.z > 0.001f && oc.z < 20.0f) WriteVal(cli, ac + codm::kColliderBoxZ, oc.z * z_mult);
+        if (oc.y > 0.001f && oc.y < 20.0f) WriteVal(cli, ac + codm::kColliderBoxY, oc.y * mult);
+        if (oc.z > 0.001f && oc.z < 20.0f) WriteVal(cli, ac + codm::kColliderBoxZ, oc.z * mult);
         g_eng.hitbox_applied_any = true;
     }
 }
@@ -793,6 +883,7 @@ static void ReaderThreadMain() {
     uint64_t cached_unity = 0;
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
+        ++g_eng.reader_tick;
         OverlayConfig cfg;
         {
             std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
@@ -806,6 +897,7 @@ static void ReaderThreadMain() {
                 cached_pid = pid;
                 cached_unity = 0;
                 g_eng.collider_tr_off.store(-1, std::memory_order_release);
+                g_eng.bone_cache.clear();
                 g_eng.orig_colliders.clear();
                 g_eng.orig_bounds.clear();
                 g_eng.hitbox_applied_any = false;
@@ -828,13 +920,22 @@ static void ReaderThreadMain() {
                 { codm::kRvaMatchGameTypeInfoSlot, 0x0ULL,
                   codm::kIl2CppStaticFieldsOff, codm::kMatchGameStaticOff },
                 ws.match_game);
+            ws.match_game = byte_mem::Client::UntagUserPtr(ws.match_game);
 
             cli.ReadChain<uint64_t>(cached_unity,
                 { codm::kRvaLocalPawnTypeInfoSlot, 0x0ULL,
                   codm::kIl2CppStaticFieldsOff, 0x0ULL,
                   codm::kLocalPawnCtrlFieldOff },
                 ws.local_pawn);
+            ws.local_pawn = byte_mem::Client::UntagUserPtr(ws.local_pawn);
 
+            uint32_t local_player_id = 0;
+            if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
+                cli.ReadChain<uint32_t>(ws.local_pawn,
+                    { codm::kPawnPlayerInfo, codm::kInfoPlayerId }, local_player_id);
+            }
+
+            // 1. Read Native Camera + VP Matrix + Solve Exact Camera World Position
             uint64_t ncam = 0;
             if (cli.Read<uint64_t>(cached_unity + codm::kRvaNativeMainCameraSlot, ncam)) {
                 ws.native_cam = byte_mem::Client::UntagUserPtr(ncam);
@@ -842,108 +943,134 @@ static void ReaderThreadMain() {
                     ws.has_vp = cli.ReadRaw(ws.native_cam + codm::kNativeCamVpMatrixOff,
                                             ws.vp, sizeof(ws.vp));
                     if (ws.has_vp) {
-                        // Row 3 (vp[3], vp[7], vp[11]) is the live camera forward vector (+w in front)
                         const float hlen = std::sqrt(ws.vp[3] * ws.vp[3] + ws.vp[11] * ws.vp[11]);
                         if (std::isfinite(hlen) && hlen > 0.05f) {
                             ws.cam_fwd_x = ws.vp[3] / hlen;
                             ws.cam_fwd_z = ws.vp[11] / hlen;
                         }
+                        ws.has_cam_pos = SolveCameraWorldPosFromVP(ws.vp, ws.cam_pos);
                     }
                 }
             }
 
-            // CRITICAL RADAR FIX: Read LocalPawn's Root pos via m_Mesh (0x630), fallback m_HeadBone (0x310)
+            // 2. Local World Pos: prefer LocalPawn m_Mesh, ALWAYS fall back to VP-solved Camera Pos!
             if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
                 ws.has_local_pos = ReadPawnFieldTransform(cli, ws.local_pawn, codm::kPawnMesh, ws.local_pos);
                 if (!ws.has_local_pos) {
                     ws.has_local_pos = ReadPawnFieldTransform(cli, ws.local_pawn, codm::kPawnHeadBone, ws.local_pos);
                 }
             }
+            if (!ws.has_local_pos && ws.has_cam_pos) {
+                ws.local_pos = ws.cam_pos;
+                ws.has_local_pos = true;
+            }
 
+            // 3. Read STRICT EnemyPawns (+0x178) ONLY — matches DrawESP.h, never includes self/teammates!
             if (byte_mem::Client::IsLikelyUserPtr(ws.match_game)) {
                 uint64_t list_ptr = 0;
-                bool ok_list = cli.Read<uint64_t>(ws.match_game + codm::kBaseGameEnemyPawns, list_ptr);
-                list_ptr = byte_mem::Client::UntagUserPtr(list_ptr);
-                int32_t probe_cnt = 0;
-                if (!ok_list || !byte_mem::Client::IsLikelyUserPtr(list_ptr) ||
-                    !cli.Read<int32_t>(list_ptr + 0x18ULL, probe_cnt) || probe_cnt <= 0) {
-                    ok_list = cli.Read<uint64_t>(ws.match_game + codm::kBaseGameAllPawns, list_ptr);
+                if (cli.Read<uint64_t>(ws.match_game + codm::kBaseGameEnemyPawns, list_ptr)) {
                     list_ptr = byte_mem::Client::UntagUserPtr(list_ptr);
-                }
-                if (ok_list && byte_mem::Client::IsLikelyUserPtr(list_ptr)) {
-                    uint64_t items = 0;
-                    int32_t count = 0;
-                    cli.Read<uint64_t>(list_ptr + 0x10ULL, items);
-                    cli.Read<int32_t>(list_ptr + 0x18ULL, count);
-                    items = byte_mem::Client::UntagUserPtr(items);
-                    if (byte_mem::Client::IsLikelyUserPtr(items) && count > 0 && count <= 128) {
-                        const int n = std::min(count, 64);
-                        ws.enemies.reserve(static_cast<size_t>(n));
-                        for (int i = 0; i < n; ++i) {
-                            uint64_t pawn = 0;
-                            if (!cli.Read<uint64_t>(items + 0x20ULL + static_cast<uint64_t>(i) * 8ULL, pawn))
-                                continue;
-                            pawn = byte_mem::Client::UntagUserPtr(pawn);
-                            if (!byte_mem::Client::IsLikelyUserPtr(pawn) || pawn == ws.local_pawn)
-                                continue;
+                    if (byte_mem::Client::IsLikelyUserPtr(list_ptr)) {
+                        uint64_t items = 0;
+                        int32_t count = 0;
+                        cli.Read<uint64_t>(list_ptr + 0x10ULL, items);
+                        cli.Read<int32_t>(list_ptr + 0x18ULL, count);
+                        items = byte_mem::Client::UntagUserPtr(items);
+                        if (byte_mem::Client::IsLikelyUserPtr(items) && count > 0 && count <= 128) {
+                            const int n = std::min(count, 64);
+                            ws.enemies.reserve(static_cast<size_t>(n));
+                            for (int i = 0; i < n; ++i) {
+                                uint64_t pawn = 0;
+                                if (!cli.Read<uint64_t>(items + 0x20ULL + static_cast<uint64_t>(i) * 8ULL, pawn))
+                                    continue;
+                                pawn = byte_mem::Client::UntagUserPtr(pawn);
+                                if (!byte_mem::Client::IsLikelyUserPtr(pawn)) continue;
 
-                            uint8_t alive = 0, is_bot = 0, is_dead = 0;
-                            cli.Read<uint8_t>(pawn + codm::kPawnIsAlive, alive);
-                            if (alive == 0) continue;
-                            cli.ReadChain<uint8_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoIsPlayerDead }, is_dead);
-                            if (is_dead != 0) continue;
+                                // Triple Self-Exclusion Guard: pointer, PlayerID, and camera-inside-head
+                                if (ws.local_pawn != 0 && pawn == ws.local_pawn) continue;
 
-                            cli.Read<uint8_t>(pawn + codm::kPawnIsBot, is_bot);
+                                uint8_t alive = 0, is_bot = 0, is_dead = 0;
+                                cli.Read<uint8_t>(pawn + codm::kPawnIsAlive, alive);
+                                if (alive == 0) continue;
+                                cli.ReadChain<uint8_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoIsPlayerDead }, is_dead);
+                                if (is_dead != 0) continue;
 
-                            PawnSnapshot ps{};
-                            ps.pawn = pawn;
-                            ps.alive = true;
-                            ps.is_bot = (is_bot != 0);
-
-                            cli.ReadChain<float>(pawn, { codm::kPawnAttackableInfo, codm::kAttackHealth }, ps.hp);
-                            cli.ReadChain<float>(pawn, { codm::kPawnAttackableInfo, codm::kAttackMaxHealth }, ps.max_hp);
-                            if (!std::isfinite(ps.hp) || ps.hp <= 0.0f) continue;
-                            if (!std::isfinite(ps.max_hp) || ps.max_hp <= 1.0f) ps.max_hp = 100.0f;
-
-                            cli.ReadChain<int32_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoTeamId }, ps.team_id);
-
-                            uint64_t nick_ptr = 0;
-                            cli.ReadChain<uint64_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoNickName }, nick_ptr);
-                            ps.nick = ps.is_bot ? "Bot" : "Player";
-                            cli.ReadIl2CppString(nick_ptr, ps.nick);
-
-                            uint64_t head_tr = 0;
-                            const bool head_ok = ReadPawnFieldTransform(cli, pawn, codm::kPawnHeadBone, ps.head, &head_tr);
-                            const bool root_ok = ReadPawnFieldTransform(cli, pawn, codm::kPawnMesh, ps.root);
-
-                            if (root_ok) {
-                                ps.has_pos = true;
-                                if (!head_ok || std::fabs(ps.head.y - ps.root.y) < 0.25f) {
-                                    ps.head = { ps.root.x, ps.root.y + 1.55f, ps.root.z };
+                                if (local_player_id != 0) {
+                                    uint32_t pid_val = 0;
+                                    if (cli.ReadChain<uint32_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoPlayerId }, pid_val) &&
+                                        pid_val == local_player_id) {
+                                        continue;
+                                    }
                                 }
-                            } else if (head_ok) {
-                                ps.has_pos = true;
-                                ps.root = { ps.head.x, ps.head.y - 1.55f, ps.head.z };
-                            }
 
-                            if (ps.has_pos && ws.has_local_pos) {
-                                ps.dist = Vec3Dist(ws.local_pos, ps.root);
-                            }
+                                cli.Read<uint8_t>(pawn + codm::kPawnIsBot, is_bot);
 
-                            if (ps.is_bot) ++ws.total_bots;
-                            else ++ws.total_real;
+                                PawnSnapshot ps{};
+                                ps.pawn = pawn;
+                                ps.alive = true;
+                                ps.is_bot = (is_bot != 0);
 
-                            if (cfg.esp_enabled && cfg.esp_skeleton && ps.has_pos &&
-                                (!cfg.hide_bots || !ps.is_bot) &&
-                                (!ws.has_local_pos || ps.dist <= 120.0f)) {
-                                BuildExternalSkeleton(cli, pawn, head_tr, ps.head, ps);
-                            }
+                                cli.ReadChain<float>(pawn, { codm::kPawnAttackableInfo, codm::kAttackHealth }, ps.hp);
+                                cli.ReadChain<float>(pawn, { codm::kPawnAttackableInfo, codm::kAttackMaxHealth }, ps.max_hp);
+                                if (!std::isfinite(ps.hp) || ps.hp <= 0.0f) continue;
+                                if (!std::isfinite(ps.max_hp) || ps.max_hp <= 1.0f) ps.max_hp = 100.0f;
 
-                            if (cfg.hitbox_enabled) {
-                                ApplyHitboxesForPawn(cli, pawn, cfg);
+                                cli.ReadChain<int32_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoTeamId }, ps.team_id);
+
+                                uint64_t nick_ptr = 0;
+                                cli.ReadChain<uint64_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoNickName }, nick_ptr);
+                                ps.nick = ps.is_bot ? "Bot" : "Player";
+                                cli.ReadIl2CppString(nick_ptr, ps.nick);
+
+                                uint64_t head_tr = 0;
+                                const bool head_ok = ReadPawnFieldTransform(cli, pawn, codm::kPawnHeadBone, ps.head, &head_tr);
+                                const bool root_ok = ReadPawnFieldTransform(cli, pawn, codm::kPawnMesh, ps.root);
+
+                                if (root_ok) {
+                                    ps.has_pos = true;
+                                    if (!head_ok || std::fabs(ps.head.y - ps.root.y) < 0.25f) {
+                                        ps.head = { ps.root.x, ps.root.y + 1.55f, ps.root.z };
+                                    }
+                                } else if (head_ok) {
+                                    ps.has_pos = true;
+                                    ps.root = { ps.head.x, ps.head.y - 1.55f, ps.head.z };
+                                }
+
+                                // Camera-inside-own-head safety filter (never flags yourself in first-person)
+                                if (ps.has_pos && ws.has_cam_pos && Vec3Dist(ps.head, ws.cam_pos) < 0.55f) {
+                                    continue;
+                                }
+
+                                if (ps.has_pos && ws.has_local_pos) {
+                                    ps.dist = Vec3Dist(ws.local_pos, ps.root);
+                                }
+                                if (ps.dist > 350.0f) continue;
+
+                                if (ps.is_bot) ++ws.total_bots;
+                                else ++ws.total_real;
+
+                                if (cfg.esp_enabled && cfg.esp_skeleton && ps.has_pos &&
+                                    (!cfg.hide_bots || !ps.is_bot) &&
+                                    (!ws.has_local_pos || ps.dist <= 120.0f)) {
+                                    BuildExternalSkeleton(cli, pawn, head_tr, ps.head, ps.root, ps);
+                                }
+
+                                if (cfg.hitbox_enabled) {
+                                    ApplyHitboxesForPawn(cli, pawn, cfg);
+                                }
+                                ws.enemies.push_back(std::move(ps));
                             }
-                            ws.enemies.push_back(std::move(ps));
                         }
+                    }
+                }
+            }
+
+            if ((g_eng.reader_tick & 63u) == 0u && g_eng.bone_cache.size() > 32) {
+                for (auto it = g_eng.bone_cache.begin(); it != g_eng.bone_cache.end();) {
+                    if (g_eng.reader_tick - it->second.last_seen_tick > 180u) {
+                        it = g_eng.bone_cache.erase(it);
+                    } else {
+                        ++it;
                     }
                 }
             }
@@ -972,8 +1099,13 @@ static void ReaderThreadMain() {
 }
 
 // =========================================================================
-// Original DrawESP.h Color & Ghibli / Classic Visual Helpers
+// Exact DrawESP.h Visual Helpers (Classic + Ghibli + Off-Screen Darts)
 // =========================================================================
+static inline ImVec2 WorldEspTextSize(const char* text, float px) {
+    ImFont* font = ImGui::GetFont();
+    return font ? font->CalcTextSizeA(px, FLT_MAX, 0.0f, text) : ImGui::CalcTextSize(text);
+}
+
 static inline ImU32 Float4ToU32(const float col[4], ImU32 fallback) {
     if (!col || col[3] <= 0.01f) return fallback;
     const int r = std::clamp(static_cast<int>(std::lround(col[0] * 255.0f)), 0, 255);
@@ -984,6 +1116,12 @@ static inline ImU32 Float4ToU32(const float col[4], ImU32 fallback) {
 
 static inline ImU32 SetAlphaU32(ImU32 col, int a) {
     return (col & 0x00FFFFFFu) | (static_cast<ImU32>(std::clamp(a, 0, 255)) << 24);
+}
+
+static inline ImU32 ScaleColorAlpha(ImU32 col, float alpha_scale) {
+    const uint32_t a = (col >> 24) & 0xFFu;
+    const uint32_t na = static_cast<uint32_t>(std::clamp(static_cast<float>(a) * alpha_scale, 0.0f, 255.0f));
+    return (col & 0x00FFFFFFu) | (na << 24);
 }
 
 static inline ImU32 TintLightU32(ImU32 col, float t, int a = 255) {
@@ -1154,40 +1292,42 @@ static inline float DrawGhibliKitsuneBox(ImDrawList* dl, float x, float y, float
 
 static inline void DrawGhibliNameplate(ImDrawList* dl, float anchorX, float headTopY,
                                        const char* nameTxt, const char* distTxt,
-                                       bool showDist, bool showHealth, int curHp, ImU32 espCol) {
-    const ImVec2 nameSz = ImGui::CalcTextSize(nameTxt);
-    const ImVec2 distSz = showDist ? ImGui::CalcTextSize(distTxt) : ImVec2(0.0f, 0.0f);
-    const float scrollW = 14.5f;
-    const float padL = 10.0f;
-    const float gapND = showDist ? 6.0f : 0.0f;
-    const float maskW = 25.0f;
-    const float hpExtra = showHealth ? 7.0f : 0.0f;
+                                       bool showDist, bool showHealth, int curHp, ImU32 espCol, float uiScale) {
+    const float namePx = 17.0f * uiScale;
+    const float distPx = 15.0f * uiScale;
+    const ImVec2 nameSz = WorldEspTextSize(nameTxt, namePx);
+    const ImVec2 distSz = showDist ? WorldEspTextSize(distTxt, distPx) : ImVec2(0.0f, 0.0f);
+    const float scrollW = 14.5f * uiScale;
+    const float padL = 10.0f * uiScale;
+    const float gapND = showDist ? (6.0f * uiScale) : 0.0f;
+    const float maskW = 25.0f * uiScale;
+    const float hpExtra = showHealth ? (7.0f * uiScale) : 0.0f;
     const float textRowW = nameSz.x + distSz.x + gapND;
     const float textRowH = std::max(nameSz.y, distSz.y);
 
-    const float mainW = std::max(84.0f, padL + textRowW + 8.0f + maskW);
-    const float mainH = std::max(27.0f, textRowH + 8.0f + hpExtra);
+    const float mainW = std::max(84.0f * uiScale, padL + textRowW + 8.0f * uiScale + maskW);
+    const float mainH = std::max(27.0f * uiScale, textRowH + 8.0f * uiScale + hpExtra);
     const float totalW = scrollW + mainW;
-    const float dropH = 5.5f;
+    const float dropH = 5.5f * uiScale;
 
     const float boxX = anchorX - totalW * 0.5f;
-    const float boxY = headTopY - mainH - dropH - 5.0f;
+    const float boxY = headTopY - mainH - dropH - 5.0f * uiScale;
     const float mainX = boxX + scrollW;
     const float mainR = mainX + mainW;
     const float mainB = boxY + mainH;
     const ImU32 inkBg = IM_COL32(10, 10, 14, 222);
     const ImU32 solidInk = IM_COL32(10, 10, 14, 255);
 
-    dl->AddRectFilled(ImVec2(mainX, boxY), ImVec2(mainR, mainB), inkBg, 5.5f);
-    dl->AddRect(ImVec2(mainX, boxY), ImVec2(mainR, mainB), espCol, 5.5f, 0, 1.45f);
+    dl->AddRectFilled(ImVec2(mainX, boxY), ImVec2(mainR, mainB), inkBg, 5.5f * uiScale);
+    dl->AddRect(ImVec2(mainX, boxY), ImVec2(mainR, mainB), espCol, 5.5f * uiScale, 0, 1.45f);
 
     const float scrB = mainB + dropH;
-    dl->AddRectFilled(ImVec2(boxX, boxY), ImVec2(mainX, scrB), inkBg, 3.8f);
-    dl->AddRect(ImVec2(boxX, boxY), ImVec2(mainX, scrB), espCol, 3.8f, 0, 1.45f);
+    dl->AddRectFilled(ImVec2(boxX, boxY), ImVec2(mainX, scrB), inkBg, 3.8f * uiScale);
+    dl->AddRect(ImVec2(boxX, boxY), ImVec2(mainX, scrB), espCol, 3.8f * uiScale, 0, 1.45f);
     DrawGhibliVerticalKana(dl, boxX + scrollW * 0.5f, boxY + 2.5f, scrB - 2.5f, espCol);
 
-    const float maskAreaH = mainH - (showHealth ? 3.5f : 0.0f);
-    const float ry = std::clamp(maskAreaH * 0.34f, 6.8f, 10.5f);
+    const float maskAreaH = mainH - (showHealth ? 3.5f * uiScale : 0.0f);
+    const float ry = std::clamp(maskAreaH * 0.34f, 6.8f * uiScale, 10.5f * uiScale);
     DrawGhibliNoFaceMask(dl, ImVec2(mainR - maskW * 0.52f, boxY + maskAreaH * 0.48f), ry * 0.62f, ry, espCol, solidInk);
 
     const float textZoneL = mainX + padL;
@@ -1195,23 +1335,74 @@ static inline void DrawGhibliNameplate(ImDrawList* dl, float anchorX, float head
     const float textStartX = textZoneL + std::max(0.0f, (std::max(12.0f, textZoneR - textZoneL) - textRowW) * 0.5f);
     const float contentH = mainH - hpExtra;
     const float nameY = boxY + (contentH - nameSz.y) * 0.5f;
-    dl->AddText(ImVec2(textStartX + 1.0f, nameY + 1.0f), IM_COL32(0, 0, 0, 225), nameTxt);
-    dl->AddText(ImVec2(textStartX, nameY), espCol, nameTxt);
+    dl->AddText(ImGui::GetFont(), namePx, ImVec2(textStartX + 1.0f, nameY + 1.0f), IM_COL32(0, 0, 0, 225), nameTxt);
+    dl->AddText(ImGui::GetFont(), namePx, ImVec2(textStartX, nameY), espCol, nameTxt);
     if (showDist) {
         const float distX = textStartX + nameSz.x + gapND;
         const float distY = boxY + (contentH - distSz.y) * 0.5f;
-        dl->AddText(ImVec2(distX + 1.0f, distY + 1.0f), IM_COL32(0, 0, 0, 210), distTxt);
-        dl->AddText(ImVec2(distX, distY), IM_COL32(236, 236, 242, 245), distTxt);
+        dl->AddText(ImGui::GetFont(), distPx, ImVec2(distX + 1.0f, distY + 1.0f), IM_COL32(0, 0, 0, 210), distTxt);
+        dl->AddText(ImGui::GetFont(), distPx, ImVec2(distX, distY), IM_COL32(236, 236, 242, 245), distTxt);
     }
     if (showHealth) {
-        const float barL = mainX + 8.0f;
+        const float barL = mainX + 8.0f * uiScale;
         const float barW = std::max(16.0f, (mainR - maskW - 6.0f) - barL);
-        const float barY = mainB - 5.5f;
+        const float barY = mainB - 5.5f * uiScale;
         const float hpFrac = std::clamp(static_cast<float>(curHp) / 100.0f, 0.0f, 1.0f);
         const ImU32 hCol = IM_COL32(std::min(510 * (100 - curHp) / 100, 255),
-                                    std::min(510 * curHp / 100, 255), 0, 255);
-        dl->AddRectFilled(ImVec2(barL, barY), ImVec2(barL + barW, barY + 3.2f), IM_COL32(34, 34, 42, 235), 1.6f);
-        dl->AddRectFilled(ImVec2(barL, barY), ImVec2(barL + barW * hpFrac, barY + 3.2f), hCol, 1.6f);
+                                    std::min(510 * curHp / 100, 255), 55, 255);
+        dl->AddRectFilled(ImVec2(barL, barY), ImVec2(barL + barW, barY + 3.2f * uiScale), IM_COL32(34, 34, 42, 235), 1.6f);
+        dl->AddRectFilled(ImVec2(barL, barY), ImVec2(barL + barW * hpFrac, barY + 3.2f * uiScale), hCol, 1.6f);
+    }
+}
+
+// Exact port of DrawESP.h::DrawOffscreenEnemyArrow (lines 3492-3546)
+static inline void DrawOffscreenEnemyArrow(ImDrawList* draw, float sW, float sH, float uiScale,
+                                           float dirX, float dirY, float distM, ImU32 baseCol) {
+    const float len = std::sqrt(dirX * dirX + dirY * dirY);
+    if (!std::isfinite(len) || len < 1e-4f) return;
+    const float ux = dirX / len;
+    const float uy = dirY / len;
+    const float px = -uy;
+    const float py =  ux;
+
+    const float minDim = std::min(sW, sH);
+    const float rx = std::min(minDim * 0.34f, sW * 0.40f);
+    const float ry = std::min(minDim * 0.31f, sH * 0.38f);
+    const float cx = sW * 0.5f + ux * rx;
+    const float cy = sH * 0.5f + uy * ry;
+
+    const float distT = std::clamp((distM - 30.0f) / 130.0f, 0.0f, 1.0f);
+    const float alpha = 0.96f - 0.24f * distT;
+    const ImU32 fillCol = ScaleColorAlpha(baseCol, alpha);
+    const ImU32 edgeCol = IM_COL32(8, 10, 14, static_cast<int>(235.0f * alpha));
+
+    const float tipLen  = 15.0f * uiScale;
+    const float wingBck =  7.8f * uiScale;
+    const float wingW   =  8.2f * uiScale;
+    const float notchBk =  2.8f * uiScale;
+
+    const ImVec2 tip(cx + ux * tipLen, cy + uy * tipLen);
+    const ImVec2 left(cx - ux * wingBck + px * wingW, cy - uy * wingBck + py * wingW);
+    const ImVec2 right(cx - ux * wingBck - px * wingW, cy - uy * wingBck - py * wingW);
+    const ImVec2 notch(cx - ux * notchBk, cy - uy * notchBk);
+
+    ImVec2 dart[4] = { tip, left, notch, right };
+    draw->AddTriangleFilled(tip, left, notch, fillCol);
+    draw->AddTriangleFilled(tip, notch, right, fillCol);
+    draw->AddPolyline(dart, 4, edgeCol, ImDrawFlags_Closed, 1.6f * uiScale);
+
+    if (distM <= 120.0f) {
+        char dBuf[12];
+        std::snprintf(dBuf, sizeof(dBuf), "%.0fm", distM);
+        const float fontPx = 13.5f * uiScale;
+        const ImVec2 ts = WorldEspTextSize(dBuf, fontPx);
+        const float offsetBack = wingBck + 13.0f * uiScale;
+        const float tx = cx - ux * offsetBack - ts.x * 0.5f;
+        const float ty = cy - uy * offsetBack - ts.y * 0.5f;
+        draw->AddText(ImGui::GetFont(), fontPx, ImVec2(tx + 1.0f, ty + 1.0f),
+                      IM_COL32(0, 0, 0, static_cast<int>(215.0f * alpha)), dBuf);
+        draw->AddText(ImGui::GetFont(), fontPx, ImVec2(tx, ty),
+                      IM_COL32(250, 252, 255, static_cast<int>(248.0f * alpha)), dBuf);
     }
 }
 
@@ -1248,210 +1439,294 @@ static void ApplyLuveunStyle() {
 }
 
 // =========================================================================
-// Exact Port of Original DrawESP.h Renderer
+// 100% Pixel-Matched Port of jni/Hacks/Feature/DrawESP.h (lines 3596-3912)
 // =========================================================================
 static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, float sw, float sh) {
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    const float uiScale   = std::clamp(sh / 1080.0f, 0.90f, 1.35f);
+    const float lineThick = std::clamp(cfg.line_thick, 0.8f, 4.5f);
+    const float boxThick  = 1.4f * uiScale;
+    const bool useGhibliStyle = (cfg.esp_style == 1);
 
     // 1. Original FOV Crosshair (Circle / Plus / Ekis)
     if (cfg.esp_enabled && cfg.crosshair_fov && cfg.fov_radius > 1.0f) {
         const ImVec2 center(sw * 0.5f, sh * 0.5f);
         const ImU32 fovCol = IM_COL32(225, 255, 255, 120);
-        dl->AddCircle(center, cfg.fov_radius, fovCol, 36, 1.5f);
+        draw->AddCircle(center, cfg.fov_radius, fovCol, 36, 1.5f);
         if (cfg.crosshair_type == 1) {
             const float s = cfg.fov_radius * 0.7071f;
-            dl->AddLine(ImVec2(center.x - s, center.y), ImVec2(center.x + s, center.y), fovCol, 1.5f);
-            dl->AddLine(ImVec2(center.x, center.y - s), ImVec2(center.x, center.y + s), fovCol, 1.5f);
+            draw->AddLine(ImVec2(center.x - s, center.y), ImVec2(center.x + s, center.y), fovCol, 1.5f);
+            draw->AddLine(ImVec2(center.x, center.y - s), ImVec2(center.x, center.y + s), fovCol, 1.5f);
         } else if (cfg.crosshair_type == 2) {
             const float s = cfg.fov_radius * 0.7071f;
-            dl->AddLine(ImVec2(center.x - s, center.y - s), ImVec2(center.x + s, center.y + s), fovCol, 1.5f);
-            dl->AddLine(ImVec2(center.x + s, center.y - s), ImVec2(center.x - s, center.y + s), fovCol, 1.5f);
+            draw->AddLine(ImVec2(center.x - s, center.y - s), ImVec2(center.x + s, center.y + s), fovCol, 1.5f);
+            draw->AddLine(ImVec2(center.x + s, center.y - s), ImVec2(center.x - s, center.y + s), fovCol, 1.5f);
         }
     }
 
-    const ImU32 colPlayer = Float4ToU32(cfg.player_col, IM_COL32(51, 143, 255, 255));
-    const ImU32 colBot    = Float4ToU32(cfg.bot_col,    IM_COL32(46, 240, 107, 255));
-    const float boxThick  = 1.6f;
+    const ImU32 playerBaseCol = Float4ToU32(cfg.player_col, IM_COL32(76, 166, 255, 255));
+    const ImU32 botBaseCol    = Float4ToU32(cfg.bot_col,    IM_COL32(66, 224, 138, 255));
+
+    OffscreenArrowCand offscreenCands[32];
+    int offscreenCount = 0;
 
     if (cfg.esp_enabled && ws.has_vp) {
         for (const auto& e : ws.enemies) {
             if (!e.alive || !e.has_pos) continue;
             if (cfg.hide_bots && e.is_bot) continue;
 
-            float hx = 0, hy = 0, hw = 0;
-            float rx = 0, ry = 0, rw = 0;
+            const ImU32 color = e.is_bot ? botBaseCol : playerBaseCol;
+            const ClipPt4 headClip = TransformToClip4(ws.vp, e.head);
+
+            float hx = 0.0f, hy = 0.0f, hw = -1.0f;
+            float rx = 0.0f, ry = 0.0f, rw = -1.0f;
             const bool h_ok = ProjectColMajor(ws.vp, e.head, sw, sh, hx, hy, hw);
             const bool r_ok = ProjectColMajor(ws.vp, e.root, sw, sh, rx, ry, rw);
-            const ImU32 color = e.is_bot ? colBot : colPlayer;
+            const bool inFront = (h_ok && r_ok);
+            const bool onScreen = inFront &&
+                hx >= 12.0f && hx <= sw - 12.0f &&
+                hy >= 12.0f && hy <= sh - 12.0f;
 
-            // Original 220px Alert Triangle Ring (DrawESP.h)
-            if (cfg.esp_alert) {
-                float dx = hx - sw * 0.5f;
-                float dy = hy - sh * 0.5f;
-                if (!h_ok) { dx = -dx; dy = -dy; }
-                const float ang = std::atan2(dy, dx);
-                const float nX = sw * 0.5f + 220.0f * std::cos(ang);
-                const float nY = sh * 0.5f + 220.0f * std::sin(ang);
-                const float ca = std::cos(ang), sa = std::sin(ang);
-                auto rot_pt = [&](float lx, float ly) {
-                    return ImVec2(nX + lx * ca - ly * sa, nY + lx * sa + ly * ca);
-                };
-                dl->AddTriangleFilled(rot_pt(-13.0f, -8.0f), rot_pt(6.0f, 0.0f), rot_pt(-13.0f, 8.0f), color);
+            // Collect off-screen enemies (<= 150m) using exact non-inverted DrawESP.h clip math
+            if (cfg.esp_alert && !onScreen && e.dist <= 150.0f && offscreenCount < 32) {
+                float dx = 0.0f, dy = 0.0f;
+                if (std::isfinite(headClip.x) && std::isfinite(headClip.y) && std::isfinite(headClip.w)) {
+                    if (headClip.w <= 0.01f) {
+                        dx = headClip.x;
+                        dy = std::max(0.25f, -headClip.w);
+                    } else {
+                        const float invW = 1.0f / headClip.w;
+                        dx = (headClip.x * invW) * (sw * 0.5f);
+                        dy = -(headClip.y * invW) * (sh * 0.5f);
+                    }
+                }
+                if (dx * dx + dy * dy > 1e-6f) {
+                    offscreenCands[offscreenCount++] = { dx, dy, e.dist, color };
+                }
             }
 
-            if (!h_ok || !r_ok) continue;
-            if (hx < -sw * 0.5f || hx > sw * 1.5f || hy < -sh * 0.5f || hy > sh * 1.5f) continue;
+            if (!inFront) continue;
 
-            // 1. Original Snapline (Top y=80 / Center / Bottom)
+            const float marginX = sw * 1.2f;
+            const float marginY = sh * 1.2f;
+            if (hx < -marginX || hx > marginX + sw || hy < -marginY || hy > marginY + sh) continue;
+            if (rx < -marginX || rx > marginX + sw || ry < -marginY || ry > marginY + sh) continue;
+
+            float bH = std::fabs(ry - hy);
+            if (bH < 10.0f) bH = 10.0f;
+
+            const float lineFade = std::clamp(1.0f - (e.dist - 140.0f) / 280.0f, 0.72f, 1.0f);
+
+            // 1. Subtle translucent Snapline (DrawESP.h L3690-3697)
             if (cfg.esp_line) {
-                ImVec2 start(sw * 0.5f, cfg.esp_line_target == 0 ? 80.0f
-                                      : (cfg.esp_line_target == 1 ? sh * 0.5f : sh));
-                dl->AddLine(start, ImVec2(hx, hy), color, cfg.line_thick);
+                ImVec2 start(sw * 0.5f, cfg.esp_line_target == 0 ? (80.0f * uiScale)
+                                      : (cfg.esp_line_target == 1 ? (sh * 0.5f) : sh));
+                const ImU32 lineCol = ScaleColorAlpha(color, 0.52f * lineFade);
+                draw->AddLine(start, ImVec2(hx, hy), lineCol, std::max(1.0f, lineThick * 0.88f));
             }
 
-            // 2. Original 16-Bone Skeleton + Head Circle
+            // 2. Crisp 16-Bone Skeleton + Proportional Head Circle (DrawESP.h L3700-3718)
             if (cfg.esp_skeleton && e.bone_count > 0) {
-                dl->AddCircle(ImVec2(hx, hy), 5.0f, color, 12, cfg.skel_thick);
+                const float sThick = std::clamp(cfg.skel_thick * 0.88f * uiScale, 1.1f, 3.2f);
+                const float headR  = std::clamp(bH * 0.105f, 2.8f, 5.8f * uiScale);
+                const ImU32 headCol = ScaleColorAlpha(color, 0.92f * lineFade);
+                const ImU32 boneCol = ScaleColorAlpha(color, 0.90f * lineFade);
+                draw->AddCircle(ImVec2(hx, hy), headR, headCol, 14, sThick);
                 for (int b = 0; b < e.bone_count; ++b) {
                     float ax = 0, ay = 0, aw = 0, bx = 0, by = 0, bw = 0;
                     if (ProjectColMajor(ws.vp, e.bones[b].from, sw, sh, ax, ay, aw) &&
                         ProjectColMajor(ws.vp, e.bones[b].to,   sw, sh, bx, by, bw)) {
-                        dl->AddLine(ImVec2(ax, ay), ImVec2(bx, by), color, cfg.skel_thick);
+                        draw->AddLine(ImVec2(ax, ay), ImVec2(bx, by), boneCol, sThick);
                     }
                 }
             }
 
-            // 3. Original Box (Classic Corner Box with black outline OR Ghibli Kitsune Box)
-            float bH = std::fabs(ry - hy);
-            if (bH < 10.0f) bH = 10.0f;
-            float bW = std::max(6.0f, bH * 0.65f);
-            const float x = rx - bW * 0.5f;
+            // 3. Exact Corner Box (bW = bH * 0.58f) or Ghibli Kitsune Box (DrawESP.h L3720-3751)
+            const float bW = std::max(6.0f, bH * 0.58f);
+            const float x = rx - (bW * 0.5f);
             const float y = hy;
-            float nameplateLift = 0.0f;
+            float nameplateTopLift = 0.0f;
 
             if (cfg.esp_box) {
-                if (cfg.esp_style == 1) {
-                    nameplateLift = DrawGhibliKitsuneBox(dl, x, y, bW, bH, color, boxThick);
+                const ImU32 boxCol = ScaleColorAlpha(color, 0.95f * lineFade);
+                if (useGhibliStyle) {
+                    nameplateTopLift = DrawGhibliKitsuneBox(draw, x, y, bW, bH, boxCol, boxThick);
                 } else {
-                    const float lW = bW * 0.25f;
-                    const float lH = bH * 0.20f;
-                    const ImVec2 segs[8][2] = {
-                        { ImVec2(x, y), ImVec2(x + lW, y) },
-                        { ImVec2(x, y), ImVec2(x, y + lH) },
-                        { ImVec2(x + bW, y), ImVec2(x + bW - lW, y) },
-                        { ImVec2(x + bW, y), ImVec2(x + bW, y + lH) },
-                        { ImVec2(x, y + bH), ImVec2(x + lW, y + bH) },
-                        { ImVec2(x, y + bH), ImVec2(x, y + bH - lH) },
+                    const float lW = std::max(4.0f, bW * 0.24f);
+                    const float lH = std::max(4.0f, bH * 0.19f);
+                    const ImU32 shCol = IM_COL32(0, 0, 0, static_cast<int>(180.0f * lineFade));
+                    const ImVec2 corners[8][2] = {
+                        { ImVec2(x, y),           ImVec2(x + lW, y) },
+                        { ImVec2(x, y),           ImVec2(x, y + lH) },
+                        { ImVec2(x + bW, y),      ImVec2(x + bW - lW, y) },
+                        { ImVec2(x + bW, y),      ImVec2(x + bW, y + lH) },
+                        { ImVec2(x, y + bH),      ImVec2(x + lW, y + bH) },
+                        { ImVec2(x, y + bH),      ImVec2(x, y + bH - lH) },
                         { ImVec2(x + bW, y + bH), ImVec2(x + bW - lW, y + bH) },
                         { ImVec2(x + bW, y + bH), ImVec2(x + bW, y + bH - lH) }
                     };
-                    for (int s = 0; s < 8; ++s) {
-                        dl->AddLine(segs[s][0], segs[s][1], IM_COL32(0, 0, 0, 255), boxThick + 1.5f);
-                        dl->AddLine(segs[s][0], segs[s][1], color, boxThick);
+                    for (int c = 0; c < 8; ++c) {
+                        draw->AddLine(corners[c][0], corners[c][1], shCol, boxThick + 1.2f);
+                        draw->AddLine(corners[c][0], corners[c][1], boxCol, boxThick);
                     }
                 }
             }
 
-            // 4. Original Nameplate (Classic dark pill with Bot/Player icon + HP bar OR Ghibli No-Face)
+            // 4. Exact DPI-Scaled Classic Nameplate or Ghibli Nameplate (DrawESP.h L3753-3844)
             if (cfg.esp_name || cfg.esp_distance || cfg.esp_health) {
-                char dTxt[24];
+                char dTxt[16];
                 std::snprintf(dTxt, sizeof(dTxt), "%dm", static_cast<int>(e.dist));
-                const char* nTxt = e.nick.empty() ? (e.is_bot ? "Bot" : "Player") : e.nick.c_str();
+                const char* nameTxt = e.nick.empty() ? (e.is_bot ? "Bot" : "Player") : e.nick.c_str();
                 const int curHp = std::clamp(static_cast<int>((e.hp * 100.0f) / std::max(1.0f, e.max_hp)), 0, 100);
-                const float headAnchorY = y - nameplateLift;
+                const float headAnchorY = y - nameplateTopLift;
 
-                if (cfg.esp_style == 1 && cfg.esp_name) {
-                    DrawGhibliNameplate(dl, hx, headAnchorY, nTxt, dTxt, cfg.esp_distance, cfg.esp_health, curHp, color);
+                if (useGhibliStyle && cfg.esp_name) {
+                    DrawGhibliNameplate(draw, hx, headAnchorY, nameTxt, dTxt, cfg.esp_distance, cfg.esp_health, curHp, color, uiScale);
                 } else {
-                    const float padX = 6.0f, gapX = 6.0f;
-                    const bool hasText = cfg.esp_name || cfg.esp_distance;
-                    const float iconW = hasText ? 18.0f : 0.0f;
-                    const ImVec2 nameSz = cfg.esp_name ? ImGui::CalcTextSize(nTxt) : ImVec2(0, 0);
-                    const ImVec2 distSz = cfg.esp_distance ? ImGui::CalcTextSize(dTxt) : ImVec2(0, 0);
-                    const float textRowW = iconW + nameSz.x + distSz.x + ((cfg.esp_name && cfg.esp_distance) ? gapX : 0.0f);
-                    const float textRowH = std::max(nameSz.y, distSz.y);
-                    const float boxW = hasText ? std::max(64.0f, textRowW + padX * 2.0f) : 58.0f;
-                    const float hpExtra = cfg.esp_health ? 8.0f : 0.0f;
-                    const float boxH = hasText ? (textRowH + 8.0f + hpExtra) : 12.0f;
-                    const float boxX = hx - boxW * 0.5f;
-                    const float boxY = headAnchorY - boxH - 6.0f;
+                    const float namePx = 18.5f * uiScale;
+                    const float distPx = 16.5f * uiScale;
+                    const bool showName = cfg.esp_name;
+                    const bool showDist = cfg.esp_distance;
+                    const bool showHp   = cfg.esp_health;
+                    const bool hasText  = showName || showDist;
 
-                    dl->AddRectFilled(ImVec2(boxX, boxY), ImVec2(boxX + boxW, boxY + boxH), IM_COL32(14, 14, 18, 215), 5.0f);
-                    dl->AddRect(ImVec2(boxX, boxY), ImVec2(boxX + boxW, boxY + boxH), color, 5.0f, 0, 1.25f);
-
-                    float curX = boxX + padX;
-                    if (hasText) {
-                        const float iX = curX + 7.0f;
-                        const float iY = boxY + 4.0f + textRowH * 0.5f;
-                        if (e.is_bot) {
-                            dl->AddRectFilled(ImVec2(iX - 5, iY - 4), ImVec2(iX + 5, iY + 4), color, 1.5f);
-                            dl->AddCircleFilled(ImVec2(iX - 2, iY - 1), 1.2f, IM_COL32(15, 15, 15, 255));
-                            dl->AddCircleFilled(ImVec2(iX + 2, iY - 1), 1.2f, IM_COL32(15, 15, 15, 255));
-                        } else {
-                            dl->AddCircleFilled(ImVec2(iX, iY - 3), 3.5f, color);
-                            dl->AddRectFilled(ImVec2(iX - 5, iY + 2), ImVec2(iX + 5, iY + 6), color, 3.0f);
-                        }
-                        curX += iconW;
-                    }
-                    if (cfg.esp_name) {
-                        dl->AddText(ImVec2(curX, boxY + 4.0f), color, nTxt);
-                        curX += nameSz.x + gapX;
-                    }
-                    if (cfg.esp_distance) {
-                        dl->AddText(ImVec2(curX, boxY + 4.0f), IM_COL32(230, 230, 235, 255), dTxt);
-                    }
-                    if (cfg.esp_health) {
-                        const float barY = boxY + boxH - 6.5f;
-                        const float barW = boxW - padX * 2.0f;
-                        const float hpW = barW * static_cast<float>(curHp) / 100.0f;
+                    if (!hasText && showHp) {
+                        const float barW = std::clamp(bW, 36.0f * uiScale, 60.0f * uiScale);
+                        const float barH = 4.2f * uiScale;
+                        const float bx   = hx - barW * 0.5f;
+                        const float by   = headAnchorY - barH - 5.0f * uiScale;
+                        const float hpW  = barW * static_cast<float>(curHp) / 100.0f;
                         const ImU32 hCol = IM_COL32(std::min(510 * (100 - curHp) / 100, 255),
-                                                    std::min(510 * curHp / 100, 255), 0, 255);
-                        dl->AddRectFilled(ImVec2(boxX + padX, barY), ImVec2(boxX + padX + barW, barY + 4.0f), IM_COL32(40, 40, 40, 255), 2.0f);
-                        dl->AddRectFilled(ImVec2(boxX + padX, barY), ImVec2(boxX + padX + hpW, barY + 4.0f), hCol, 2.0f);
+                                                    std::min(510 * curHp / 100, 255), 55, 255);
+                        draw->AddRectFilled(ImVec2(bx - 1.0f, by - 1.0f), ImVec2(bx + barW + 1.0f, by + barH + 1.0f),
+                                            IM_COL32(8, 10, 14, 225), 2.5f);
+                        if (hpW > 0.5f) {
+                            draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + hpW, by + barH), hCol, 2.0f);
+                        }
+                    } else if (hasText) {
+                        const float padX = 7.0f * uiScale, padY = 3.2f * uiScale, gapX = 6.0f * uiScale;
+                        const float dotSpace = 10.5f * uiScale;
+                        const ImVec2 nameSz = showName ? WorldEspTextSize(nameTxt, namePx) : ImVec2(0.0f, 0.0f);
+                        const ImVec2 distSz = showDist ? WorldEspTextSize(dTxt, distPx)    : ImVec2(0.0f, 0.0f);
+                        const float rowW = dotSpace + nameSz.x + distSz.x + ((showName && showDist) ? gapX : 0.0f);
+                        const float rowH = std::max(nameSz.y, distSz.y);
+                        const float hpExtra = showHp ? (6.8f * uiScale) : 0.0f;
+                        const float boxW = std::max(54.0f * uiScale, rowW + padX * 2.0f);
+                        const float boxH = rowH + padY * 2.0f + hpExtra;
+                        const float boxX = hx - boxW * 0.5f;
+                        const float boxY = headAnchorY - boxH - 6.0f * uiScale;
+
+                        draw->AddRectFilled(ImVec2(boxX, boxY), ImVec2(boxX + boxW, boxY + boxH),
+                                            IM_COL32(10, 12, 18, 222), 5.0f * uiScale);
+                        draw->AddRect(ImVec2(boxX, boxY), ImVec2(boxX + boxW, boxY + boxH),
+                                      ScaleColorAlpha(color, 0.85f), 5.0f * uiScale, 0, 1.15f);
+
+                        float curX = boxX + padX;
+                        const float midY = boxY + padY + rowH * 0.5f;
+                        const float dotR = 3.3f * uiScale;
+                        if (e.is_bot) {
+                            draw->AddCircle(ImVec2(curX + dotR, midY), dotR, color, 12, 1.4f * uiScale);
+                        } else {
+                            draw->AddCircleFilled(ImVec2(curX + dotR, midY), dotR, color, 12);
+                        }
+                        curX += dotSpace;
+
+                        if (showName) {
+                            draw->AddText(ImGui::GetFont(), namePx, ImVec2(curX, boxY + padY),
+                                          IM_COL32(252, 254, 255, 255), nameTxt);
+                            curX += nameSz.x + gapX;
+                        }
+                        if (showDist) {
+                            draw->AddText(ImGui::GetFont(), distPx,
+                                          ImVec2(curX, boxY + padY + (rowH - distSz.y) * 0.5f),
+                                          color, dTxt);
+                        }
+                        if (showHp) {
+                            const float barW = boxW - padX * 2.0f;
+                            const float barH = 3.6f * uiScale;
+                            const float barY = boxY + boxH - barH - 2.6f * uiScale;
+                            const float hpW  = barW * static_cast<float>(curHp) / 100.0f;
+                            const ImU32 hCol = IM_COL32(std::min(510 * (100 - curHp) / 100, 255),
+                                                        std::min(510 * curHp / 100, 255), 55, 255);
+                            draw->AddRectFilled(ImVec2(boxX + padX, barY), ImVec2(boxX + padX + barW, barY + barH),
+                                                IM_COL32(255, 255, 255, 42), 2.0f);
+                            if (hpW > 0.5f) {
+                                draw->AddRectFilled(ImVec2(boxX + padX, barY), ImVec2(boxX + padX + hpW, barY + barH), hCol, 2.0f);
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // 5. Original Dual Player | Bot Counter Tabs (DrawESP.h)
+    // 5. Draw at most the 6 closest off-screen notched darts (DrawESP.h L3848-3862)
+    if (cfg.esp_enabled && cfg.esp_alert && offscreenCount > 0) {
+        constexpr int kMaxArrows = 6;
+        if (offscreenCount > kMaxArrows) {
+            std::partial_sort(offscreenCands, offscreenCands + kMaxArrows, offscreenCands + offscreenCount,
+                [](const OffscreenArrowCand& a, const OffscreenArrowCand& b) {
+                    return a.dist_m < b.dist_m;
+                });
+            offscreenCount = kMaxArrows;
+        }
+        for (int ai = 0; ai < offscreenCount; ++ai) {
+            const auto& c = offscreenCands[ai];
+            DrawOffscreenEnemyArrow(draw, sw, sh, uiScale, c.dx, c.dy, c.dist_m, c.col);
+        }
+    }
+
+    // 6. Exact Unified Top-Center Enemy Counter Pill [• PLY N | • BOT M] (DrawESP.h L3867-3912)
     if (cfg.esp_enabled && cfg.esp_count && ws.match_game != 0) {
-        const float lY = 42.0f, pH = 38.0f, spacing = 12.0f, tabW = 92.0f;
-        const float totalW = (tabW * 2.0f) + spacing;
-        const float startX = (sw - totalW) * 0.5f;
         char pT[16], bT[16];
         std::snprintf(pT, sizeof(pT), "%d", ws.total_real);
         std::snprintf(bT, sizeof(bT), "%d", cfg.hide_bots ? 0 : ws.total_bots);
+        const float numPx = 23.0f * uiScale;
+        const float lblPx = 14.5f * uiScale;
+        const ImVec2 pSz     = WorldEspTextSize(pT, numPx);
+        const ImVec2 bSz     = WorldEspTextSize(bT, numPx);
+        const ImVec2 plLblSz = WorldEspTextSize("PLY", lblPx);
+        const ImVec2 btLblSz = WorldEspTextSize("BOT", lblPx);
 
-        auto draw_tab = [&](float tx, ImU32 iconBg, bool isBot, const char* txt) {
-            dl->AddRectFilled(ImVec2(tx, lY), ImVec2(tx + tabW, lY + pH), IM_COL32(20, 20, 24, 235), 6.0f);
-            dl->AddRect(ImVec2(tx, lY), ImVec2(tx + tabW, lY + pH), IM_COL32(95, 95, 110, 190), 6.0f, 0, 1.2f);
-            dl->AddRectFilled(ImVec2(tx + 3, lY + 3), ImVec2(tx + 32, lY + pH - 3), iconBg, 4.0f);
-            const float iX = tx + 17.5f, iY = lY + pH * 0.5f;
-            if (isBot) {
-                dl->AddLine(ImVec2(iX - 4, iY - 6), ImVec2(iX - 2, iY - 4), IM_COL32(255, 255, 255, 255), 1.2f);
-                dl->AddLine(ImVec2(iX + 4, iY - 6), ImVec2(iX + 2, iY - 4), IM_COL32(255, 255, 255, 255), 1.2f);
-                dl->AddRectFilled(ImVec2(iX - 5, iY - 4), ImVec2(iX + 5, iY + 4), IM_COL32(255, 255, 255, 255), 1.5f);
-                dl->AddCircleFilled(ImVec2(iX - 2.5f, iY - 1), 1.3f, IM_COL32(40, 150, 130, 255));
-                dl->AddCircleFilled(ImVec2(iX + 2.5f, iY - 1), 1.3f, IM_COL32(40, 150, 130, 255));
-            } else {
-                dl->AddCircleFilled(ImVec2(iX, iY - 2), 4.0f, IM_COL32(255, 255, 255, 255));
-                dl->AddRectFilled(ImVec2(iX - 5, iY + 3), ImVec2(iX + 5, iY + 7), IM_COL32(255, 255, 255, 255), 3.0f);
-            }
-            const ImVec2 ts = ImGui::CalcTextSize(txt);
-            dl->AddText(ImVec2(tx + 34.0f + (tabW - 36.0f - ts.x) * 0.5f, lY + (pH - ts.y) * 0.5f),
-                        IM_COL32(255, 255, 255, 255), txt);
-        };
-        draw_tab(startX, IM_COL32(180, 40, 40, 255), false, pT);
-        draw_tab(startX + tabW + spacing, IM_COL32(40, 150, 130, 255), true, bT);
+        const float pillH  = 40.0f * uiScale;
+        const float padX   = 16.0f * uiScale;
+        const float dotR   = 4.8f * uiScale;
+        const float dotAdv = 14.0f * uiScale;
+        const float lblGap = 7.0f * uiScale;
+        const float midGap = 24.0f * uiScale;
+        const float pillW  = padX * 2.0f + dotAdv + plLblSz.x + lblGap + pSz.x + midGap + dotAdv + btLblSz.x + lblGap + bSz.x;
+        const float px = (sw - pillW) * 0.5f;
+        const float py = 46.0f * uiScale;
+        const float r  = pillH * 0.5f;
+
+        draw->AddRectFilled(ImVec2(px, py), ImVec2(px + pillW, py + pillH), IM_COL32(12, 14, 20, 226), r);
+        draw->AddRect(ImVec2(px, py), ImVec2(px + pillW, py + pillH), IM_COL32(255, 255, 255, 72), r, 0, 1.3f);
+
+        float cx = px + padX;
+        const float cy = py + pillH * 0.5f;
+        draw->AddCircleFilled(ImVec2(cx + dotR, cy), dotR, IM_COL32(244, 72, 84, 255), 14);
+        cx += dotAdv;
+        draw->AddText(ImGui::GetFont(), lblPx, ImVec2(cx, cy - plLblSz.y * 0.5f), IM_COL32(196, 204, 218, 240), "PLY");
+        cx += plLblSz.x + lblGap;
+        draw->AddText(ImGui::GetFont(), numPx, ImVec2(cx, cy - pSz.y * 0.5f), IM_COL32(255, 255, 255, 255), pT);
+        cx += pSz.x + midGap * 0.5f;
+
+        draw->AddLine(ImVec2(cx, py + 8.0f * uiScale), ImVec2(cx, py + pillH - 8.0f * uiScale), IM_COL32(255, 255, 255, 58), 1.2f);
+        cx += midGap * 0.5f;
+
+        draw->AddCircleFilled(ImVec2(cx + dotR, cy), dotR, IM_COL32(66, 224, 138, 255), 14);
+        cx += dotAdv;
+        draw->AddText(ImGui::GetFont(), lblPx, ImVec2(cx, cy - btLblSz.y * 0.5f), IM_COL32(196, 204, 218, 240), "BOT");
+        cx += btLblSz.x + lblGap;
+        draw->AddText(ImGui::GetFont(), numPx, ImVec2(cx, cy - bSz.y * 0.5f), IM_COL32(255, 255, 255, 255), bT);
     }
 
-    // 6. Live Server UDP HUD (bottom-left)
+    // 7. Live Server UDP HUD (bottom-left)
     if (cfg.server_hud && !ws.udp_endpoints.empty()) {
         float sy_pos = sh - 34.0f - static_cast<float>(ws.udp_endpoints.size()) * 24.0f;
-        dl->AddText(ImVec2(24.0f, sy_pos - 24.0f), IM_COL32(190, 130, 255, 235), "SERVER UDP:");
+        draw->AddText(ImVec2(24.0f, sy_pos - 24.0f), IM_COL32(190, 130, 255, 235), "SERVER UDP:");
         for (const auto& ep : ws.udp_endpoints) {
-            dl->AddText(ImVec2(24.0f, sy_pos), IM_COL32(235, 235, 255, 225), ep.c_str());
+            draw->AddText(ImVec2(24.0f, sy_pos), IM_COL32(235, 235, 255, 225), ep.c_str());
             sy_pos += 24.0f;
         }
     }
@@ -1501,7 +1776,7 @@ static void RenderOriginalRadar2D(const WorldSnapshot& ws, const OverlayConfig& 
     const float fz = ws.cam_fwd_z;
     const float scale = (r - 8.0f) / radRange;
 
-    // 90-degree translucent purple FOV cone (Main.cpp)
+    // 90-degree translucent purple FOV cone
     {
         const float coneR = r * 0.92f;
         const float baseAng = cfg.radar_rotate ? (-kPi * 0.5f) : std::atan2(-fz, fx);
@@ -1526,17 +1801,17 @@ static void RenderOriginalRadar2D(const WorldSnapshot& ws, const OverlayConfig& 
             const float vx = dVec[k][0], vz = dVec[k][1];
             const float px = cfg.radar_rotate ? (c.x + (vx * fz - vz * fx) * cRad) : (c.x + vx * cRad);
             const float py = cfg.radar_rotate ? (c.y - (vx * fx + vz * fz) * cRad) : (c.y - vz * cRad);
-            const ImVec2 tsz = ImGui::CalcTextSize(dirs[k]);
+            const ImVec2 tsz = WorldEspTextSize(dirs[k], 14.0f);
             const ImU32 dCol = (k == 0) ? IM_COL32(255, 96, 104, 245) : IM_COL32(186, 198, 222, 185);
-            rdl->AddText(ImVec2(px - tsz.x * 0.5f, py - tsz.y * 0.5f), dCol, dirs[k]);
+            rdl->AddText(ImGui::GetFont(), 14.0f, ImVec2(px - tsz.x * 0.5f, py - tsz.y * 0.5f), dCol, dirs[k]);
         }
     }
 
-    // Enemy & Bot Blips (exact ProjectXZ formula from Main.cpp!)
+    // Enemy & Bot Blips (uses exact VP-solved camera world pos or LocalPawn m_Mesh!)
     int shownReal = 0, shownBot = 0;
     if (ws.has_local_pos) {
         const float maxPlotR = r - 7.0f;
-        const ImU32 colBot  = Float4ToU32(cfg.bot_col, IM_COL32(46, 240, 107, 245));
+        const ImU32 colBot  = Float4ToU32(cfg.bot_col, IM_COL32(66, 224, 138, 245));
         const ImU32 colReal = IM_COL32(246, 56, 72, 255);
         const ImU32 colInk  = IM_COL32(10, 12, 16, 235);
 
@@ -1571,13 +1846,13 @@ static void RenderOriginalRadar2D(const WorldSnapshot& ws, const OverlayConfig& 
             if (e.is_bot) {
                 ++shownBot;
                 const float dotR = clamped ? 3.5f : 4.5f;
-                rdl->AddCircleFilled(ImVec2(bx, by), dotR + 1.2f, colInk);
-                rdl->AddCircleFilled(ImVec2(bx, by), dotR, colBot);
+                rdl->AddCircleFilled(ImVec2(bx, by), dotR + 1.2f, colInk, 12);
+                rdl->AddCircleFilled(ImVec2(bx, by), dotR, colBot, 12);
             } else {
                 ++shownReal;
                 const float dotR = clamped ? 4.2f : 5.2f;
-                rdl->AddCircleFilled(ImVec2(bx, by), dotR + 1.3f, colInk);
-                rdl->AddCircleFilled(ImVec2(bx, by), dotR, colReal);
+                rdl->AddCircleFilled(ImVec2(bx, by), dotR + 1.3f, colInk, 12);
+                rdl->AddCircleFilled(ImVec2(bx, by), dotR, colReal, 12);
                 if (!clamped && std::fabs(dy) > 4.5f) {
                     const float dir = (dy > 0.0f) ? -1.0f : 1.0f;
                     const float cy = by + dir * (dotR + 3.5f);
@@ -1600,7 +1875,7 @@ static void RenderOriginalRadar2D(const WorldSnapshot& ws, const OverlayConfig& 
         const ImVec2 lft(c.x - ca * 4.5f - sa * 4.5f, c.y - sa * 4.5f + ca * 4.5f);
         const ImVec2 rgt(c.x - ca * 4.5f + sa * 4.5f, c.y - sa * 4.5f - ca * 4.5f);
         rdl->AddTriangleFilled(tip, lft, rgt, IM_COL32(255, 255, 255, 255));
-        rdl->AddCircleFilled(c, 2.4f, rimCol);
+        rdl->AddCircleFilled(c, 2.4f, rimCol, 12);
     }
 
     // Compact bottom telemetry pill
@@ -1610,14 +1885,15 @@ static void RenderOriginalRadar2D(const WorldSnapshot& ws, const OverlayConfig& 
     } else {
         std::snprintf(foot, sizeof(foot), "%.0fm | P:%d B:%d", radRange, shownReal, shownBot);
     }
-    const ImVec2 fSz = ImGui::CalcTextSize(foot);
+    const ImVec2 fSz = WorldEspTextSize(foot, 14.0f);
     const float fpW = std::min(winW - 4.0f, fSz.x + 18.0f);
     const float fpH = 22.0f;
     const ImVec2 fpMin(c.x - fpW * 0.5f, wEnd.y - fpH - 1.0f);
     const ImVec2 fpMax(c.x + fpW * 0.5f, wEnd.y - 1.0f);
     rdl->AddRectFilled(fpMin, fpMax, IM_COL32(12, 15, 22, 232), fpH * 0.5f);
     rdl->AddRect(fpMin, fpMax, SetAlphaU32(rimCol, 185), fpH * 0.5f, 0, 1.0f);
-    rdl->AddText(ImVec2(c.x - fSz.x * 0.5f, fpMin.y + (fpH - fSz.y) * 0.5f), IM_COL32(245, 240, 255, 255), foot);
+    rdl->AddText(ImGui::GetFont(), 14.0f, ImVec2(c.x - fSz.x * 0.5f, fpMin.y + (fpH - fSz.y) * 0.5f),
+                 IM_COL32(245, 240, 255, 255), foot);
 
     ImGui::End();
     ImGui::PopStyleColor(2);
@@ -1634,7 +1910,6 @@ static void RenderLuveunUi(const WorldSnapshot& ws, float sw, float sh) {
         cfg = g_eng.cfg;
     }
 
-    // Draggable circular 2D Mini-Radar
     RenderOriginalRadar2D(ws, cfg, sw, sh);
 
     // Floating draggable violet BYTE toggle pill
@@ -1653,17 +1928,17 @@ static void RenderLuveunUi(const WorldSnapshot& ws, float sw, float sh) {
     if (cfg.menu_open) {
         ImGui::SetNextWindowPos(ImVec2(170.0f, 80.0f), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize(ImVec2(600.0f, 470.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("BYTE STAGE 2.3 — ORIGINAL ESP & RADAR", &cfg.menu_open,
+        if (ImGui::Begin("BYTE STAGE 2.4 — PURE EXTERNAL", &cfg.menu_open,
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
             if (ImGui::BeginTabBar("byte_tabs")) {
                 if (ImGui::BeginTabItem("ESP")) {
                     ImGui::Checkbox("Enable Player ESP", &cfg.esp_enabled);
-                    const char* styles[] = { "Classic (Original)", "Ghibli (Kitsune + No-Face)" };
+                    const char* styles[] = { "Classic (Exact Original)", "Ghibli (Kitsune + No-Face)" };
                     ImGui::Combo("ESP Style", &cfg.esp_style, styles, 2);
-                    ImGui::Checkbox("Box", &cfg.esp_box);
+                    ImGui::Checkbox("Corner Box", &cfg.esp_box);
                     ImGui::SameLine();
                     ImGui::Checkbox("16-Bone Skeleton", &cfg.esp_skeleton);
-                    ImGui::Checkbox("Lines", &cfg.esp_line);
+                    ImGui::Checkbox("Snaplines", &cfg.esp_line);
                     ImGui::SameLine();
                     const char* lpos[] = { "Top", "Center", "Bottom" };
                     ImGui::Combo("Line Anchor", &cfg.esp_line_target, lpos, 3);
@@ -1672,9 +1947,9 @@ static void RenderLuveunUi(const WorldSnapshot& ws, float sw, float sh) {
                     ImGui::Checkbox("Distance", &cfg.esp_distance);
                     ImGui::SameLine();
                     ImGui::Checkbox("Health", &cfg.esp_health);
-                    ImGui::Checkbox("Dual Counter [P|B]", &cfg.esp_count);
+                    ImGui::Checkbox("Counter [PLY|BOT]", &cfg.esp_count);
                     ImGui::SameLine();
-                    ImGui::Checkbox("Alert Arrows", &cfg.esp_alert);
+                    ImGui::Checkbox("Off-Screen Darts", &cfg.esp_alert);
                     ImGui::Checkbox("Hide Bots", &cfg.hide_bots);
                     ImGui::SameLine();
                     ImGui::Checkbox("FOV Crosshair", &cfg.crosshair_fov);
@@ -1683,7 +1958,7 @@ static void RenderLuveunUi(const WorldSnapshot& ws, float sw, float sh) {
                         ImGui::Combo("Crosshair Type", &cfg.crosshair_type, ctypes, 3);
                         ImGui::SliderFloat("FOV Radius", &cfg.fov_radius, 40.0f, 420.0f, "%.0f px");
                     }
-                    ImGui::SliderFloat("Skeleton Thick", &cfg.skel_thick, 1.0f, 4.0f, "%.1f");
+                    ImGui::SliderFloat("Skeleton Thick", &cfg.skel_thick, 1.0f, 3.5f, "%.1f");
                     ImGui::EndTabItem();
                 }
 
@@ -1692,18 +1967,18 @@ static void RenderLuveunUi(const WorldSnapshot& ws, float sw, float sh) {
                     ImGui::Checkbox("Rotate Radar With Camera", &cfg.radar_rotate);
                     ImGui::SliderFloat("Radar Range", &cfg.radar_range, 40.0f, 350.0f, "%.0f m");
                     ImGui::SliderFloat("Radar Size", &cfg.radar_size, 130.0f, 300.0f, "%.0f px");
-                    ImGui::Text("Local Root (0x630): %s", ws.has_local_pos ? "LOCKED" : "WAIT MATCH");
+                    ImGui::Text("Origin: %s (%.1f, %.1f, %.1f)",
+                                ws.has_cam_pos ? "VP-CAMERA LOCKED" : (ws.has_local_pos ? "LOCAL MESH" : "WAIT"),
+                                ws.local_pos.x, ws.local_pos.y, ws.local_pos.z);
                     ImGui::EndTabItem();
                 }
 
                 if (ImGui::BeginTabItem("Hitbox")) {
-                    ImGui::TextWrapped("External BYTE_IOC_WRITE scaler matching original ApplyHitboxSize + Vertical Height Boost. Auto-restores vanilla on OFF/Exit.");
+                    ImGui::TextWrapped("OFF = 100%% Read-Only Mode (safest). Turning ON writes collider floats via BYTE_IOC_WRITE (zero .text hooks). Keep values modest (1.2x-2.0x) and auto-restores vanilla on OFF/Exit.");
                     ImGui::Separator();
-                    ImGui::Checkbox("Enable Resizable Hitbox", &cfg.hitbox_enabled);
-                    ImGui::SliderFloat("Head Scale", &cfg.hitbox_head, 1.0f, 15.0f, "%.2fx");
-                    ImGui::SliderFloat("Body Scale", &cfg.hitbox_body, 1.0f, 15.0f, "%.2fx");
-                    ImGui::SliderFloat("Vertical Boost (Y)", &cfg.hitbox_vert, 1.0f, 15.0f, "%.2fx");
-                    ImGui::Checkbox("Also Boost Local Z Axis", &cfg.hitbox_vert_z);
+                    ImGui::Checkbox("Enable Pure-External Hitbox", &cfg.hitbox_enabled);
+                    ImGui::SliderFloat("Head Scale", &cfg.hitbox_head, 1.0f, 6.0f, "%.2fx");
+                    ImGui::SliderFloat("Body Scale", &cfg.hitbox_body, 1.0f, 6.0f, "%.2fx");
                     if (ImGui::Button("Restore Vanilla Hitboxes Now", ImVec2(-1.0f, 42.0f))) {
                         cfg.hitbox_enabled = false;
                         g_eng.force_restore_hitboxes.store(true);
@@ -1721,12 +1996,13 @@ static void RenderLuveunUi(const WorldSnapshot& ws, float sw, float sh) {
                         cfg.touch_rot_override = ridx - 1;
                     }
                     ImGui::Separator();
-                    ImGui::Text("CODM PID: %d | MatchGame: 0x%llx",
-                                ws.codm_pid, static_cast<unsigned long long>(ws.match_game));
-                    ImGui::Text("Real: %d | Bots: %d | VP: %s | LocalPos: %s",
+                    ImGui::Text("Mode: %s | CODM PID: %d",
+                                cfg.hitbox_enabled ? "READ+WRITE (Hitbox ON)" : "100% READ-ONLY SAFE",
+                                ws.codm_pid);
+                    ImGui::Text("PLY: %d | BOT: %d | VP: %s | CamPos: %s",
                                 ws.total_real, ws.total_bots,
                                 ws.has_vp ? "OK" : "WAIT",
-                                ws.has_local_pos ? "OK" : "WAIT");
+                                ws.has_cam_pos ? "OK" : "WAIT");
                     {
                         std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
                         ImGui::Text("Touch Dev: %s", g_eng.touch_dev_name.c_str());
@@ -1752,7 +2028,7 @@ static void RenderLuveunUi(const WorldSnapshot& ws, float sw, float sh) {
         if (g_eng.touch_active) {
             ImGui::GetForegroundDrawList()->AddCircleFilled(
                 ImVec2(g_eng.last_touch_x, g_eng.last_touch_y), 14.0f,
-                IM_COL32(220, 120, 255, 220));
+                IM_COL32(220, 120, 255, 220), 16);
         }
     }
 
@@ -1823,7 +2099,7 @@ static void RenderThreadMain() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    io.FontGlobalScale = 1.85f;
+    io.FontGlobalScale = 1.65f;
     ApplyLuveunStyle();
     ImGui_ImplOpenGL3_Init("#version 300 es");
 

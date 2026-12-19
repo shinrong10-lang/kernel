@@ -9,9 +9,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
- * BYTE Stage 2.3 — Direct SurfaceControl Overlay Host (Zero WindowManager).
- * - Uses z=500000 by default (above CODM & system bars, inside SurfaceFlinger screenshot capture!)
- * - Supports live Streamproof (Hide from Screenshots) toggle from the Luveun System tab.
+ * BYTE Stage 2.4 — Direct SurfaceControl Overlay Host (Zero WindowManager).
+ * - ALWAYS keeps setTrustedOverlay(true) so Android 12-15 InputDispatcher NEVER blocks
+ *   game touches underneath the overlay when toggling Screenshot visibility!
+ * - Uses z=100000 when visible in screenshots and z=MAX_INT + SECURE + SKIP_SCREENSHOT when Streamproof is ON.
  */
 public final class ByteOverlayHost {
     private static native int nativeStart(String devPath, Surface surface, int width, int height, int rotation);
@@ -20,8 +21,7 @@ public final class ByteOverlayHost {
     private static native boolean nativeIsRunning();
     private static native boolean nativeIsStreamproof();
 
-    // z=500000 sits above every app/game/status-bar layer AND stays visible in screenshots!
-    private static final int LAYER_VISIBLE_IN_SCREENSHOT = 500000;
+    private static final int LAYER_VISIBLE_IN_SCREENSHOT = 100000;
     private static final int LAYER_STREAMPROOF           = Integer.MAX_VALUE;
 
     private static final class DisplayMetricsInfo {
@@ -92,7 +92,15 @@ public final class ByteOverlayHost {
     private static void applyScreenshotPolicy(SurfaceControl.Transaction tx, SurfaceControl sc, boolean streamproof) {
         tx.setLayer(sc, streamproof ? LAYER_STREAMPROOF : LAYER_VISIBLE_IN_SCREENSHOT);
 
-        // Toggle SurfaceControl.SECURE / SKIP_SCREENSHOT flags cleanly via reflection
+        // CRITICAL: ALWAYS keep setTrustedOverlay(true) so InputDispatcher NEVER blocks
+        // touches underneath the overlay on Android 14/15/HyperOS!
+        try {
+            Method mTrusted = SurfaceControl.Transaction.class.getDeclaredMethod(
+                "setTrustedOverlay", SurfaceControl.class, boolean.class);
+            mTrusted.setAccessible(true);
+            mTrusted.invoke(tx, sc, true);
+        } catch (Throwable ignored) {}
+
         try {
             Method mSecure = SurfaceControl.Transaction.class.getDeclaredMethod(
                 "setSecure", SurfaceControl.class, boolean.class);
@@ -106,14 +114,6 @@ public final class ByteOverlayHost {
                 "setFlags", SurfaceControl.class, int.class, int.class);
             mFlags.setAccessible(true);
             mFlags.invoke(tx, sc, streamproof ? (0x40 | 0x80) : 0, 0x40 | 0x80);
-        } catch (Throwable ignored) {}
-
-        // Only mark trusted overlay when streamproof is ON; when OFF, keep normal layer capture
-        try {
-            Method mTrusted = SurfaceControl.Transaction.class.getDeclaredMethod(
-                "setTrustedOverlay", SurfaceControl.class, boolean.class);
-            mTrusted.setAccessible(true);
-            mTrusted.invoke(tx, sc, streamproof);
         } catch (Throwable ignored) {}
     }
 
@@ -202,7 +202,7 @@ public final class ByteOverlayHost {
         final String devPath = (args.length > 0) ? args[0] : "/dev/diag_ipc0";
         final String libPath = (args.length > 1) ? args[1] : "/data/local/tmp/libbyte_overlay.so";
 
-        System.out.println("[HOST] BYTE Stage 2.3 SurfaceControl Host starting (pid=" + Process.myPid() + ")");
+        System.out.println("[HOST] BYTE Stage 2.4 Pure-External SurfaceControl Host starting (pid=" + Process.myPid() + ")");
         System.load(libPath);
         System.out.println("[HOST] Loaded native library: " + libPath);
 
@@ -216,7 +216,7 @@ public final class ByteOverlayHost {
         try {
             sc = createSurfaceControl(cur.width, cur.height, cur.layerStack, curStreamproof);
             surface = new Surface(sc);
-            System.out.println("[HOST] SurfaceControl active at z=500000 (Screenshots VISIBLE)");
+            System.out.println("[HOST] SurfaceControl active at z=100000 (Trusted + Screenshots VISIBLE)");
 
             int rc = nativeStart(devPath, surface, cur.width, cur.height, cur.rotation);
             if (rc != 0) {
@@ -238,7 +238,7 @@ public final class ByteOverlayHost {
                         tx.apply();
                         tx.close();
                         System.out.println("[HOST] Screenshot visibility -> "
-                            + (curStreamproof ? "HIDDEN (Streamproof)" : "VISIBLE"));
+                            + (curStreamproof ? "HIDDEN (Streamproof)" : "VISIBLE (Trusted)"));
                     } catch (Throwable t) {
                         System.err.println("[HOST] Streamproof update error: " + t);
                     }
