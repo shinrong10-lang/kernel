@@ -64,9 +64,9 @@ jobs:
           echo "Using NDK C++: $CXX"
 
           mkdir -p out_stage2
-          "$CXX" -shared -fPIC -static-libstdc++ \
-  -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 \
-  -std=c++17 -O2 -Wall -Wextra -Werror \
+                    "$CXX" -shared -fPIC -static-libstdc++ \
+            -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 \
+            -std=c++17 -O2 -Wall -Wextra -Werror \
             -DIMGUI_IMPL_OPENGL_ES3 \
             -Iinclude -Iclient -Ioverlay \
             -Ithird_party/imgui -Ithird_party/imgui/backends \
