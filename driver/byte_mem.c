@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory Kernel Driver v3.2
+ * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v3.3
  *
  * Safety & Compatibility Design:
  *   - Uses ONLY exported GKI android14-6.1 KMI symbols (zero kallsyms hacks).
@@ -26,6 +26,7 @@
 #include <linux/mm_types.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/pagemap.h>
 #include <linux/pgtable.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
@@ -253,6 +254,126 @@ static int byte_rw_target_mm(struct mm_struct *mm, u64 target_va,
 }
 
 /*
+ * Architectural ARM64 D-cache clean to PoU + inner-shareable I-cache invalidate.
+ * Uses pure EL1 inline asm (zero GKI KMI symbol dependencies -> guaranteed MODPOST clean).
+ */
+static void byte_sync_icache_range(unsigned long start, unsigned long end)
+{
+#if defined(CONFIG_ARM64)
+    unsigned long ctr, dline, addr;
+
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    dline = 4UL << ((ctr >> 16) & 0xfUL);
+    if (dline < 16UL || dline > 256UL)
+        dline = 64UL;
+
+    for (addr = start & ~(dline - 1UL); addr < end; addr += dline)
+        asm volatile("dc cvau, %0" : : "r"(addr) : "memory");
+
+    asm volatile("dsb ish" : : : "memory");
+    asm volatile("ic ialluis" : : : "memory");
+    asm volatile("dsb ish" : : : "memory");
+    asm volatile("isb" : : : "memory");
+#else
+    (void)start;
+    (void)end;
+#endif
+}
+
+/*
+ * Safe COW (.text) read/write via get_user_pages_remote(FOLL_FORCE).
+ *   - Read:  faults in cold file-backed .text pages cleanly without COW.
+ *   - Write: triggers Copy-On-Write (private anonymous page for target mm only,
+ *            leaving the shared page cache untouched), copies bytes, syncs
+ *            ARM64 D-cache -> PoU + I-cache, and marks the COW page dirty.
+ *   - Capped at PAGE_SIZE bytes per ioctl for safety.
+ */
+static int byte_rw_target_mm_text_patch(struct mm_struct *mm, u64 target_va,
+                                        void __user *user_buf, u32 total_len,
+                                        bool is_write, u32 *out_done)
+{
+    u8 *kbuf;
+    u32 done = 0;
+    int ret = 0;
+
+    if (out_done)
+        *out_done = 0;
+
+    target_va = byte_untag_user_va(target_va);
+    if (!mm || !user_buf || total_len == 0 || total_len > PAGE_SIZE)
+        return -EINVAL;
+    if (target_va < PAGE_SIZE || target_va >= TASK_SIZE ||
+        total_len > (TASK_SIZE - target_va))
+        return -EFAULT;
+
+    kbuf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+    if (!kbuf)
+        return -ENOMEM;
+
+    while (done < total_len) {
+        unsigned long cur_va = (unsigned long)(target_va + done);
+        unsigned long page_off = cur_va & ~PAGE_MASK;
+        u32 chunk = (u32)min_t(unsigned long, total_len - done, PAGE_SIZE - page_off);
+        unsigned int gup_flags = FOLL_FORCE | (is_write ? FOLL_WRITE : 0U);
+        struct page *pg = NULL;
+        int locked = 1;
+        long n;
+        void *kaddr;
+
+        if (is_write) {
+            if (copy_from_user(kbuf, (const u8 __user *)user_buf + done, chunk)) {
+                ret = -EFAULT;
+                break;
+            }
+        }
+
+        mmap_read_lock(mm);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+        n = get_user_pages_remote(mm, cur_va & PAGE_MASK, 1, gup_flags, &pg, &locked);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+        n = get_user_pages_remote(mm, cur_va & PAGE_MASK, 1, gup_flags, &pg, NULL, &locked);
+#else
+        n = get_user_pages_remote(NULL, mm, cur_va & PAGE_MASK, 1, gup_flags, &pg, NULL, &locked);
+#endif
+        if (locked)
+            mmap_read_unlock(mm);
+
+        if (n != 1 || !pg) {
+            ret = (n < 0) ? (int)n : -EFAULT;
+            break;
+        }
+
+        kaddr = kmap_local_page(pg);
+        if (is_write) {
+            unsigned long dst = (unsigned long)((u8 *)kaddr + page_off);
+            memcpy((void *)dst, kbuf, chunk);
+            byte_sync_icache_range(dst, dst + chunk);
+        } else {
+            memcpy(kbuf, (const u8 *)kaddr + page_off, chunk);
+        }
+        kunmap_local(kaddr);
+
+        if (is_write)
+            set_page_dirty_lock(pg);
+        put_page(pg);
+
+        if (!is_write) {
+            if (copy_to_user((u8 __user *)user_buf + done, kbuf, chunk)) {
+                ret = -EFAULT;
+                break;
+            }
+        }
+
+        done += chunk;
+    }
+
+    kfree(kbuf);
+    if (out_done)
+        *out_done = done;
+    return (done == total_len) ? 0 : (ret ? ret : -EFAULT);
+}
+
+/*
  * Safe, aligned, overflow-checked in-kernel pointer chain walk.
  * Caller MUST hold mmap_read_lock(mm).
  */
@@ -391,7 +512,7 @@ static long byte_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
         req.kcfi_enabled = 0;
 #endif
         req.page_size    = (u32)PAGE_SIZE;
-        req.flags        = BYTE_FLAG_PAGE_PIN | BYTE_FLAG_TBI_STRIP;
+        req.flags        = BYTE_FLAG_PAGE_PIN | BYTE_FLAG_TBI_STRIP | BYTE_FLAG_TEXT_PATCH;
 #ifdef BYTE_SILENT_LOG
         req.flags       |= BYTE_FLAG_SILENT_LOG;
 #endif
@@ -434,9 +555,15 @@ static long byte_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
         if (!mm)
             return -ESRCH;
 
-        ret = byte_rw_target_mm(mm, req.target_addr,
-                                (void __user *)(uintptr_t)req.user_buf,
-                                req.size, (cmd == BYTE_IOC_WRITE), &done, NULL);
+        if (req.flags & BYTE_RW_FLAG_TEXT_PATCH) {
+            ret = byte_rw_target_mm_text_patch(mm, req.target_addr,
+                                               (void __user *)(uintptr_t)req.user_buf,
+                                               req.size, (cmd == BYTE_IOC_WRITE), &done);
+        } else {
+            ret = byte_rw_target_mm(mm, req.target_addr,
+                                    (void __user *)(uintptr_t)req.user_buf,
+                                    req.size, (cmd == BYTE_IOC_WRITE), &done, NULL);
+        }
         mmput(mm);
 
         req.bytes_done = done;
@@ -669,4 +796,4 @@ module_exit(byte_mem_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("BYTE Engineering");
 MODULE_DESCRIPTION("GKI 6.1 ARM64 Physical Memory R/W Hardened Kernel Module");
-MODULE_VERSION("3.2");
+MODULE_VERSION("3.3");

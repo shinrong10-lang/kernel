@@ -1,6 +1,6 @@
-// Stage 2.12 - Pure-External LUV/EUN StudioUI (Hard-Locked Pawn+0x388/0x398/0x3A8/0x3B8 Soft Aimlock + 0x49E7528 Native Aim Assist Probe)
+// Stage 2.13 - External LUV/EUN StudioUI (v3.3 COW Native Aim Assist +0x66BD7F0 + Soft Aimlock + BR Skills)
 // 100% Read-Only by Default (Zero .so injection, zero .text hooks)
-// Hardware-verified on Redmi Turbo 3 (Snapdragon 8s Gen 3, GKI 6.1 kcfi=1, byte_mem.ko v3.2)
+// Hardware-verified on Redmi Turbo 3 (Snapdragon 8s Gen 3, GKI 6.1 kcfi=1, byte_mem.ko v3.3)
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -49,7 +49,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr int kMaxSkeletonSegs = 16;
-static constexpr int kConfigVersion = 32;
+static constexpr int kConfigVersion = 33;
 static constexpr const char* kSkillMapPath = "/data/local/tmp/byte_skills.ini";
 static constexpr const char* kProbeOutPath = "/data/local/tmp/byte_probe.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.sys_cfg.dat";
@@ -144,6 +144,10 @@ struct OverlayConfig {
     bool esp_threat_warn = false;  // Close-range / behind-you directional threat banner
     float threat_dist_m = 25.0f;
 
+    // Stage 2.13 Native jni.zip Aim Assist (+0x66BD7F0 via v3.3 COW + ARM64 I-cache sync, OFF by default!)
+    bool native_aim_assist = false;
+    float aim_assist_strength = 7.0f; // 1.0x - 15.0x (default 7.0f matching jni.zip AimAssistSize)
+
     // Stage 2.12 Hard-Locked External Soft Aimlock (OFF by default -> 100% Read-Only until enabled!)
     bool soft_aim_enabled = false;
     int soft_aim_target_mode = 0;  // 0=Auto (Write-Verified), 1=Force 0x388, 2=Force 0x398, 3=Force 0x3A8, 4=Force 0x3B8
@@ -215,6 +219,9 @@ struct WorldSnapshot {
     std::string skill_decode_status;
     std::string aim_lock_status;
     bool aim_is_writable = false;
+    std::string native_aim_status;
+    bool native_aim_active = false;
+    bool drv_has_text_patch = false;
 };
 
 struct OrigCollider {
@@ -374,6 +381,19 @@ struct EngineState {
     bool hitbox_applied_any = false;
     std::atomic<bool> force_restore_hitboxes{false};
 
+    // Stage 2.13 Native Aim Assist (+0x66BD7F0) v3.3 COW text-patch state
+    struct NativeAimAssistPatchState {
+        bool patched = false;
+        bool has_backup = false;
+        int32_t patched_pid = 0;
+        uint64_t patched_addr = 0;
+        float applied_strength = 0.0f;
+        std::array<uint8_t, 16> orig_bytes{};
+        std::string status = "IDLE (Read-Only)";
+    };
+    NativeAimAssistPatchState aim_patch{};
+    std::atomic<bool> force_restore_aim_patch{false};
+
     std::mutex toast_mtx;
     std::string toast_msg;
     std::chrono::steady_clock::time_point toast_until{};
@@ -463,6 +483,7 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "esp_closest_lock=%d\n", c.esp_closest_lock ? 1 : 0);
     std::fprintf(f, "esp_threat_warn=%d\n", c.esp_threat_warn ? 1 : 0);
     std::fprintf(f, "threat_dist_m=%.1f\n", c.threat_dist_m);
+    std::fprintf(f, "aim_assist_strength=%.2f\n", c.aim_assist_strength);
     std::fprintf(f, "soft_aim_enabled=%d\n", c.soft_aim_enabled ? 1 : 0);
     std::fprintf(f, "soft_aim_target_mode=%d\n", c.soft_aim_target_mode);
     std::fprintf(f, "soft_aim_trigger=%d\n", c.soft_aim_trigger);
@@ -533,6 +554,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "esp_closest_lock") c.esp_closest_lock = (iv != 0);
         else if (k == "esp_threat_warn") c.esp_threat_warn = (iv != 0);
         else if (k == "threat_dist_m") c.threat_dist_m = std::clamp(fv, 10.0f, 60.0f);
+        else if (k == "aim_assist_strength") c.aim_assist_strength = std::clamp(fv, 1.0f, 15.0f);
         else if (k == "soft_aim_enabled") c.soft_aim_enabled = (iv != 0);
         else if (k == "soft_aim_target_mode") c.soft_aim_target_mode = std::clamp(iv, 0, 4);
         else if (k == "soft_aim_trigger") c.soft_aim_trigger = std::clamp(iv, 0, 2);
@@ -546,8 +568,9 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "stretch_preset") c.stretch_preset = std::clamp(iv, 0, 2);
         else if (k == "server_hud") c.server_hud = (iv != 0);
     }
-    // Safety: never auto-stretch display on cold boot; user toggles Stretch ON explicitly
+    // Safety: never auto-stretch or auto-patch .text on cold boot; user enables explicitly
     c.stretch_enabled = false;
+    c.native_aim_assist = false;
     // Always launch with menu closed until user taps the Dynamic Island pill
     c.menu_open = false;
 }
@@ -1431,7 +1454,9 @@ static EngineState::FieldChain DecodeIl2CppIntGetter(const byte_mem::Client& cli
         uint64_t pc = unity_base + rva;
         for (int branch_hops = 0; branch_hops < 3; ++branch_hops) {
             uint32_t insns[16]{};
-            if (!cli.ReadRaw(pc, insns, sizeof(insns))) break;
+            const bool rd_ok = cli.ReadTextPatch(pc, insns, sizeof(insns)) ||
+                               cli.ReadRaw(pc, insns, sizeof(insns));
+            if (!rd_ok) break;
             if (out_paged_in) *out_paged_in = true;
 
             if ((insns[0] & 0xFC000000u) == 0x14000000u) {
@@ -1825,7 +1850,7 @@ static void DumpLiveProbeFile(const byte_mem::Client& cli, const WorldSnapshot& 
         SetToast("Probe write failed");
         return;
     }
-    std::fprintf(f, "=== BYTE Stage 2.12 Live Probe ===\n");
+    std::fprintf(f, "=== BYTE Stage 2.13 Live Probe (v3.3 COW) ===\n");
     std::fprintf(f, "PID=%d Unity=0x%llx MatchGame=0x%llx LocalCtrl=0x%llx LocalPawn=0x%llx\n",
                  ws.codm_pid,
                  static_cast<unsigned long long>(ws.unity_base),
@@ -1912,6 +1937,123 @@ static void DumpLiveProbeFile(const byte_mem::Client& cli, const WorldSnapshot& 
 }
 
 // =========================================================================
+// Stage 2.13 Native jni.zip Aim Assist (+0x66BD7F0) via byte_mem.ko v3.3 COW + ARM64 I-cache sync
+// =========================================================================
+static std::array<uint8_t, 16> EncodeArm64ReturnFloatStub(float val) {
+    uint32_t bits = 0U;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const uint32_t lo = bits & 0xFFFFU;
+    const uint32_t hi = (bits >> 16) & 0xFFFFU;
+
+    const uint32_t insns[4] = {
+        0x52800000U | (lo << 5),   // MOVZ W0, #lo
+        0x72A00000U | (hi << 5),   // MOVK W0, #hi, LSL #16
+        0x1E270000U,               // FMOV S0, W0
+        0xD65F03C0U                // RET
+    };
+    std::array<uint8_t, 16> out{};
+    std::memcpy(out.data(), insns, sizeof(out));
+    return out;
+}
+
+static void RestoreNativeAimAssist(byte_mem::Client& cli, EngineState::NativeAimAssistPatchState& st) {
+    if (!st.patched || !st.has_backup || st.patched_addr == 0ULL || st.patched_pid <= 0) {
+        st.patched = false;
+        st.applied_strength = 0.0f;
+        st.status = "IDLE (Read-Only)";
+        return;
+    }
+    if (cli.WriteTextPatch(st.patched_addr, st.orig_bytes.data(),
+                           static_cast<uint32_t>(st.orig_bytes.size()), st.patched_pid)) {
+        st.status = "RESTORED (Original 16B)";
+    } else {
+        st.status = "RESTORE SKIPPED (PID exited)";
+    }
+    st.patched = false;
+    st.applied_strength = 0.0f;
+}
+
+static void SyncNativeAimAssist(byte_mem::Client& cli, int32_t pid, uint64_t unity_base,
+                                bool drv_has_text_patch, bool enabled, float strength,
+                                EngineState::NativeAimAssistPatchState& st) {
+    if (st.patched && (pid <= 0 || pid != st.patched_pid)) {
+        st.patched = false;
+        st.has_backup = false;
+        st.patched_pid = 0;
+        st.patched_addr = 0ULL;
+        st.applied_strength = 0.0f;
+    }
+
+    if (!enabled) {
+        if (st.patched) {
+            RestoreNativeAimAssist(cli, st);
+        } else {
+            st.status = drv_has_text_patch ? "IDLE (v3.3 COW Ready)" : "IDLE (Need byte_mem.ko v3.3)";
+        }
+        return;
+    }
+
+    if (pid <= 0 || unity_base == 0ULL) {
+        st.status = "WAITING FOR CODM / libunity.so";
+        return;
+    }
+
+    if (!drv_has_text_patch) {
+        st.status = "NEED byte_mem.ko v3.3 (BYTE_FLAG_TEXT_PATCH)";
+        return;
+    }
+
+    const uint64_t target_addr = unity_base + codm::kRvaGetAssitAimSpeed;
+    const float clamped = std::clamp(strength, 1.0f, 15.0f);
+
+    if (st.patched && st.patched_addr == target_addr &&
+        std::fabs(st.applied_strength - clamped) < 0.05f) {
+        return;
+    }
+
+    if (!st.has_backup || st.patched_addr != target_addr || st.patched_pid != pid) {
+        std::array<uint8_t, 16> orig{};
+        if (!cli.ReadTextPatch(target_addr, orig.data(), static_cast<uint32_t>(orig.size()), pid)) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "READ ORIG FAILED @ 0x%llx",
+                          static_cast<unsigned long long>(target_addr));
+            st.status = buf;
+            return;
+        }
+        bool any_nonzero = false;
+        for (uint8_t b : orig) {
+            if (b != 0U) { any_nonzero = true; break; }
+        }
+        if (!any_nonzero) {
+            st.status = "ZEROED PAGE (WAIT IN-MATCH)";
+            return;
+        }
+        st.orig_bytes = orig;
+        st.has_backup = true;
+        st.patched_pid = pid;
+        st.patched_addr = target_addr;
+    }
+
+    const auto stub = EncodeArm64ReturnFloatStub(clamped);
+    if (!cli.WriteTextPatch(target_addr, stub.data(), static_cast<uint32_t>(stub.size()), pid)) {
+        st.status = "COW TEXT_PATCH IOCTL FAILED";
+        return;
+    }
+
+    std::array<uint8_t, 16> verify{};
+    if (cli.ReadTextPatch(target_addr, verify.data(), static_cast<uint32_t>(verify.size()), pid) &&
+        verify == stub) {
+        st.patched = true;
+        st.applied_strength = clamped;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "ACTIVE %.1fx (+0x66BD7F0 COW)", clamped);
+        st.status = buf;
+    } else {
+        st.status = "VERIFY MISMATCH";
+    }
+}
+
+// =========================================================================
 // Kernel Memory Reader Thread (~100 Hz)
 // =========================================================================
 static void ReaderThreadMain() {
@@ -1921,6 +2063,7 @@ static void ReaderThreadMain() {
         return;
     }
 
+    const bool drv_has_text_patch = cli.HasTextPatch();
     int net_tick = 0;
     int pid_tick = 0;
     int32_t cached_pid = -1;
@@ -1945,6 +2088,7 @@ static void ReaderThreadMain() {
                 g_eng.orig_colliders.clear();
                 g_eng.orig_bounds.clear();
                 g_eng.hitbox_applied_any = false;
+                g_eng.aim_patch = EngineState::NativeAimAssistPatchState{};
                 g_eng.skills_decoded = false;
                 g_eng.skill_decode_retries = 0;
                 g_eng.seeded_hardcoded = false;
@@ -2191,6 +2335,11 @@ static void ReaderThreadMain() {
                 RestoreAllHitboxes(cli);
             }
 
+            const bool force_unpatch = g_eng.force_restore_aim_patch.exchange(false);
+            SyncNativeAimAssist(cli, cached_pid, cached_unity, drv_has_text_patch,
+                                cfg.native_aim_assist && !force_unpatch,
+                                cfg.aim_assist_strength, g_eng.aim_patch);
+
             // Stage 2.12 Hard-Locked Soft Aimlock (Priority: Pawn+0x388, 0x398, 0x3A8, 0x3B8 -> Deep Scanner fallback)
             if (ws.has_vp && ws.has_cam_pos && byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
                 SeedHardcodedAimCands();
@@ -2328,6 +2477,14 @@ static void ReaderThreadMain() {
             }
         }
 
+        if (cached_pid <= 0 || cached_unity == 0) {
+            SyncNativeAimAssist(cli, cached_pid, cached_unity, drv_has_text_patch,
+                                false, cfg.aim_assist_strength, g_eng.aim_patch);
+        }
+        ws.drv_has_text_patch = drv_has_text_patch;
+        ws.native_aim_active = g_eng.aim_patch.patched;
+        ws.native_aim_status = g_eng.aim_patch.status;
+
         {
             std::lock_guard<std::mutex> lk(g_eng.snap_mtx);
             g_eng.snap = std::move(ws);
@@ -2336,6 +2493,7 @@ static void ReaderThreadMain() {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
+    RestoreNativeAimAssist(cli, g_eng.aim_patch);
     RestoreAllHitboxes(cli);
 }
 
@@ -3706,13 +3864,15 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
         const float topMidY = topY + topH * 0.5f;
 
         {
-            const char* modeLbl = (cfg.hitbox_enabled || cfg.soft_aim_enabled) ? "READ+WRITE" : "READ-ONLY SAFE";
+            const char* modeLbl = cfg.native_aim_assist ? "TEXT PATCH"
+                                : ((cfg.hitbox_enabled || cfg.soft_aim_enabled) ? "READ+WRITE" : "READ-ONLY SAFE");
             const ImVec2 msz = CalcFontSz(modeLbl, 12.2f * S, true);
             const float pw = msz.x + 30.0f * S;
             const ImVec2 p0(pos.x + 18.0f * S, topY);
             const ImVec2 p1(p0.x + pw, topY + topH);
             DrawStudioRect(d, p0, p1, topH * 0.5f, cardBg, border, 1.0f, dark, op, false);
-            const ImU32 dot = (cfg.hitbox_enabled || cfg.soft_aim_enabled) ? IM_COL32(242, 164, 56, 255) : IM_COL32(74, 214, 136, 255);
+            const ImU32 dot = cfg.native_aim_assist ? IM_COL32(236, 86, 98, 255)
+                            : ((cfg.hitbox_enabled || cfg.soft_aim_enabled) ? IM_COL32(242, 164, 56, 255) : IM_COL32(74, 214, 136, 255));
             d->AddCircleFilled(ImVec2(p0.x + 13.0f * S, topMidY), 3.8f * S, WithAlphaU32(dot, op), 14);
             DrawUiText(d, ImVec2(p0.x + 22.0f * S, p0.y + (topH - msz.y) * 0.5f), 12.2f * S, ink, modeLbl, true);
         }
@@ -3805,7 +3965,7 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
         const float bodyTopY = topY + topH + 14.0f * S;
         const float bodyBotY = end.y - 16.0f * S;
 
-        static const char* kNavNames[6] = { "Home", "Visuals", "Soft Aim", "Radar", "Hitbox", "Settings" };
+        static const char* kNavNames[6] = { "Home", "Visuals", "Aim Assist", "Radar", "Hitbox", "Settings" };
         const float btnD = 38.0f * S;
         const float btnGap = 8.0f * S;
         for (int i = 0; i < 6; ++i) {
@@ -3876,7 +4036,7 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(accent, 0.45f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "Stage 2.12 - Pure External Engine", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "Stage 2.13 - v3.3 COW External Engine", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "CODM PID: %d  |  PLY: %d  BOT: %d  |  VP: %s",
                               ws.codm_pid, ws.total_real, ws.total_bots, ws.has_vp ? "LOCKED" : "WAIT");
@@ -3976,22 +4136,56 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                     ImGui::SetCursorScreenPos(ImVec2(skRow.x, skRow.y + shb + 16.0f * S));
                 }
             } else if (cfg.active_page == 2) {
-                const ImVec2 ab0 = ImGui::GetCursorScreenPos();
-                const ImVec2 ab1(ab0.x + availW, ab0.y + 58.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
+
+                // Primary: Stage 2.13 Native jni.zip Aim Assist (+0x66BD7F0 via byte_mem.ko v3.3 COW)
+                const ImVec2 na0 = ImGui::GetCursorScreenPos();
+                const ImVec2 na1(na0.x + availW, na0.y + 58.0f * S);
+                char nastat[128];
+                std::snprintf(nastat, sizeof(nastat), "Native Aim Assist: %s",
+                              ws.native_aim_status.empty() ? "IDLE" : ws.native_aim_status.c_str());
+                const ImU32 naCol = ws.native_aim_active ? IM_COL32(74, 214, 136, 255)
+                                  : (ws.drv_has_text_patch ? accent : IM_COL32(236, 86, 98, 255));
+                DrawStudioRect(cd, na0, na1, 13.0f * S, cardBg, WithAlphaU32(naCol, 0.72f * op), 1.25f, dark, op, false);
+                DrawUiText(cd, ImVec2(na0.x + 14.0f * S, na0.y + 9.0f * S), 13.5f * S, ink, nastat, true);
+                DrawUiText(cd, ImVec2(na0.x + 14.0f * S, na0.y + 31.0f * S), 11.3f * S, muted, "v3.3 FOLL_FORCE COW + I-cache sync (+0x66BD7F0). Auto-restores 16B on OFF/Exit.", false);
+                ImGui::SetCursorScreenPos(ImVec2(na0.x, na1.y + 10.0f * S));
+
+                two_col_toggles("##na_en", "Native Aim Assist", "jni.zip +0x66BD7F0", &cfg.native_aim_assist,
+                                "##na_lk", "Show Lock Reticle", "FOV diamond + HUD", &cfg.esp_closest_lock);
+                DrawStudioSliderCard("##na_str", "Aim Assist Strength (jni.zip=7.0x)", &cfg.aim_assist_strength, 1.0f, 15.0f, "%.1fx", availW, S, cfg);
+
+                const ImVec2 rb0 = ImGui::GetCursorScreenPos();
+                const float rbh = 38.0f * S;
+                ImGui::SetCursorScreenPos(rb0);
+                ImGui::InvisibleButton("##na_restore_btn", ImVec2(availW, rbh));
+                if (IsScrollSafeTap()) {
+                    cfg.native_aim_assist = false;
+                    g_eng.force_restore_aim_patch.store(true);
+                    SetToast("Restoring original 16B...");
+                }
+                DrawStudioRect(cd, rb0, ImVec2(rb0.x + availW, rb0.y + rbh), 11.0f * S, cardBg, border, 1.0f, dark, op, false);
+                const char* naRstTxt = "Restore Original GetAssitAimSpeed (16B)";
+                const ImVec2 naRstSz = CalcFontSz(naRstTxt, 12.6f * S, true);
+                DrawUiText(cd, ImVec2(rb0.x + (availW - naRstSz.x) * 0.5f, rb0.y + (rbh - naRstSz.y) * 0.5f), 12.6f * S, ink, naRstTxt, true);
+                ImGui::SetCursorScreenPos(ImVec2(rb0.x, rb0.y + rbh + 12.0f * S));
+
+                // Secondary: Experimental Soft Aimlock + Live Probe
+                const ImVec2 ab0 = ImGui::GetCursorScreenPos();
+                const ImVec2 ab1(ab0.x + availW, ab0.y + 52.0f * S);
                 char astat[128];
-                std::snprintf(astat, sizeof(astat), "Soft Aimlock: %s",
+                std::snprintf(astat, sizeof(astat), "Experimental Soft Aimlock: %s",
                               ws.aim_lock_status.empty() ? "ready" : ws.aim_lock_status.c_str());
-                const ImU32 bannerCol = ws.aim_is_writable ? IM_COL32(74, 214, 136, 255) : accent;
-                DrawStudioRect(cd, ab0, ab1, 13.0f * S, cardBg, WithAlphaU32(bannerCol, 0.65f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 9.0f * S), 13.5f * S, ink, astat, true);
-                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 31.0f * S), 11.4f * S, muted, "Hard-seeded Pawn+0x388..0x3B8 from set_AimRotation + 0x49E7528 Assist Probe", false);
+                const ImU32 bannerCol = ws.aim_is_writable ? IM_COL32(74, 214, 136, 255) : border;
+                DrawStudioRect(cd, ab0, ab1, 13.0f * S, cardBg, WithAlphaU32(bannerCol, 0.55f * op), 1.1f, dark, op, false);
+                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 8.0f * S), 13.0f * S, ink, astat, true);
+                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 28.0f * S), 11.2f * S, muted, "Optional heap-only quaternion scanner (keep OFF when using Native Aim Assist above).", false);
                 ImGui::SetCursorScreenPos(ImVec2(ab0.x, ab1.y + 10.0f * S));
 
                 two_col_toggles("##am_en", "Enable Soft Aimlock", "Zero .text hooks", &cfg.soft_aim_enabled,
                                 "##am_hm", "Humanize Deadzone", "No crosshair jitter", &cfg.soft_aim_humanize);
-                two_col_toggles("##am_sb", "Skip Bots", "Real players only", &cfg.soft_aim_skip_bots,
-                                "##am_lk", "Show Lock Reticle", "FOV diamond + HUD", &cfg.esp_closest_lock);
+                DrawStudioToggleCard("##am_sb", "Skip Bots (Soft Aim)", "Real players only", &cfg.soft_aim_skip_bots, availW, S, cfg);
+                ImGui::SetCursorScreenPos(ImVec2(ab0.x, ImGui::GetCursorScreenPos().y + 6.0f * S));
 
                 static const char* kModes[5] = { "Auto", "0x388", "0x398", "0x3A8", "0x3B8" };
                 DrawStudioSegmentRow("##am_md_sel", "Aim Rotation Target Slot", &cfg.soft_aim_target_mode, kModes, 5, availW, S, cfg);
@@ -4144,6 +4338,7 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                     cfg.ui_alpha = keepAlpha;
                     cfg.touch_rot_override = keepRot;
                     g_eng.force_restore_hitboxes.store(true);
+                    g_eng.force_restore_aim_patch.store(true);
                     SetToast("All features turned OFF");
                 }
                 DrawStudioRect(cd, actRow, ImVec2(actRow.x + halfW, actRow.y + eh), 12.0f * S, cardBg, border, 1.0f, dark, op, false);

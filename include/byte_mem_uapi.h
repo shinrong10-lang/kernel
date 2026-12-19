@@ -13,7 +13,7 @@
 #define BYTE_DEFAULT_DEV_NAME "byte_kmem"
 #define BYTE_DEV_NAME         BYTE_DEFAULT_DEV_NAME
 #define BYTE_DEV_PATH         "/dev/" BYTE_DEFAULT_DEV_NAME
-#define BYTE_API_VERSION      0x00030002U
+#define BYTE_API_VERSION      0x00030003U
 #define BYTE_AUTH_MAGIC       0x4259544536314B4DULL /* "BYTE61KM" */
 
 #define BYTE_MAX_RW_SIZE      (1024U * 1024U)       /* 1 MiB per call */
@@ -26,6 +26,10 @@
 #define BYTE_FLAG_SILENT_LOG  (1U << 1) /* dmesg output stripped at build time */
 #define BYTE_FLAG_HIDDEN_MOD  (1U << 2) /* Module unlinked from lsmod / sysfs */
 #define BYTE_FLAG_TBI_STRIP   (1U << 3) /* ARM64 TBI top-byte tag stripping (Android Scudo/MTE) */
+#define BYTE_FLAG_TEXT_PATCH  (1U << 4) /* Safe COW (GUP FOLL_FORCE) + ARM64 I-cache sync active */
+
+/* Per-request flags for byte_rw_req.flags */
+#define BYTE_RW_FLAG_TEXT_PATCH (1U << 0) /* Fault-in / COW private copy + flush ARM64 I-cache */
 
 struct byte_info_req {
     __u64 magic;

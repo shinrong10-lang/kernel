@@ -1,4 +1,4 @@
-name: GKI 6.1 Module & Overlay Pipeline (v4.5)
+name: GKI 6.1 Module & Overlay Pipeline (v4.6)
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
           ls -lh byte_mem.ko
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_mem_ko-android14-6.1-v3
+          name: byte_mem_ko-android14-6.1-v3_3
           path: driver/byte_mem.ko
 
   build_client:
@@ -47,7 +47,7 @@ jobs:
           ls -lh byte_client
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_client-arm64-v3
+          name: byte_client-arm64-v3_3
           path: byte_client
 
   build_stage2_overlay:
@@ -88,9 +88,29 @@ jobs:
           "$D8_BIN" --min-api 29 --output out_stage2/ build_java/*.class
           mv out_stage2/classes.dex out_stage2/byte_overlay.dex
           cp overlay/run_overlay.sh out_stage2/run_overlay.sh
+          cp overlay/byte_skills.ini out_stage2/byte_skills.ini
           chmod 755 out_stage2/run_overlay.sh
           ls -lh out_stage2/
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_overlay-arm64-stage2_5
+          name: byte_overlay-arm64-stage2_13
           path: out_stage2/
+
+  build_ab_probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ab_probe (Arena Breakout UE4 Read-Only ARM64 NDK)
+        run: |
+          mkdir -p out_ab_probe
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
+            -Iinclude -Iclient client/ab_probe.cpp -o out_ab_probe/ab_probe
+          cp client/run_ab_probe.sh out_ab_probe/run_ab_probe.sh
+          chmod 755 out_ab_probe/ab_probe out_ab_probe/run_ab_probe.sh
+          ls -lh out_ab_probe/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab_probe-arm64-v1_0
+          path: out_ab_probe/

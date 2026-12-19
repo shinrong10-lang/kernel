@@ -1,4 +1,4 @@
-// BYTE Engineering — Reusable C++17 Client Wrapper for byte_mem.ko (v3)
+// BYTE Engineering — Reusable C++17 Client Wrapper for byte_mem.ko (v3.3 + COW Text-Patch)
 // Shared by byte_client (CLI verifier) and Stage 2 external overlay daemon.
 #pragma once
 
@@ -180,6 +180,58 @@ public:
         const int ret   = ::ioctl(fd_, BYTE_IOC_WRITE, &req);
         if (out_done) *out_done = req.bytes_done;
         return ret == 0 && req.bytes_done == size;
+    }
+
+    bool HasTextPatch() const {
+        byte_info_req info{};
+        if (!GetInfo(info)) return false;
+        return (info.flags & BYTE_FLAG_TEXT_PATCH) != 0U;
+    }
+
+    bool ReadRawFlagged(uint64_t addr, void* out_buf, uint32_t size, uint32_t req_flags,
+                        int32_t pid_override = -1, uint32_t* out_done = nullptr) const {
+        if (fd_ < 0 || !out_buf || size == 0 || size > BYTE_MAX_RW_SIZE) return false;
+        const int32_t pid = (pid_override > 0) ? pid_override : target_pid_;
+        if (pid <= 0) return false;
+
+        byte_rw_req req{};
+        req.magic       = BYTE_AUTH_MAGIC;
+        req.pid         = pid;
+        req.size        = size;
+        req.target_addr = addr;
+        req.user_buf    = reinterpret_cast<uint64_t>(out_buf);
+        req.flags       = req_flags;
+        const int ret   = ::ioctl(fd_, BYTE_IOC_READ, &req);
+        if (out_done) *out_done = req.bytes_done;
+        return ret == 0 && req.bytes_done == size;
+    }
+
+    bool WriteRawFlagged(uint64_t addr, const void* in_buf, uint32_t size, uint32_t req_flags,
+                         int32_t pid_override = -1, uint32_t* out_done = nullptr) const {
+        if (fd_ < 0 || !in_buf || size == 0 || size > BYTE_MAX_RW_SIZE) return false;
+        const int32_t pid = (pid_override > 0) ? pid_override : target_pid_;
+        if (pid <= 0) return false;
+
+        byte_rw_req req{};
+        req.magic       = BYTE_AUTH_MAGIC;
+        req.pid         = pid;
+        req.size        = size;
+        req.target_addr = addr;
+        req.user_buf    = reinterpret_cast<uint64_t>(in_buf);
+        req.flags       = req_flags;
+        const int ret   = ::ioctl(fd_, BYTE_IOC_WRITE, &req);
+        if (out_done) *out_done = req.bytes_done;
+        return ret == 0 && req.bytes_done == size;
+    }
+
+    bool ReadTextPatch(uint64_t addr, void* out_buf, uint32_t size,
+                       int32_t pid_override = -1, uint32_t* out_done = nullptr) const {
+        return ReadRawFlagged(addr, out_buf, size, BYTE_RW_FLAG_TEXT_PATCH, pid_override, out_done);
+    }
+
+    bool WriteTextPatch(uint64_t addr, const void* in_buf, uint32_t size,
+                        int32_t pid_override = -1, uint32_t* out_done = nullptr) const {
+        return WriteRawFlagged(addr, in_buf, size, BYTE_RW_FLAG_TEXT_PATCH, pid_override, out_done);
     }
 
     template <typename T>

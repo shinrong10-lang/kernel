@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Stage 2.12 — Hardened External Launcher (SELinux Enforcing Restore + Neutral Process Name + Auto wm Reset)
+# Stage 2.13 (v3.3 COW) — Hardened External Launcher (Auto Permissions + SELinux Enforcing Restore + Neutral Process Name + Auto wm Reset)
 set -e
 
 DEV_NAME="${1:-diag_ipc0}"
@@ -12,7 +12,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# 1. Inject minimal live SELinux policy (if KernelSU/Magisk policy tool exists) so we can stay ENFORCING!
+# 1. Ensure clean ownership, permissions, and Android 14/15 HyperOS SELinux contexts (prevents segment 2 PROT_EXEC / dex denials)
+chown 0:0 "${TMP_DIR}/libbyte_overlay.so" "${TMP_DIR}/byte_overlay.dex" 2>/dev/null || true
+chmod 755 "${TMP_DIR}/libbyte_overlay.so" 2>/dev/null || true
+chmod 444 "${TMP_DIR}/byte_overlay.dex" 2>/dev/null || true
+chcon u:object_r:system_file:s0 "${TMP_DIR}/libbyte_overlay.so" 2>/dev/null || true
+chcon u:object_r:shell_data_file:s0 "${TMP_DIR}/byte_overlay.dex" 2>/dev/null || true
+
+# 2. Inject minimal live SELinux policy (if KernelSU/Magisk policy tool exists) so we can stay ENFORCING!
 if command -v ksud >/dev/null 2>&1; then
     ksud sepolicy patch "allow su device chr_file { open read write ioctl getattr }" >/dev/null 2>&1 || true
     ksud sepolicy patch "allow su uhid_device chr_file { open read write ioctl getattr }" >/dev/null 2>&1 || true
@@ -22,7 +29,7 @@ elif command -v magiskpolicy >/dev/null 2>&1; then
                         "allow magisk input_device chr_file { open read write ioctl getattr }" >/dev/null 2>&1 || true
 fi
 
-# 2. Load hidden kernel module (briefly toggle permissive ONLY if insmod needs it, then IMMEDIATELY restore Enforcing!)
+# 3. Load hidden kernel module (briefly toggle permissive ONLY if insmod needs it, then IMMEDIATELY restore Enforcing!)
 if [ ! -e "/dev/${DEV_NAME}" ]; then
     WAS_ENF="$(getenforce 2>/dev/null || echo Enforcing)"
     if [ "${WAS_ENF}" = "Enforcing" ]; then
@@ -38,8 +45,11 @@ else
     setenforce 1 2>/dev/null || true
 fi
 
-echo "[*] SELinux mode: $(getenforce 2>/dev/null || echo unknown)"
-echo "[*] Launching Stage 2.12 overlay host as system_helper..."
+APP_PROC="app_process64"
+command -v app_process64 >/dev/null 2>&1 || APP_PROC="app_process"
 
-# 3. Launch under a neutral process nice-name (blends into ps -A)
-CLASSPATH="${TMP_DIR}/byte_overlay.dex" app_process "${TMP_DIR}" --nice-name=system_helper ByteOverlayHost "/dev/${DEV_NAME}" "${TMP_DIR}/libbyte_overlay.so"
+echo "[*] SELinux mode: $(getenforce 2>/dev/null || echo unknown)"
+echo "[*] Launching Stage 2.13 (v3.3 COW) overlay host as system_helper..."
+
+# 4. Launch under a neutral process nice-name (blends into ps -A)
+CLASSPATH="${TMP_DIR}/byte_overlay.dex" "${APP_PROC}" "${TMP_DIR}" --nice-name=system_helper ByteOverlayHost "/dev/${DEV_NAME}" "${TMP_DIR}/libbyte_overlay.so"
