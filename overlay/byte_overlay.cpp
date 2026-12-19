@@ -1,4 +1,4 @@
-// BYTE Stage 2.5 — Pure-External LUV/EUN StudioUI + Original DrawESP.h + Draggable Dynamic Island
+// Stage 2.8 — Hardened Pure-External LUV/EUN StudioUI (Operator Skills, Threat Warn, Closest Lock, Lazy uinput Touch Aim, Stretch Screen, Composite Shot)
 // 100% Read-Only by Default (Zero .so injection, zero .text hooks)
 // Hardware-verified on Redmi Turbo 3 (Snapdragon 8s Gen 3, GKI 6.1 kcfi=1, byte_mem.ko v3.2)
 
@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/uinput.h>
+#include <sys/prctl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -48,7 +50,8 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr int kMaxSkeletonSegs = 16;
-static constexpr const char* kConfigPath = "/data/local/tmp/byte_cfg.ini";
+static constexpr int kConfigVersion = 28;
+static constexpr const char* kConfigPath = "/data/local/tmp/.sys_cfg.dat";
 
 struct BoneSeg3D {
     byte_mem::Vec3 from{};
@@ -76,20 +79,21 @@ struct CachedPawnBones {
 };
 
 enum StudioThemeId {
-    THEME_FRIEREN_DAWN = 0,    // Violet (Default)
-    THEME_FRIEREN_SKY = 1,     // Blue
-    THEME_FRIEREN_NIGHT = 2,   // Crimson Red
-    THEME_CHRONICLE_AMBER = 3, // Gold Amber
-    THEME_WINTER_SNOW = 4,     // Ice Cyan
-    THEME_EMERALD_GLADE = 5,   // Emerald Mint
-    THEME_WHITE_SKY = 6,       // Clean Light Editorial
-    THEME_SAKURA = 7,          // Sakura Pink
+    THEME_FRIEREN_DAWN = 0,
+    THEME_FRIEREN_SKY = 1,
+    THEME_FRIEREN_NIGHT = 2,
+    THEME_CHRONICLE_AMBER = 3,
+    THEME_WINTER_SNOW = 4,
+    THEME_EMERALD_GLADE = 5,
+    THEME_WHITE_SKY = 6,
+    THEME_SAKURA = 7,
     THEME_COUNT = 8
 };
 
+// Clean All-OFF defaults: nothing auto-opens or auto-enables on startup!
 struct OverlayConfig {
-    // UI / Appearance (StudioUI)
-    bool menu_open = true;
+    // UI / Appearance (starts CLOSED — tap the left Dynamic Island pill to open)
+    bool menu_open = false;
     int active_page = 0;         // 0=Home, 1=Visuals, 2=Radar, 3=Hitbox, 4=Settings
     int theme_id = THEME_FRIEREN_DAWN;
     float ui_alpha = 0.96f;
@@ -97,18 +101,18 @@ struct OverlayConfig {
     bool streamproof = false;
     int touch_rot_override = -1; // -1=Auto, 0..3
 
-    // Exact Original DrawESP.h Settings
-    bool esp_enabled = true;
+    // Original DrawESP.h Settings (all OFF by default until user enables them)
+    bool esp_enabled = false;
     int esp_style = 0;           // 0=Classic (DrawESP.h), 1=Ghibli (Kitsune + No-Face)
-    bool esp_box = true;
-    bool esp_skeleton = true;
-    bool esp_line = true;
+    bool esp_box = false;
+    bool esp_skeleton = false;
+    bool esp_line = false;
     int esp_line_target = 0;     // 0=Top, 1=Center, 2=Bottom
-    bool esp_name = true;
-    bool esp_distance = true;
-    bool esp_health = true;
-    bool esp_count = true;       // Unified [PLY | BOT] pill
-    bool esp_alert = true;       // 6-closest notched off-screen darts
+    bool esp_name = false;
+    bool esp_distance = false;
+    bool esp_health = false;
+    bool esp_count = false;
+    bool esp_alert = false;
     bool hide_bots = false;
 
     bool crosshair_fov = false;
@@ -121,19 +125,43 @@ struct OverlayConfig {
     float player_col[4] = { 76.0f / 255.0f, 166.0f / 255.0f, 1.00f, 1.00f };
     float bot_col[4]    = { 66.0f / 255.0f, 224.0f / 255.0f, 138.0f / 255.0f, 1.00f };
 
-    // Original Circular Draggable 2D Mini-Radar
-    bool radar_enabled = true;
+    // Original Circular Draggable 2D Mini-Radar (OFF by default)
+    bool radar_enabled = false;
     bool radar_rotate = true;
     float radar_range = 140.0f;
     float radar_size = 185.0f;
 
-    // Optional Pure-External Collider Hitbox (OFF by default -> 100% Read-Only Safe Mode)
+    // Optional Pure-External Collider Hitbox (OFF by default -> 100% Read-Only)
     bool hitbox_enabled = false;
     float hitbox_head = 1.6f;
     float hitbox_body = 1.3f;
 
-    // Live Server UDP HUD
-    bool server_hud = true;
+    // Stage 2.8 Pure Read-Only Tactical Visuals (all OFF by default)
+    bool esp_filled_box = false;   // Wallhack-style translucent filled box + joint glow (zero .text patches)
+    bool esp_skill = false;        // Operator Skill / BR Class badge on nameplate
+    bool esp_closest_lock = false; // Highlight closest enemy inside FOV + bottom lock pill
+    bool esp_threat_warn = false;  // Close-range / behind-you directional threat banner
+    float threat_dist_m = 25.0f;
+
+    // Stage 2.8 Lazy /dev/uinput Kernel Touch Aimbot (OFF by default -> zero uinput device created when OFF!)
+    bool touch_aim_enabled = false;
+    int touch_aim_bone = 0;        // 0=Head, 1=Neck, 2=Chest
+    float touch_aim_fov = 160.0f;
+    float touch_aim_smooth = 7.5f; // Higher = smoother / more human
+    float touch_aim_max_dist = 120.0f;
+    bool touch_aim_skip_bots = false;
+    bool touch_aim_humanize = true;
+    bool touch_aim_fire_zone_only = true; // Only engage when thumb touches fire trigger circle
+    float fire_zone_x = 0.86f;     // Normalized screen coords (0..1)
+    float fire_zone_y = 0.72f;
+    float fire_zone_r = 92.0f;     // px
+
+    // Stage 2.8 System Stretch Screen via wm size (OFF by default, auto-resets on OFF/Exit)
+    bool stretch_enabled = false;
+    int stretch_preset = 0;        // 0=16:10 Wide, 1=4:3 Stretched, 2=iPad 4:3
+
+    // Live Server UDP HUD (OFF by default)
+    bool server_hud = false;
 };
 
 struct PawnSnapshot {
@@ -144,8 +172,15 @@ struct PawnSnapshot {
     int32_t team_id = -1;
     bool alive = false;
     bool is_bot = false;
+    int32_t ult_skill_id = 0;
+    int32_t wildcard_skill_id = 0;
+    int32_t small_skill_id = 0;
     byte_mem::Vec3 head{};
+    byte_mem::Vec3 neck{};
+    byte_mem::Vec3 chest{};
     byte_mem::Vec3 root{};
+    bool has_neck_pos = false;
+    bool has_chest_pos = false;
     float dist = 0.0f;
     bool has_pos = false;
     int bone_count = 0;
@@ -192,6 +227,18 @@ struct TouchEvent {
     bool down = false;
 };
 
+// Smooth Finger Touch-Drag Scroll State (pure public ImGui API — zero accidental toggles while scrolling!)
+struct TouchScrollState {
+    bool active = false;         // Finger went down inside the scroll pane
+    bool dragging = false;       // Vertical drag exceeded threshold -> actively scrolling
+    bool suppress_clicks = false;// True on release frame after a scroll drag
+    bool slider_locked = false;  // True while a horizontal slider owns the drag
+    ImVec2 start_pos{0, 0};
+    ImVec2 last_pos{0, 0};
+    float velocity = 0.0f;       // px/sec for smooth inertial coasting after finger lift
+    int last_page = -1;
+};
+
 struct EngineState {
     std::atomic<bool> running{false};
     std::atomic<bool> exit_requested{false};
@@ -213,13 +260,26 @@ struct EngineState {
     std::mutex snap_mtx;
     WorldSnapshot snap;
 
-    // Queued multi-touch events for smooth dragging
     std::mutex touch_mtx;
     std::vector<TouchEvent> touch_queue;
     std::string touch_dev_name = "scanning...";
     bool touch_active = false;
     float last_touch_x = 0.0f;
     float last_touch_y = 0.0f;
+    // Track up to 10 live hardware touch slots so Fire-Zone detection works while moving/aiming!
+    struct FingerSlot {
+        bool down = false;
+        float sx = 0.0f;
+        float sy = 0.0f;
+    };
+    FingerSlot hw_slots[10]{};
+    int phys_min_x = 0;
+    int phys_max_x = 1220;
+    int phys_min_y = 0;
+    int phys_max_y = 2712;
+    uint16_t phys_vendor = 0x27C6;
+    uint16_t phys_product = 0x0111;
+    uint16_t phys_version = 0x0100;
 
     std::atomic<int> collider_tr_off{-1};
 
@@ -231,16 +291,45 @@ struct EngineState {
     bool hitbox_applied_any = false;
     std::atomic<bool> force_restore_hitboxes{false};
 
-    // Built-in root Screenshot & Screen Recorder status
     std::mutex toast_mtx;
     std::string toast_msg;
     std::chrono::steady_clock::time_point toast_until{};
     std::atomic<pid_t> record_pid{-1};
     std::string record_path;
 
-    // StudioUI fonts
+    // Stage 2.7/2.8 GPU Composite Screenshot handshake
+    std::atomic<bool> shot_requested{false};
+    std::mutex shot_mtx;
+    bool shot_ready = false;
+    int shot_w = 0;
+    int shot_h = 0;
+    bool shot_include_overlay = true;
+    std::vector<uint8_t> shot_rgba;
+
+    // Stage 2.8 System Stretch Screen (wm size) tracker
+    std::atomic<bool> stretch_applied{false};
+    int applied_stretch_preset = -1;
+    int phys_disp_w = 0;
+    int phys_disp_h = 0;
+
+    // Stage 2.8 Locked Target (computed every frame for Closest Lock + Lazy uinput Aim)
+    struct LockedTarget {
+        bool valid = false;
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float dist_m = 0.0f;
+        float hp = 0.0f;
+        bool is_bot = false;
+        std::string nick;
+    };
+    std::mutex lock_mtx;
+    LockedTarget locked_target{};
+
+    std::thread aim_thread;
+
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
+    TouchScrollState scroll{};
 
     std::thread render_thread;
     std::thread reader_thread;
@@ -261,6 +350,7 @@ static void SaveConfigToFile(const OverlayConfig& c) {
         SetToast("Save failed");
         return;
     }
+    std::fprintf(f, "cfg_ver=%d\n", kConfigVersion);
     std::fprintf(f, "theme_id=%d\n", c.theme_id);
     std::fprintf(f, "ui_alpha=%.3f\n", c.ui_alpha);
     std::fprintf(f, "streamproof=%d\n", c.streamproof ? 1 : 0);
@@ -288,6 +378,23 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "hitbox_enabled=%d\n", c.hitbox_enabled ? 1 : 0);
     std::fprintf(f, "hitbox_head=%.2f\n", c.hitbox_head);
     std::fprintf(f, "hitbox_body=%.2f\n", c.hitbox_body);
+    std::fprintf(f, "esp_filled_box=%d\n", c.esp_filled_box ? 1 : 0);
+    std::fprintf(f, "esp_skill=%d\n", c.esp_skill ? 1 : 0);
+    std::fprintf(f, "esp_closest_lock=%d\n", c.esp_closest_lock ? 1 : 0);
+    std::fprintf(f, "esp_threat_warn=%d\n", c.esp_threat_warn ? 1 : 0);
+    std::fprintf(f, "threat_dist_m=%.1f\n", c.threat_dist_m);
+    std::fprintf(f, "touch_aim_enabled=%d\n", c.touch_aim_enabled ? 1 : 0);
+    std::fprintf(f, "touch_aim_bone=%d\n", c.touch_aim_bone);
+    std::fprintf(f, "touch_aim_fov=%.1f\n", c.touch_aim_fov);
+    std::fprintf(f, "touch_aim_smooth=%.2f\n", c.touch_aim_smooth);
+    std::fprintf(f, "touch_aim_max_dist=%.1f\n", c.touch_aim_max_dist);
+    std::fprintf(f, "touch_aim_skip_bots=%d\n", c.touch_aim_skip_bots ? 1 : 0);
+    std::fprintf(f, "touch_aim_humanize=%d\n", c.touch_aim_humanize ? 1 : 0);
+    std::fprintf(f, "touch_aim_fire_zone_only=%d\n", c.touch_aim_fire_zone_only ? 1 : 0);
+    std::fprintf(f, "fire_zone_x=%.3f\n", c.fire_zone_x);
+    std::fprintf(f, "fire_zone_y=%.3f\n", c.fire_zone_y);
+    std::fprintf(f, "fire_zone_r=%.1f\n", c.fire_zone_r);
+    std::fprintf(f, "stretch_preset=%d\n", c.stretch_preset);
     std::fprintf(f, "server_hud=%d\n", c.server_hud ? 1 : 0);
     std::fclose(f);
     SetToast("Config saved!");
@@ -296,14 +403,25 @@ static void SaveConfigToFile(const OverlayConfig& c) {
 static void LoadConfigFromFile(OverlayConfig& c) {
     std::ifstream ifs(kConfigPath);
     if (!ifs.is_open()) return;
+
+    std::vector<std::pair<std::string, std::string>> kvs;
     std::string line;
+    int found_ver = 0;
     while (std::getline(ifs, line)) {
         const size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
-        const std::string k = line.substr(0, eq);
-        const std::string v = line.substr(eq + 1);
-        const int iv = std::atoi(v.c_str());
-        const float fv = static_cast<float>(std::atof(v.c_str()));
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        if (k == "cfg_ver") found_ver = std::atoi(v.c_str());
+        kvs.emplace_back(std::move(k), std::move(v));
+    }
+    // Ignore pre-2.6 saved files so old auto-enabled flags don't re-open everything
+    if (found_ver != kConfigVersion) return;
+
+    for (const auto& kv : kvs) {
+        const std::string& k = kv.first;
+        const int iv = std::atoi(kv.second.c_str());
+        const float fv = static_cast<float>(std::atof(kv.second.c_str()));
         if (k == "theme_id") c.theme_id = std::clamp(iv, 0, THEME_COUNT - 1);
         else if (k == "ui_alpha") c.ui_alpha = std::clamp(fv, 0.55f, 1.0f);
         else if (k == "streamproof") c.streamproof = (iv != 0);
@@ -331,26 +449,158 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "hitbox_enabled") c.hitbox_enabled = (iv != 0);
         else if (k == "hitbox_head") c.hitbox_head = std::clamp(fv, 1.0f, 6.0f);
         else if (k == "hitbox_body") c.hitbox_body = std::clamp(fv, 1.0f, 6.0f);
+        else if (k == "esp_filled_box") c.esp_filled_box = (iv != 0);
+        else if (k == "esp_skill") c.esp_skill = (iv != 0);
+        else if (k == "esp_closest_lock") c.esp_closest_lock = (iv != 0);
+        else if (k == "esp_threat_warn") c.esp_threat_warn = (iv != 0);
+        else if (k == "threat_dist_m") c.threat_dist_m = std::clamp(fv, 10.0f, 60.0f);
+        else if (k == "touch_aim_enabled") c.touch_aim_enabled = (iv != 0);
+        else if (k == "touch_aim_bone") c.touch_aim_bone = std::clamp(iv, 0, 2);
+        else if (k == "touch_aim_fov") c.touch_aim_fov = std::clamp(fv, 40.0f, 360.0f);
+        else if (k == "touch_aim_smooth") c.touch_aim_smooth = std::clamp(fv, 2.0f, 16.0f);
+        else if (k == "touch_aim_max_dist") c.touch_aim_max_dist = std::clamp(fv, 20.0f, 220.0f);
+        else if (k == "touch_aim_skip_bots") c.touch_aim_skip_bots = (iv != 0);
+        else if (k == "touch_aim_humanize") c.touch_aim_humanize = (iv != 0);
+        else if (k == "touch_aim_fire_zone_only") c.touch_aim_fire_zone_only = (iv != 0);
+        else if (k == "fire_zone_x") c.fire_zone_x = std::clamp(fv, 0.05f, 0.95f);
+        else if (k == "fire_zone_y") c.fire_zone_y = std::clamp(fv, 0.05f, 0.95f);
+        else if (k == "fire_zone_r") c.fire_zone_r = std::clamp(fv, 45.0f, 160.0f);
+        else if (k == "stretch_preset") c.stretch_preset = std::clamp(iv, 0, 2);
         else if (k == "server_hud") c.server_hud = (iv != 0);
     }
+    // Safety: never auto-stretch display on cold boot; user toggles Stretch ON explicitly
+    c.stretch_enabled = false;
+    // Always launch with menu closed until user taps the Dynamic Island pill
+    c.menu_open = false;
 }
 
-// Built-in Root Full-Display Screenshot & Screen Recorder (captures full SurfaceFlinger layerStack 0!)
 static void TriggerRootScreenshot() {
-    std::thread([]() {
-        const std::time_t now = std::time(nullptr);
-        char path[128];
-        std::snprintf(path, sizeof(path), "/sdcard/Pictures/BYTE_%lld.png",
-                      static_cast<long long>(now));
-        char cmd[512];
-        std::snprintf(cmd, sizeof(cmd),
-                      "mkdir -p /sdcard/Pictures && /system/bin/screencap -p '%s' && "
-                      "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://%s' >/dev/null 2>&1",
-                      path, path);
-        const int rc = std::system(cmd);
-        if (rc == 0) SetToast("Saved to Pictures/BYTE_*.png");
-        else SetToast("Screenshot failed");
+    g_eng.shot_requested.store(true, std::memory_order_release);
+    SetToast("Capturing composite PNG...", 1600);
+}
+
+static void QueryPhysicalWmSize(int& out_w, int& out_h) {
+    if (g_eng.phys_disp_w > 200 && g_eng.phys_disp_h > 200) {
+        out_w = g_eng.phys_disp_w;
+        out_h = g_eng.phys_disp_h;
+        return;
+    }
+    FILE* fp = popen("wm size 2>/dev/null", "r");
+    if (fp) {
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), fp)) {
+            if (std::strstr(buf, "Physical size:")) {
+                int pw = 0, ph = 0;
+                if (std::sscanf(std::strchr(buf, ':') + 1, " %dx%d", &pw, &ph) == 2 && pw > 200 && ph > 200) {
+                    g_eng.phys_disp_w = pw;
+                    g_eng.phys_disp_h = ph;
+                    break;
+                }
+            }
+        }
+        pclose(fp);
+    }
+    if (g_eng.phys_disp_w <= 200 || g_eng.phys_disp_h <= 200) {
+        const int cw = g_eng.screen_w.load();
+        const int ch = g_eng.screen_h.load();
+        g_eng.phys_disp_w = std::min(cw, ch);
+        g_eng.phys_disp_h = std::max(cw, ch);
+    }
+    out_w = g_eng.phys_disp_w;
+    out_h = g_eng.phys_disp_h;
+}
+
+static void ApplyStretchScreenState(bool enable, int preset) {
+    if (!enable) {
+        if (g_eng.stretch_applied.exchange(false)) {
+            g_eng.applied_stretch_preset = -1;
+            std::thread([]() {
+                std::system("wm size reset >/dev/null 2>&1");
+            }).detach();
+            SetToast("Display reset to native");
+        }
+        return;
+    }
+    if (g_eng.stretch_applied.load() && g_eng.applied_stretch_preset == preset) return;
+    int pw = 1220, ph = 2712;
+    QueryPhysicalWmSize(pw, ph);
+    // Keep short edge crisp, reduce long edge so landscape aspect ratio widens (16:10, 4:3, iPad)
+    const int short_e = std::min(pw, ph);
+    const int long_e  = std::max(pw, ph);
+    float target_ratio = 1.60f; // 16:10 Wide
+    if (preset == 1) target_ratio = 1.45f; // 4:3 Stretched
+    else if (preset == 2) target_ratio = 1.333f; // iPad 4:3
+    int new_long = std::clamp(static_cast<int>(std::lround(static_cast<float>(short_e) * target_ratio)),
+                              short_e + 120, long_e);
+    new_long = (new_long / 4) * 4;
+    const int out_w = (pw < ph) ? short_e : new_long;
+    const int out_h = (pw < ph) ? new_long : short_e;
+
+    g_eng.stretch_applied.store(true);
+    g_eng.applied_stretch_preset = preset;
+    std::thread([out_w, out_h]() {
+        char cmd[128];
+        std::snprintf(cmd, sizeof(cmd), "wm size %dx%d >/dev/null 2>&1", out_w, out_h);
+        std::system(cmd);
     }).detach();
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "Stretch %dx%d applied", out_w, out_h);
+    SetToast(msg);
+}
+
+static std::string FormatOperatorSkillLabel(int32_t ult_id, int32_t wild_id, int32_t small_id) {
+    const int32_t id = (ult_id > 0) ? ult_id : ((wild_id > 0) ? wild_id : small_id);
+    if (id <= 0) return "";
+    // Common CODM BR Class & MP Operator Skill IDs + clean numeric fallback for new seasonal IDs
+    switch (id) {
+        // MP Operator Skills
+        case 1001: case 20001: return "PURIFIER";
+        case 1002: case 20002: return "WAR MACH";
+        case 1003: case 20003: return "DEATH M";
+        case 1004: case 20004: return "SHIELD";
+        case 1005: case 20005: return "TEMPEST";
+        case 1006: case 20006: return "SPARROW";
+        case 1007: case 20007: return "GRAV SPK";
+        case 1008: case 20008: return "HIVE";
+        case 1009: case 20009: return "ANNIHIL";
+        case 1010: case 20010: return "SHADOW";
+        case 1011: case 20011: return "EQUALIZ";
+        case 1012: case 20012: return "BALLISTA";
+        case 1013: case 20013: return "BULL CHG";
+        case 1014: case 20014: return "K9 UNIT";
+        case 1015: case 20015: return "KINETIC";
+        case 1016: case 20016: return "TAK-5";
+        case 1017: case 20017: return "CLAW";
+        case 1018: case 20018: return "REACTOR";
+        case 1019: case 20019: return "MISDRCT";
+        // BR Classes
+        case 100001: case 30001: return "SCOUT";
+        case 100002: case 30002: return "CLOWN";
+        case 100003: case 30003: return "MEDIC";
+        case 100004: case 30004: return "NINJA";
+        case 100005: case 30005: return "DEFEND";
+        case 100006: case 30006: return "MECHANIC";
+        case 100007: case 30007: return "AIRBORNE";
+        case 100008: case 30008: return "TRICKSTR";
+        case 100009: case 30009: return "TRAP";
+        case 100010: case 30010: return "POLTER";
+        case 100011: case 30011: return "SMOKE";
+        case 100012: case 30012: return "HACKER";
+        case 100013: case 30013: return "REFITTER";
+        case 100014: case 30014: return "DESPERAD";
+        case 100015: case 30015: return "SPOTTER";
+        case 100016: case 30016: return "REWIND";
+        case 100017: case 30017: return "PUMPED";
+        case 100018: case 30018: return "IGNITER";
+        case 100019: case 30019: return "RAVAGER";
+        case 100020: case 30020: return "SHOCK";
+        case 100021: case 30021: return "JETBOOST";
+        default: {
+            char buf[24];
+            std::snprintf(buf, sizeof(buf), "OP#%d", id % 100000);
+            return std::string(buf);
+        }
+    }
 }
 
 static void ToggleRootScreenRecord() {
@@ -376,7 +626,7 @@ static void ToggleRootScreenRecord() {
 
     const std::time_t now = std::time(nullptr);
     char path[128];
-    std::snprintf(path, sizeof(path), "/sdcard/Movies/BYTE_%lld.mp4",
+    std::snprintf(path, sizeof(path), "/sdcard/Movies/REC_%lld.mp4",
                   static_cast<long long>(now));
     std::system("mkdir -p /sdcard/Movies");
 
@@ -881,10 +1131,11 @@ static void ApplyHitboxesForPawn(byte_mem::Client& cli, uint64_t pawn,
 }
 
 // =========================================================================
-// Root Linux /dev/input/event* Multi-Touch Reader (Queued for Smooth Drags!)
+// Root Linux /dev/input/event* Multi-Touch Reader
 // =========================================================================
 static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                                  int& out_min_y, int& out_max_y,
+                                 uint16_t& out_vendor, uint16_t& out_product, uint16_t& out_version,
                                  std::string& out_name) {
     DIR* dir = opendir("/dev/input");
     if (!dir) return -1;
@@ -920,8 +1171,19 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                     out_max_x = abs_x.maximum;
                     out_min_y = abs_y.minimum;
                     out_max_y = abs_y.maximum;
+                    struct input_id iid{};
+                    if (ioctl(fd, EVIOCGID, &iid) == 0) {
+                        out_vendor = iid.vendor;
+                        out_product = iid.product;
+                        out_version = iid.version;
+                    }
                     char name[128] = "touchscreen";
                     ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+                    // Skip our own cloned virtual touchscreen if ever re-opened
+                    if (std::strstr(name, "goodix_ts_ext") != nullptr) {
+                        close(fd);
+                        continue;
+                    }
                     out_name = std::string(ent->d_name) + " (" + name + ")";
                     continue;
                 }
@@ -933,21 +1195,51 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
     return best_fd;
 }
 
+static inline void ScreenToTouchRaw(float sx, float sy, float sw, float sh, int rot,
+                                    int min_x, int max_x, int min_y, int max_y,
+                                    int& out_rx, int& out_ry) {
+    const float fx = std::clamp(sx / std::max(1.0f, sw), 0.0f, 1.0f);
+    const float fy = std::clamp(sy / std::max(1.0f, sh), 0.0f, 1.0f);
+    float nx = fx, ny = fy;
+    if (rot == 1) {
+        nx = 1.0f - fy;
+        ny = fx;
+    } else if (rot == 2) {
+        nx = 1.0f - fx;
+        ny = 1.0f - fy;
+    } else if (rot == 3) {
+        nx = fy;
+        ny = 1.0f - fx;
+    }
+    out_rx = min_x + static_cast<int>(std::lround(nx * static_cast<float>(std::max(1, max_x - min_x))));
+    out_ry = min_y + static_cast<int>(std::lround(ny * static_cast<float>(std::max(1, max_y - min_y))));
+}
+
 static void TouchThreadMain() {
+    prctl(PR_SET_NAME, "InputReader", 0, 0, 0);
     int min_x = 0, max_x = 1220, min_y = 0, max_y = 2712;
+    uint16_t vend = 0x27C6, prod = 0x0111, ver = 0x0100;
     std::string dev_name = "not found";
-    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, dev_name);
+    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, vend, prod, ver, dev_name);
     {
         std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
         g_eng.touch_dev_name = dev_name;
+        g_eng.phys_min_x = min_x;
+        g_eng.phys_max_x = max_x;
+        g_eng.phys_min_y = min_y;
+        g_eng.phys_max_y = max_y;
+        g_eng.phys_vendor = vend;
+        g_eng.phys_product = prod;
+        g_eng.phys_version = ver;
     }
     if (fd < 0) return;
 
     int cur_slot = 0;
-    int raw_x = 0;
-    int raw_y = 0;
-    bool slot0_down = false;
-    bool dirty = false;
+    int raw_x[10]{};
+    int raw_y[10]{};
+    bool slot_down[10]{};
+    bool dirty_any = false;
+    bool dirty_slot0 = false;
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
         struct pollfd pfd{};
@@ -965,31 +1257,32 @@ static void TouchThreadMain() {
             const auto& e = evs[i];
             if (e.type == EV_ABS) {
                 if (e.code == ABS_MT_SLOT) {
-                    cur_slot = e.value;
-                } else if (cur_slot == 0) {
+                    cur_slot = std::clamp(e.value, 0, 9);
+                } else if (cur_slot >= 0 && cur_slot < 10) {
                     if (e.code == ABS_MT_TRACKING_ID) {
-                        slot0_down = (e.value >= 0);
-                        dirty = true;
+                        slot_down[cur_slot] = (e.value >= 0);
+                        dirty_any = true;
+                        if (cur_slot == 0) dirty_slot0 = true;
                     } else if (e.code == ABS_MT_POSITION_X) {
-                        raw_x = e.value;
-                        dirty = true;
+                        raw_x[cur_slot] = e.value;
+                        dirty_any = true;
+                        if (cur_slot == 0) dirty_slot0 = true;
                     } else if (e.code == ABS_MT_POSITION_Y) {
-                        raw_y = e.value;
-                        dirty = true;
+                        raw_y[cur_slot] = e.value;
+                        dirty_any = true;
+                        if (cur_slot == 0) dirty_slot0 = true;
                     }
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
-                slot0_down = (e.value != 0);
-                dirty = true;
-            } else if (e.type == EV_SYN && e.code == SYN_REPORT && dirty) {
-                dirty = false;
-                const float nx = std::clamp(
-                    static_cast<float>(raw_x - min_x) / static_cast<float>(std::max(1, max_x - min_x)),
-                    0.0f, 1.0f);
-                const float ny = std::clamp(
-                    static_cast<float>(raw_y - min_y) / static_cast<float>(std::max(1, max_y - min_y)),
-                    0.0f, 1.0f);
-
+                if (e.value == 0) {
+                    for (int s = 0; s < 10; ++s) slot_down[s] = false;
+                } else {
+                    slot_down[0] = true;
+                }
+                dirty_any = true;
+                dirty_slot0 = true;
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT && dirty_any) {
+                dirty_any = false;
                 const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
                 const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
                 int rot = g_eng.display_rot.load(std::memory_order_relaxed);
@@ -1000,26 +1293,38 @@ static void TouchThreadMain() {
                     }
                 }
 
-                float sx = nx * sw;
-                float sy = ny * sh;
-                if (rot == 1) {
-                    sx = ny * sw;
-                    sy = (1.0f - nx) * sh;
-                } else if (rot == 2) {
-                    sx = (1.0f - nx) * sw;
-                    sy = (1.0f - ny) * sh;
-                } else if (rot == 3) {
-                    sx = (1.0f - ny) * sw;
-                    sy = nx * sh;
-                }
+                auto map_slot = [&](int s, float& osx, float& osy) {
+                    const float nx = std::clamp(
+                        static_cast<float>(raw_x[s] - min_x) / static_cast<float>(std::max(1, max_x - min_x)),
+                        0.0f, 1.0f);
+                    const float ny = std::clamp(
+                        static_cast<float>(raw_y[s] - min_y) / static_cast<float>(std::max(1, max_y - min_y)),
+                        0.0f, 1.0f);
+                    osx = nx * sw;
+                    osy = ny * sh;
+                    if (rot == 1) { osx = ny * sw; osy = (1.0f - nx) * sh; }
+                    else if (rot == 2) { osx = (1.0f - nx) * sw; osy = (1.0f - ny) * sh; }
+                    else if (rot == 3) { osx = (1.0f - ny) * sw; osy = nx * sh; }
+                };
 
                 std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-                if (g_eng.touch_queue.size() < 64) {
-                    g_eng.touch_queue.push_back(TouchEvent{ sx, sy, slot0_down });
+                for (int s = 0; s < 10; ++s) {
+                    g_eng.hw_slots[s].down = slot_down[s];
+                    if (slot_down[s] || s == 0) {
+                        map_slot(s, g_eng.hw_slots[s].sx, g_eng.hw_slots[s].sy);
+                    }
                 }
-                g_eng.touch_active = slot0_down;
-                g_eng.last_touch_x = sx;
-                g_eng.last_touch_y = sy;
+                if (dirty_slot0) {
+                    dirty_slot0 = false;
+                    const float sx0 = g_eng.hw_slots[0].sx;
+                    const float sy0 = g_eng.hw_slots[0].sy;
+                    if (g_eng.touch_queue.size() < 64) {
+                        g_eng.touch_queue.push_back(TouchEvent{ sx0, sy0, slot_down[0] });
+                    }
+                    g_eng.touch_active = slot_down[0];
+                    g_eng.last_touch_x = sx0;
+                    g_eng.last_touch_y = sy0;
+                }
             }
         }
     }
@@ -1027,9 +1332,250 @@ static void TouchThreadMain() {
 }
 
 // =========================================================================
+// Stage 2.8 Lazy Cloned-Identity /dev/uinput Kernel Touch Aimbot Thread
+// (Zero virtual device exists while touch_aim_enabled == false!)
+// =========================================================================
+static int CreateStealthUinputTouch(int min_x, int max_x, int min_y, int max_y,
+                                    uint16_t vendor, uint16_t product, uint16_t version) {
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_EVBIT, EV_ABS);
+    ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
+    ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_SLOT);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_X);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_TOUCH_MAJOR);
+    ioctl(fd, UI_SET_ABSBIT, ABS_MT_PRESSURE);
+
+    struct uinput_user_dev uud{};
+    std::snprintf(uud.name, UINPUT_MAX_NAME_SIZE, "goodix_ts_ext");
+    uud.id.bustype = BUS_I2C;
+    uud.id.vendor  = vendor;
+    uud.id.product = static_cast<uint16_t>(product + 1u);
+    uud.id.version = version;
+
+    uud.absmin[ABS_MT_SLOT]        = 0;
+    uud.absmax[ABS_MT_SLOT]        = 9;
+    uud.absmin[ABS_MT_TRACKING_ID] = 0;
+    uud.absmax[ABS_MT_TRACKING_ID] = 65535;
+    uud.absmin[ABS_MT_POSITION_X]  = min_x;
+    uud.absmax[ABS_MT_POSITION_X]  = max_x;
+    uud.absmin[ABS_MT_POSITION_Y]  = min_y;
+    uud.absmax[ABS_MT_POSITION_Y]  = max_y;
+    uud.absmin[ABS_MT_TOUCH_MAJOR] = 0;
+    uud.absmax[ABS_MT_TOUCH_MAJOR] = 255;
+    uud.absmin[ABS_MT_PRESSURE]    = 0;
+    uud.absmax[ABS_MT_PRESSURE]    = 255;
+
+    if (write(fd, &uud, sizeof(uud)) != static_cast<ssize_t>(sizeof(uud)) ||
+        ioctl(fd, UI_DEV_CREATE) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static inline void EmitInputEv(int fd, uint16_t type, uint16_t code, int32_t value) {
+    struct input_event ev{};
+    ev.type = type;
+    ev.code = code;
+    ev.value = value;
+    ssize_t unused_r = write(fd, &ev, sizeof(ev));
+    (void)unused_r;
+}
+
+static void AimThreadMain() {
+    prctl(PR_SET_NAME, "HwBinder:1", 0, 0, 0);
+
+    int ufd = -1;
+    bool stroke_down = false;
+    float cur_x = 0.0f;
+    float cur_y = 0.0f;
+    int32_t next_tid = 100;
+    uint32_t rng = 0x9E3779B9u;
+    auto next_rand_unit = [&]() -> float {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return (static_cast<float>(rng & 0xFFFFu) / 32768.0f) - 1.0f; // [-1, 1]
+    };
+
+    auto release_stroke = [&]() {
+        if (ufd >= 0 && stroke_down) {
+            EmitInputEv(ufd, EV_ABS, ABS_MT_SLOT, 0);
+            EmitInputEv(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            EmitInputEv(ufd, EV_KEY, BTN_TOUCH, 0);
+            EmitInputEv(ufd, EV_SYN, SYN_REPORT, 0);
+            stroke_down = false;
+        }
+    };
+
+    auto destroy_uinput = [&]() {
+        release_stroke();
+        if (ufd >= 0) {
+            ioctl(ufd, UI_DEV_DESTROY);
+            close(ufd);
+            ufd = -1;
+        }
+    };
+
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        OverlayConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
+            cfg = g_eng.cfg;
+        }
+
+        if (!cfg.touch_aim_enabled) {
+            destroy_uinput();
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            continue;
+        }
+
+        // Lazily create cloned uinput device ONLY when user enables Touch Aim!
+        if (ufd < 0) {
+            int min_x, max_x, min_y, max_y;
+            uint16_t vend, prod, ver;
+            {
+                std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+                min_x = g_eng.phys_min_x; max_x = g_eng.phys_max_x;
+                min_y = g_eng.phys_min_y; max_y = g_eng.phys_max_y;
+                vend = g_eng.phys_vendor; prod = g_eng.phys_product; ver = g_eng.phys_version;
+            }
+            ufd = CreateStealthUinputTouch(min_x, max_x, min_y, max_y, vend, prod, ver);
+            if (ufd < 0) {
+                SetToast("uinput unavailable (SELinux/root)");
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                continue;
+            }
+        }
+
+        // Pause aim injection while menu is open
+        if (cfg.menu_open) {
+            release_stroke();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+
+        const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
+        const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
+        int rot = g_eng.display_rot.load(std::memory_order_relaxed);
+        if (cfg.touch_rot_override >= 0 && cfg.touch_rot_override <= 3) rot = cfg.touch_rot_override;
+
+        // Check fire trigger zone across ALL hardware touch slots (works with 2-finger / 4-finger claw!)
+        bool trigger_held = !cfg.touch_aim_fire_zone_only;
+        if (cfg.touch_aim_fire_zone_only) {
+            const float fzx = cfg.fire_zone_x * sw;
+            const float fzy = cfg.fire_zone_y * sh;
+            const float r2 = cfg.fire_zone_r * cfg.fire_zone_r;
+            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+            for (int s = 0; s < 10; ++s) {
+                if (!g_eng.hw_slots[s].down) continue;
+                const float dx = g_eng.hw_slots[s].sx - fzx;
+                const float dy = g_eng.hw_slots[s].sy - fzy;
+                if (dx * dx + dy * dy <= r2) {
+                    trigger_held = true;
+                    break;
+                }
+            }
+        }
+
+        EngineState::LockedTarget tgt{};
+        {
+            std::lock_guard<std::mutex> lk(g_eng.lock_mtx);
+            tgt = g_eng.locked_target;
+        }
+
+        if (!trigger_held || !tgt.valid || tgt.dist_m > cfg.touch_aim_max_dist) {
+            release_stroke();
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            continue;
+        }
+
+        const float err_x = tgt.sx - (sw * 0.5f);
+        const float err_y = tgt.sy - (sh * 0.5f);
+        const float err_len = std::hypot(err_x, err_y);
+        const float deadzone = cfg.touch_aim_humanize ? 3.5f : 1.5f;
+
+        if (err_len <= deadzone || err_len > cfg.touch_aim_fov * 1.15f) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            continue;
+        }
+
+        int min_x, max_x, min_y, max_y;
+        {
+            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+            min_x = g_eng.phys_min_x; max_x = g_eng.phys_max_x;
+            min_y = g_eng.phys_min_y; max_y = g_eng.phys_max_y;
+        }
+
+        // Anchor virtual look drag in right-center camera swipe area
+        const float anchor_x = sw * 0.68f;
+        const float anchor_y = sh * 0.48f;
+        const float max_span_x = sw * 0.16f;
+        const float max_span_y = sh * 0.22f;
+
+        if (!stroke_down ||
+            std::fabs(cur_x - anchor_x) > max_span_x ||
+            std::fabs(cur_y - anchor_y) > max_span_y) {
+            release_stroke();
+            cur_x = anchor_x + (cfg.touch_aim_humanize ? next_rand_unit() * 14.0f : 0.0f);
+            cur_y = anchor_y + (cfg.touch_aim_humanize ? next_rand_unit() * 14.0f : 0.0f);
+            int rx = 0, ry = 0;
+            ScreenToTouchRaw(cur_x, cur_y, sw, sh, rot, min_x, max_x, min_y, max_y, rx, ry);
+            EmitInputEv(ufd, EV_ABS, ABS_MT_SLOT, 0);
+            EmitInputEv(ufd, EV_ABS, ABS_MT_TRACKING_ID, next_tid++);
+            if (next_tid > 60000) next_tid = 100;
+            EmitInputEv(ufd, EV_ABS, ABS_MT_POSITION_X, rx);
+            EmitInputEv(ufd, EV_ABS, ABS_MT_POSITION_Y, ry);
+            EmitInputEv(ufd, EV_ABS, ABS_MT_TOUCH_MAJOR, 28);
+            EmitInputEv(ufd, EV_ABS, ABS_MT_PRESSURE, 64);
+            EmitInputEv(ufd, EV_KEY, BTN_TOUCH, 1);
+            EmitInputEv(ufd, EV_SYN, SYN_REPORT, 0);
+            stroke_down = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            continue;
+        }
+
+        // Humanized proportional drag step with gentle deceleration near center
+        const float smooth = std::clamp(cfg.touch_aim_smooth, 2.0f, 16.0f);
+        float step_x = err_x / smooth;
+        float step_y = err_y / smooth;
+        if (cfg.touch_aim_humanize) {
+            const float taper = std::clamp(err_len / 28.0f, 0.35f, 1.0f);
+            step_x = step_x * taper + next_rand_unit() * 0.45f;
+            step_y = step_y * taper + next_rand_unit() * 0.45f;
+        }
+        step_x = std::clamp(step_x, -26.0f, 26.0f);
+        step_y = std::clamp(step_y, -22.0f, 22.0f);
+
+        cur_x = std::clamp(cur_x + step_x, sw * 0.48f, sw * 0.88f);
+        cur_y = std::clamp(cur_y + step_y, sh * 0.22f, sh * 0.76f);
+
+        int rx = 0, ry = 0;
+        ScreenToTouchRaw(cur_x, cur_y, sw, sh, rot, min_x, max_x, min_y, max_y, rx, ry);
+        EmitInputEv(ufd, EV_ABS, ABS_MT_SLOT, 0);
+        EmitInputEv(ufd, EV_ABS, ABS_MT_POSITION_X, rx);
+        EmitInputEv(ufd, EV_ABS, ABS_MT_POSITION_Y, ry);
+        EmitInputEv(ufd, EV_SYN, SYN_REPORT, 0);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+
+    destroy_uinput();
+}
+
+// =========================================================================
 // Kernel Memory Reader Thread (~100 Hz)
 // =========================================================================
 static void ReaderThreadMain() {
+    prctl(PR_SET_NAME, "Binder:2", 0, 0, 0);
     byte_mem::Client cli;
     if (!cli.Open(g_eng.dev_path)) {
         return;
@@ -1175,6 +1721,12 @@ static void ReaderThreadMain() {
                                 ps.nick = ps.is_bot ? "Bot" : "Player";
                                 cli.ReadIl2CppString(nick_ptr, ps.nick);
 
+                                if (cfg.esp_enabled && cfg.esp_skill && !ps.is_bot) {
+                                    cli.ReadChain<int32_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoUltSkillId }, ps.ult_skill_id);
+                                    cli.ReadChain<int32_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoWildCardSkillId }, ps.wildcard_skill_id);
+                                    cli.ReadChain<int32_t>(pawn, { codm::kPawnPlayerInfo, codm::kInfoSmallSkillId }, ps.small_skill_id);
+                                }
+
                                 uint64_t head_tr = 0;
                                 const bool head_ok = ReadPawnFieldTransform(cli, pawn, codm::kPawnHeadBone, ps.head, &head_tr);
                                 const bool root_ok = ReadPawnFieldTransform(cli, pawn, codm::kPawnMesh, ps.root);
@@ -1193,6 +1745,12 @@ static void ReaderThreadMain() {
                                     continue;
                                 }
 
+                                if (ps.has_pos && (cfg.esp_closest_lock || cfg.touch_aim_enabled)) {
+                                    ps.has_neck_pos = ReadPawnFieldTransform(cli, pawn, codm::kPawnNeckBone, ps.neck)
+                                                      && Vec3Dist(ps.neck, ps.head) < 0.70f;
+                                    ps.has_chest_pos = ReadPawnFieldTransform(cli, pawn, codm::kPawnSpineBone, ps.chest)
+                                                       && Vec3Dist(ps.chest, ps.head) < 1.20f;
+                                }
                                 if (ps.has_pos && ws.has_local_pos) {
                                     ps.dist = Vec3Dist(ws.local_pos, ps.root);
                                 }
@@ -1251,7 +1809,7 @@ static void ReaderThreadMain() {
 }
 
 // =========================================================================
-// StudioUI Color / Typography / Glass Helpers (Ported from StudioComponents.h)
+// StudioUI Helpers
 // =========================================================================
 static inline ImFont* SafeBodyFont() {
     return g_eng.body_font ? g_eng.body_font : ImGui::GetFont();
@@ -1339,7 +1897,7 @@ static inline void DrawStudioRect(ImDrawList* d, ImVec2 p0, ImVec2 p1, float r,
 }
 
 // =========================================================================
-// Exact DrawESP.h Visuals (Classic + Ghibli + Off-Screen Darts)
+// Exact DrawESP.h Visuals
 // =========================================================================
 static inline void DrawEllipseFilled(ImDrawList* dl, ImVec2 c, float rx, float ry, ImU32 col, int segs = 18) {
     if (rx <= 0.2f || ry <= 0.2f) return;
@@ -1609,6 +2167,11 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
     const float boxThick  = 1.4f * uiScale;
     const bool useGhibliStyle = (cfg.esp_style == 1);
 
+    // Draw Touch-Aim FOV circle when Touch Aim is active (even if separate crosshair FOV is off)
+    if (cfg.touch_aim_enabled && cfg.touch_aim_fov > 10.0f) {
+        const ImVec2 center(sw * 0.5f, sh * 0.5f);
+        draw->AddCircle(center, cfg.touch_aim_fov, WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.52f), 44, 1.5f);
+    }
     if (cfg.esp_enabled && cfg.crosshair_fov && cfg.fov_radius > 1.0f) {
         const ImVec2 center(sw * 0.5f, sh * 0.5f);
         const ImU32 fovCol = IM_COL32(225, 255, 255, 120);
@@ -1630,7 +2193,19 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
     OffscreenArrowCand offscreenCands[32];
     int offscreenCount = 0;
 
-    if (cfg.esp_enabled && ws.has_vp) {
+    // Stage 2.8 Closest Enemy Lock & Directional Threat Warning trackers
+    EngineState::LockedTarget bestLock{};
+    float bestLockDist2D = FLT_MAX;
+    const float lockFov = cfg.touch_aim_enabled ? cfg.touch_aim_fov
+                        : (cfg.crosshair_fov ? cfg.fov_radius : std::min(sw, sh) * 0.32f);
+
+    bool hasThreat = false;
+    float closestThreatM = FLT_MAX;
+    std::string threatName;
+    const char* threatDir = "NEAR";
+    int threatCount = 0;
+
+    if ((cfg.esp_enabled || cfg.touch_aim_enabled || cfg.esp_closest_lock || cfg.esp_threat_warn) && ws.has_vp) {
         for (const auto& e : ws.enemies) {
             if (!e.alive || !e.has_pos) continue;
             if (cfg.hide_bots && e.is_bot) continue;
@@ -1664,7 +2239,53 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
                 }
             }
 
+            // Directional Threat Warning check (runs even if enemy is BEHIND you!)
+            if (cfg.esp_threat_warn && ws.has_local_pos && e.dist > 0.5f && e.dist <= cfg.threat_dist_m) {
+                ++threatCount;
+                if (e.dist < closestThreatM) {
+                    closestThreatM = e.dist;
+                    threatName = e.nick.empty() ? (e.is_bot ? "Bot" : "Player") : e.nick;
+                    hasThreat = true;
+                    const float dxw = e.root.x - ws.local_pos.x;
+                    const float dzw = e.root.z - ws.local_pos.z;
+                    const float fwdDot   = dxw * ws.cam_fwd_x + dzw * ws.cam_fwd_z;
+                    const float rightDot = dxw * ws.cam_fwd_z - dzw * ws.cam_fwd_x;
+                    if (std::fabs(fwdDot) >= std::fabs(rightDot)) {
+                        threatDir = (fwdDot >= 0.0f) ? "FRONT" : "BEHIND";
+                    } else {
+                        threatDir = (rightDot >= 0.0f) ? "RIGHT" : "LEFT";
+                    }
+                }
+            }
+
             if (!inFront) continue;
+
+            // Closest Enemy Lock / Touch-Aim target selection (strictly inside FOV)
+            if ((cfg.esp_closest_lock || cfg.touch_aim_enabled) &&
+                (!cfg.touch_aim_skip_bots || !e.is_bot)) {
+                byte_mem::Vec3 aimPt = e.head;
+                if (cfg.touch_aim_bone == 1) {
+                    aimPt = e.has_neck_pos ? e.neck : byte_mem::Vec3{ e.head.x, e.head.y - 0.16f, e.head.z };
+                } else if (cfg.touch_aim_bone == 2) {
+                    aimPt = e.has_chest_pos ? e.chest : byte_mem::Vec3{ e.head.x, e.head.y - 0.36f, e.head.z };
+                }
+                float ax = hx, ay = hy, aw = hw;
+                if (ProjectColMajor(ws.vp, aimPt, sw, sh, ax, ay, aw)) {
+                    const float d2d = std::hypot(ax - sw * 0.5f, ay - sh * 0.5f);
+                    if (d2d <= lockFov && d2d < bestLockDist2D) {
+                        bestLockDist2D = d2d;
+                        bestLock.valid = true;
+                        bestLock.sx = ax;
+                        bestLock.sy = ay;
+                        bestLock.dist_m = e.dist;
+                        bestLock.hp = e.hp;
+                        bestLock.is_bot = e.is_bot;
+                        bestLock.nick = e.nick.empty() ? (e.is_bot ? "Bot" : "Player") : e.nick;
+                    }
+                }
+            }
+
+            if (!cfg.esp_enabled) continue;
 
             const float marginX = sw * 1.2f;
             const float marginY = sh * 1.2f;
@@ -1694,6 +2315,9 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
                     if (ProjectColMajor(ws.vp, e.bones[b].from, sw, sh, ax, ay, aw) &&
                         ProjectColMajor(ws.vp, e.bones[b].to,   sw, sh, bx, by, bw)) {
                         draw->AddLine(ImVec2(ax, ay), ImVec2(bx, by), boneCol, sThick);
+                        if (cfg.esp_filled_box) {
+                            draw->AddCircleFilled(ImVec2(ax, ay), std::max(1.8f, sThick * 0.9f), ScaleColorAlpha(color, 0.85f), 8);
+                        }
                     }
                 }
             }
@@ -1703,6 +2327,14 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
             const float y = hy;
             float nameplateTopLift = 0.0f;
 
+            if (cfg.esp_filled_box) {
+                const ImU32 fillTop = ScaleColorAlpha(color, 0.24f * lineFade);
+                const ImU32 fillBot = ScaleColorAlpha(color, 0.08f * lineFade);
+                draw->AddRectFilledMultiColor(ImVec2(x, y), ImVec2(x + bW, y + bH), fillTop, fillTop, fillBot, fillBot);
+                if (!cfg.esp_box) {
+                    draw->AddRect(ImVec2(x, y), ImVec2(x + bW, y + bH), ScaleColorAlpha(color, 0.65f * lineFade), 2.0f, 0, boxThick);
+                }
+            }
             if (cfg.esp_box) {
                 const ImU32 boxCol = ScaleColorAlpha(color, 0.95f * lineFade);
                 if (useGhibliStyle) {
@@ -1725,6 +2357,22 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
                         draw->AddLine(corners[c][0], corners[c][1], shCol, boxThick + 1.2f);
                         draw->AddLine(corners[c][0], corners[c][1], boxCol, boxThick);
                     }
+                }
+            }
+
+            if (cfg.esp_skill && !e.is_bot) {
+                const std::string sk = FormatOperatorSkillLabel(e.ult_skill_id, e.wildcard_skill_id, e.small_skill_id);
+                if (!sk.empty()) {
+                    const float skPx = 13.0f * uiScale;
+                    const ImVec2 skSz = CalcFontSz(sk.c_str(), skPx, true);
+                    const float spW = skSz.x + 12.0f * uiScale;
+                    const float spH = skSz.y + 5.0f * uiScale;
+                    const float spX = hx - spW * 0.5f;
+                    const float spY = y + bH + 4.0f * uiScale;
+                    const ImU32 skCol = ThemeAccentCol(cfg.theme_id);
+                    draw->AddRectFilled(ImVec2(spX, spY), ImVec2(spX + spW, spY + spH), IM_COL32(12, 14, 22, 220), spH * 0.5f);
+                    draw->AddRect(ImVec2(spX, spY), ImVec2(spX + spW, spY + spH), WithAlphaU32(skCol, 0.85f), spH * 0.5f, 0, 1.1f);
+                    DrawUiText(draw, ImVec2(spX + 6.0f * uiScale, spY + 2.5f * uiScale), skPx, TintLightU32(skCol, 0.45f, 255), sk.c_str(), true);
                 }
             }
 
@@ -1805,6 +2453,61 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
                 }
             }
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_eng.lock_mtx);
+        g_eng.locked_target = bestLock;
+    }
+
+    // Closest Enemy Lock HUD + Target Reticle
+    if (cfg.esp_closest_lock && bestLock.valid) {
+        const ImU32 lockCol = IM_COL32(255, 214, 72, 235);
+        const float dr = 9.0f * uiScale;
+        ImVec2 diamond[4] = {
+            ImVec2(bestLock.sx, bestLock.sy - dr),
+            ImVec2(bestLock.sx + dr, bestLock.sy),
+            ImVec2(bestLock.sx, bestLock.sy + dr),
+            ImVec2(bestLock.sx - dr, bestLock.sy)
+        };
+        draw->AddLine(ImVec2(sw * 0.5f, sh * 0.5f), ImVec2(bestLock.sx, bestLock.sy), IM_COL32(255, 214, 72, 125), 1.3f * uiScale);
+        draw->AddPolyline(diamond, 4, lockCol, ImDrawFlags_Closed, 1.8f * uiScale);
+
+        char lbuf[96];
+        std::snprintf(lbuf, sizeof(lbuf), "LOCK: %s | %.0fm | %.0fHP",
+                      bestLock.nick.c_str(), bestLock.dist_m, bestLock.hp);
+        const float lpx = 14.5f * uiScale;
+        const ImVec2 lsz = CalcFontSz(lbuf, lpx, true);
+        const float lpW = lsz.x + 22.0f * uiScale;
+        const float lpH = 28.0f * uiScale;
+        const float lpx0 = (sw - lpW) * 0.5f;
+        const float lpy0 = sh - lpH - 36.0f * uiScale;
+        draw->AddRectFilled(ImVec2(lpx0, lpy0), ImVec2(lpx0 + lpW, lpy0 + lpH), IM_COL32(14, 16, 24, 224), lpH * 0.5f);
+        draw->AddRect(ImVec2(lpx0, lpy0), ImVec2(lpx0 + lpW, lpy0 + lpH), lockCol, lpH * 0.5f, 0, 1.25f);
+        DrawUiText(draw, ImVec2(lpx0 + 11.0f * uiScale, lpy0 + (lpH - lsz.y) * 0.5f), lpx, lockCol, lbuf, true);
+    }
+
+    // Directional Close-Range Threat Warning Banner
+    if (cfg.esp_threat_warn && hasThreat) {
+        const bool isBehind = (std::strcmp(threatDir, "BEHIND") == 0);
+        const ImU32 warnCol = isBehind ? IM_COL32(255, 62, 78, 245) : IM_COL32(255, 174, 52, 245);
+        char wbuf[96];
+        if (threatCount > 1) {
+            std::snprintf(wbuf, sizeof(wbuf), "THREAT (%d) : %s %.0fm [%s]",
+                          threatCount, threatName.c_str(), closestThreatM, threatDir);
+        } else {
+            std::snprintf(wbuf, sizeof(wbuf), "THREAT : %s %.0fm [%s]",
+                          threatName.c_str(), closestThreatM, threatDir);
+        }
+        const float wpx = 16.0f * uiScale;
+        const ImVec2 wsz = CalcFontSz(wbuf, wpx, true);
+        const float wpW = wsz.x + 28.0f * uiScale;
+        const float wpH = 34.0f * uiScale;
+        const float wx0 = (sw - wpW) * 0.5f;
+        const float wy0 = (cfg.esp_count ? 92.0f : 44.0f) * uiScale;
+        draw->AddRectFilled(ImVec2(wx0, wy0), ImVec2(wx0 + wpW, wy0 + wpH), IM_COL32(24, 10, 14, 232), wpH * 0.5f);
+        draw->AddRect(ImVec2(wx0, wy0), ImVec2(wx0 + wpW, wy0 + wpH), warnCol, wpH * 0.5f, 0, 1.6f);
+        DrawUiText(draw, ImVec2(wx0 + 14.0f * uiScale, wy0 + (wpH - wsz.y) * 0.5f), wpx, warnCol, wbuf, true);
     }
 
     if (cfg.esp_enabled && cfg.esp_alert && offscreenCount > 0) {
@@ -2049,7 +2752,7 @@ static void RenderOriginalRadar2D(const WorldSnapshot& ws, const OverlayConfig& 
 }
 
 // =========================================================================
-// Exact Port of jni/UI/ApplicationUI.h::DrawDynamicIsland() (Draggable!)
+// Draggable Vertical Dynamic Island Pill
 // =========================================================================
 static void DrawStudioDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
     const float pillW = 44.0f * S;
@@ -2104,19 +2807,16 @@ static void DrawStudioDynamicIsland(OverlayConfig& cfg, float sw, float sh, floa
 
         const ImVec2 c((p.x + q.x) * 0.5f, (p.y + q.y) * 0.5f);
 
-        // Top "+" icon
         const ImVec2 plusC(c.x, p.y + 28.0f * S);
         d->AddLine(ImVec2(plusC.x - 6.0f * S, plusC.y), ImVec2(plusC.x + 6.0f * S, plusC.y), ink, 1.8f * S);
         d->AddLine(ImVec2(plusC.x, plusC.y - 6.0f * S), ImVec2(plusC.x, plusC.y + 6.0f * S), ink, 1.8f * S);
 
-        // Center glowing mint dot (or red pulse while recording)
         const bool isRec = (g_eng.record_pid.load() > 0);
         const ImU32 dotCol = isRec
             ? WithAlphaU32(IM_COL32(255, 72, 88, 255), op)
             : WithAlphaU32(IM_COL32(110, 231, 168, 255), op);
         d->AddCircleFilled(c, (cfg.menu_open ? 4.2f : 3.4f) * S, dotCol, 16);
 
-        // Bottom chevron
         const ImVec2 cc(c.x, q.y - 24.0f * S);
         if (cfg.menu_open) {
             d->AddLine(ImVec2(cc.x - 5.0f * S, cc.y + 2.2f * S), ImVec2(cc.x, cc.y - 3.0f * S), ink, 1.9f * S);
@@ -2131,35 +2831,126 @@ static void DrawStudioDynamicIsland(OverlayConfig& cfg, float sw, float sh, floa
 }
 
 // =========================================================================
-// StudioUI Editorial Widgets (Toggle Card, Journey Slider, Segmented Pill, Nav Icons)
+// Touch-Scroll Aware Tap Helper + StudioUI Widgets
 // =========================================================================
+static inline bool IsScrollSafeTap() {
+    // Only fires on finger-UP if the user tapped cleanly (NOT after a swipe-scroll!)
+    return !g_eng.scroll.dragging && !g_eng.scroll.suppress_clicks &&
+           ImGui::IsItemHovered() && ImGui::IsMouseReleased(0);
+}
+
+static void UpdateSmoothTouchScroll(ImVec2 pane_pos, ImVec2 pane_size, float S, int active_page) {
+    TouchScrollState& st = g_eng.scroll;
+    ImGuiIO& io = ImGui::GetIO();
+
+    if (st.last_page != active_page) {
+        st.last_page = active_page;
+        st.active = false;
+        st.dragging = false;
+        st.suppress_clicks = false;
+        st.slider_locked = false;
+        st.velocity = 0.0f;
+        ImGui::SetScrollY(0.0f);
+    }
+
+    st.suppress_clicks = false;
+
+    const float maxScroll = ImGui::GetScrollMaxY();
+    const bool insidePane =
+        io.MousePos.x >= pane_pos.x && io.MousePos.x <= (pane_pos.x + pane_size.x) &&
+        io.MousePos.y >= pane_pos.y && io.MousePos.y <= (pane_pos.y + pane_size.y);
+
+    if (ImGui::IsMouseClicked(0)) {
+        st.slider_locked = false;
+        if (insidePane && maxScroll > 1.0f) {
+            st.active = true;
+            st.dragging = false;
+            st.start_pos = io.MousePos;
+            st.last_pos  = io.MousePos;
+            st.velocity  = 0.0f;
+        } else {
+            st.active = false;
+            st.dragging = false;
+        }
+    }
+
+    if (st.active) {
+        if (st.slider_locked) {
+            st.active = false;
+            st.dragging = false;
+            st.velocity = 0.0f;
+        } else if (ImGui::IsMouseDown(0)) {
+            const float dyTotal = std::fabs(io.MousePos.y - st.start_pos.y);
+            const float dxTotal = std::fabs(io.MousePos.x - st.start_pos.x);
+            if (!st.dragging && dyTotal > 10.0f * S && dyTotal >= dxTotal * 0.75f) {
+                st.dragging = true;
+            }
+            if (st.dragging) {
+                const float deltaY = st.last_pos.y - io.MousePos.y;
+                if (std::fabs(deltaY) > 0.01f) {
+                    const float curY = ImGui::GetScrollY();
+                    ImGui::SetScrollY(std::clamp(curY + deltaY, 0.0f, maxScroll));
+                    const float instVel = deltaY / std::max(io.DeltaTime, 1.0f / 240.0f);
+                    st.velocity = st.velocity * 0.35f + instVel * 0.65f;
+                }
+            }
+            st.last_pos = io.MousePos;
+        } else {
+            // Finger lifted: suppress tap on this release frame if we were scrolling
+            if (st.dragging) {
+                st.suppress_clicks = true;
+            }
+            st.active = false;
+            st.dragging = false;
+        }
+    } else if (!ImGui::IsMouseDown(0) && std::fabs(st.velocity) > 8.0f && maxScroll > 1.0f) {
+        // Gentle inertial glide after flicking
+        const float dt = std::clamp(io.DeltaTime, 1.0f / 240.0f, 0.05f);
+        const float nextY = ImGui::GetScrollY() + st.velocity * dt;
+        if (nextY <= 0.0f || nextY >= maxScroll) {
+            ImGui::SetScrollY(std::clamp(nextY, 0.0f, maxScroll));
+            st.velocity = 0.0f;
+        } else {
+            ImGui::SetScrollY(nextY);
+            st.velocity *= std::exp(-7.5f * dt);
+        }
+    } else if (!ImGui::IsMouseDown(0)) {
+        st.velocity = 0.0f;
+        st.slider_locked = false;
+    }
+}
+
 static void DrawStudioNavIcon(ImDrawList* d, int idx, ImVec2 c, float r, ImU32 col, float th) {
     switch (idx) {
-        case 0: // Home house
+        case 0: // Home
             d->AddLine(ImVec2(c.x - r, c.y - r * 0.1f), ImVec2(c.x, c.y - r * 0.95f), col, th);
             d->AddLine(ImVec2(c.x, c.y - r * 0.95f), ImVec2(c.x + r, c.y - r * 0.1f), col, th);
             d->AddRect(ImVec2(c.x - r * 0.65f, c.y - r * 0.15f), ImVec2(c.x + r * 0.65f, c.y + r * 0.85f), col, 1.5f, 0, th);
             break;
-        case 1: // Eye (Visuals / ESP)
+        case 1: // Visuals (Eye)
             d->AddCircle(c, r * 0.36f, col, 14, th);
             d->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x, c.y - r * 0.68f), col, th);
             d->AddLine(ImVec2(c.x, c.y - r * 0.68f), ImVec2(c.x + r, c.y), col, th);
             d->AddLine(ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r * 0.68f), col, th);
             d->AddLine(ImVec2(c.x, c.y + r * 0.68f), ImVec2(c.x - r, c.y), col, th);
             break;
-        case 2: // Radar circles
-            d->AddCircle(c, r * 0.92f, col, 18, th);
-            d->AddCircle(c, r * 0.45f, col, 14, th * 0.85f);
-            d->AddLine(c, ImVec2(c.x + r * 0.68f, c.y - r * 0.62f), col, th);
-            break;
-        case 3: // Target / Hitbox crosshair
+        case 2: // Touch Aim (Crosshair)
             d->AddCircle(c, r * 0.68f, col, 16, th);
             d->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x - r * 0.35f, c.y), col, th);
             d->AddLine(ImVec2(c.x + r * 0.35f, c.y), ImVec2(c.x + r, c.y), col, th);
             d->AddLine(ImVec2(c.x, c.y - r), ImVec2(c.x, c.y - r * 0.35f), col, th);
             d->AddLine(ImVec2(c.x, c.y + r * 0.35f), ImVec2(c.x, c.y + r), col, th);
             break;
-        default: // Settings sliders/gear
+        case 3: // Radar
+            d->AddCircle(c, r * 0.92f, col, 18, th);
+            d->AddCircle(c, r * 0.45f, col, 14, th * 0.85f);
+            d->AddLine(c, ImVec2(c.x + r * 0.68f, c.y - r * 0.62f), col, th);
+            break;
+        case 4: // Hitbox (Cube)
+            d->AddRect(ImVec2(c.x - r * 0.72f, c.y - r * 0.72f), ImVec2(c.x + r * 0.72f, c.y + r * 0.72f), col, 2.0f, 0, th);
+            d->AddCircleFilled(c, r * 0.25f, col, 10);
+            break;
+        default: // Settings (Gear)
             d->AddCircle(c, r * 0.52f, col, 14, th);
             for (int k = 0; k < 6; ++k) {
                 const float a = static_cast<float>(k) * (kPi / 3.0f);
@@ -2188,12 +2979,11 @@ static bool DrawStudioToggleCard(const char* id, const char* label, const char* 
     ImDrawList* d = ImGui::GetWindowDrawList();
 
     ImGui::InvisibleButton(id, ImVec2(card_w, h));
-    const bool clicked = ImGui::IsItemClicked(0);
-    if (clicked) *val = !(*val);
+    const bool tapped = IsScrollSafeTap();
+    if (tapped) *val = !(*val);
 
     DrawStudioRect(d, p, q, 14.0f * S, cardBg, border, 1.15f, dark, op, false);
 
-    // Title & subtitle
     const float titlePx = 15.0f * S;
     const float subPx   = 11.8f * S;
     if (sub && sub[0]) {
@@ -2204,7 +2994,6 @@ static bool DrawStudioToggleCard(const char* id, const char* label, const char* 
         DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + (h - tsz.y) * 0.5f), titlePx, ink, label, true);
     }
 
-    // 44x24 Editorial Capsule Switch
     const float swW = 44.0f * S;
     const float swH = 24.0f * S;
     const ImVec2 sw0(q.x - swW - 12.0f * S, p.y + (h - swH) * 0.5f);
@@ -2218,7 +3007,7 @@ static bool DrawStudioToggleCard(const char* id, const char* label, const char* 
     const float knobX = *val ? (sw1.x - swH * 0.5f) : (sw0.x + swH * 0.5f);
     d->AddCircleFilled(ImVec2(knobX, sw0.y + swH * 0.5f), knobR, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 18);
 
-    return clicked;
+    return tapped;
 }
 
 static bool DrawStudioSliderCard(const char* id, const char* label, float* val,
@@ -2253,11 +3042,19 @@ static bool DrawStudioSliderCard(const char* id, const char* label, float* val,
     ImGui::SetCursorScreenPos(ImVec2(trackL - 8.0f * S, p.y + 24.0f * S));
     ImGui::InvisibleButton(id, ImVec2((trackR - trackL) + 16.0f * S, 30.0f * S));
     bool changed = false;
-    if (ImGui::IsItemActive()) {
-        const float mx = ImGui::GetIO().MousePos.x;
-        const float t = std::clamp((mx - trackL) / std::max(1.0f, trackR - trackL), 0.0f, 1.0f);
-        *val = lo + t * (hi - lo);
-        changed = true;
+    if (ImGui::IsItemActive() && !g_eng.scroll.dragging) {
+        const ImVec2 mpos = ImGui::GetIO().MousePos;
+        const float dx = std::fabs(mpos.x - g_eng.scroll.start_pos.x);
+        const float dy = std::fabs(mpos.y - g_eng.scroll.start_pos.y);
+        // Lock slider when dragging horizontally or tapping directly on track
+        if (dx > 5.0f * S && dx >= dy) {
+            g_eng.scroll.slider_locked = true;
+        }
+        if (g_eng.scroll.slider_locked || (dx < 5.0f * S && dy < 8.0f * S)) {
+            const float t = std::clamp((mpos.x - trackL) / std::max(1.0f, trackR - trackL), 0.0f, 1.0f);
+            *val = lo + t * (hi - lo);
+            changed = true;
+        }
     }
 
     const float frac = std::clamp((*val - lo) / std::max(0.0001f, hi - lo), 0.0f, 1.0f);
@@ -2305,7 +3102,8 @@ static bool DrawStudioSegmentRow(const char* id, const char* label, int* val,
         char bid[48];
         std::snprintf(bid, sizeof(bid), "%s_%d", id, i);
         ImGui::SetCursorScreenPos(b0);
-        if (ImGui::InvisibleButton(bid, ImVec2(btnW, btnH))) {
+        ImGui::InvisibleButton(bid, ImVec2(btnW, btnH));
+        if (IsScrollSafeTap()) {
             *val = i;
             changed = true;
         }
@@ -2324,7 +3122,7 @@ static bool DrawStudioSegmentRow(const char* id, const char* label, int* val,
 }
 
 // =========================================================================
-// Main LUV / EUN Editorial StudioUI Window (Ported from ApplicationUI.h)
+// Main LUV / EUN Editorial StudioUI Window
 // =========================================================================
 static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, float sw, float sh, float S) {
     if (!cfg.menu_open) return;
@@ -2370,19 +3168,14 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
         const ImU32 cardBg = WithAlphaU32(dark ? IM_COL32(30, 32, 43, 255) : IM_COL32(242, 243, 247, 255), 0.96f * op);
         const ImU32 mintBg = WithAlphaU32(IM_COL32(174, 244, 194, 255), op);
 
-        // 26px Rounded Spatial Glass Panel
         DrawStudioRect(d, pos, end, 24.0f * S, winBg, border, 1.25f, dark, op, true);
 
-        // ============================================================
-        // 1. TOP HEADER BAR (Drag anywhere on left/center to move!)
-        // ============================================================
         const float topY = pos.y + 13.0f * S;
         const float topH = 36.0f * S;
         const float topMidY = topY + topH * 0.5f;
 
-        // Left Badge: "PURE EXTERNAL" pill (draggable!)
         {
-            const char* modeLbl = cfg.hitbox_enabled ? "READ+WRITE" : "READ-ONLY SAFE";
+            const char* modeLbl = cfg.hitbox_enabled ? "READ+WRITE" : (cfg.touch_aim_enabled ? "RO + TOUCH AIM" : "READ-ONLY SAFE");
             const ImVec2 msz = CalcFontSz(modeLbl, 12.2f * S, true);
             const float pw = msz.x + 30.0f * S;
             const ImVec2 p0(pos.x + 18.0f * S, topY);
@@ -2393,7 +3186,7 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
             DrawUiText(d, ImVec2(p0.x + 22.0f * S, p0.y + (topH - msz.y) * 0.5f), 12.2f * S, ink, modeLbl, true);
         }
 
-        // Center: Stacked "LUV / EUN" Draggable Brand Mark (Drag to move window, double-tap to center!)
+        // Center Draggable "LUV / EUN" Header
         {
             const float dragW = 190.0f * S;
             const ImVec2 br0(pos.x + (size.x - dragW) * 0.5f, pos.y + 4.0f * S);
@@ -2418,11 +3211,10 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
             DrawUiText(d, ImVec2(centerX - l2.x * 0.5f, pos.y + 22.0f * S), 13.0f * S, WithAlphaU32(accent, op), "EUN", true);
         }
 
-        // Right Action Cluster: [X Close] | [# Save] | [Shot] | [Hi, VaSsS]
+        // Right Header Buttons
         {
             float rx = end.x - 16.0f * S;
 
-            // X Close Circle
             const float clsD = 32.0f * S;
             const ImVec2 clsP(rx - clsD, topMidY - clsD * 0.5f);
             ImGui::SetCursorScreenPos(clsP);
@@ -2436,7 +3228,6 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
             d->AddLine(ImVec2(clsC.x + 4.5f * S, clsC.y - 4.5f * S), ImVec2(clsC.x - 4.5f * S, clsC.y + 4.5f * S), ink, 1.6f * S);
             rx = clsP.x - 8.0f * S;
 
-            // Mint "# Save" Pill
             const char* svLbl = "# Save";
             const ImVec2 svSz = CalcFontSz(svLbl, 12.2f * S, true);
             const float svW = svSz.x + 24.0f * S;
@@ -2450,7 +3241,6 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                        12.2f * S, WithAlphaU32(IM_COL32(20, 34, 24, 255), op), svLbl, true);
             rx = sv0.x - 8.0f * S;
 
-            // 1-Tap Full-Display Screenshot Pill ("Shot")
             const char* shLbl = "Shot";
             const ImVec2 shSz = CalcFontSz(shLbl, 12.2f * S, true);
             const float shW = shSz.x + 22.0f * S;
@@ -2464,7 +3254,6 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                        12.2f * S, ink, shLbl, true);
             rx = sh0.x - 8.0f * S;
 
-            // "Hi, VaSsS" Pill
             const char* hiLbl = "Hi, VaSsS";
             const ImVec2 hiSz = CalcFontSz(hiLbl, 12.0f * S, true);
             const float hiW = hiSz.x + 28.0f * S;
@@ -2479,18 +3268,16 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
             DrawUiText(d, ImVec2(hi0.x + 20.0f * S, hi0.y + (topH - hiSz.y) * 0.5f), 12.0f * S, ink, hiLbl, true);
         }
 
-        // ============================================================
-        // 2. LEFT VERTICAL ICON RAIL (Home | Visuals | Radar | Hitbox | Settings)
-        // ============================================================
+        // Left Vertical Icon Rail
         const float railW = 54.0f * S;
         const float railX = pos.x + 14.0f * S;
         const float bodyTopY = topY + topH + 14.0f * S;
         const float bodyBotY = end.y - 16.0f * S;
 
-        static const char* kNavNames[5] = { "Home", "Visuals", "Radar", "Hitbox", "Settings" };
-        const float btnD = 42.0f * S;
-        const float btnGap = 10.0f * S;
-        for (int i = 0; i < 5; ++i) {
+        static const char* kNavNames[6] = { "Home", "Visuals", "Touch Aim", "Radar", "Hitbox", "Settings" };
+        const float btnD = 38.0f * S;
+        const float btnGap = 8.0f * S;
+        for (int i = 0; i < 6; ++i) {
             const ImVec2 np(railX + (railW - btnD) * 0.5f, bodyTopY + static_cast<float>(i) * (btnD + btnGap));
             char nid[32];
             std::snprintf(nid, sizeof(nid), "##nav_rail_%d", i);
@@ -2510,16 +3297,13 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
             }
         }
 
-        // ============================================================
-        // 3. CONTENT BODY (Scrollable Editorial Cards)
-        // ============================================================
+        // Content Body with Smooth Finger Touch-Drag Scrolling!
         const float cx = railX + railW + 14.0f * S;
         const float cw = std::max(260.0f * S, (end.x - 18.0f * S) - cx);
         const float ch = std::max(160.0f * S, bodyBotY - bodyTopY);
 
-        // Page Header Chip Bar
         const float hdrH = 30.0f * S;
-        DrawUiText(d, ImVec2(cx, bodyTopY + 3.0f * S), 18.0f * S, ink, kNavNames[std::clamp(cfg.active_page, 0, 4)], true);
+        DrawUiText(d, ImVec2(cx, bodyTopY + 3.0f * S), 18.0f * S, ink, kNavNames[std::clamp(cfg.active_page, 0, 5)], true);
         {
             std::lock_guard<std::mutex> lk(g_eng.toast_mtx);
             if (!g_eng.toast_msg.empty() && std::chrono::steady_clock::now() < g_eng.toast_until) {
@@ -2534,11 +3318,16 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
 
         const float contentY = bodyTopY + hdrH + 6.0f * S;
         const float contentH = std::max(120.0f * S, ch - hdrH - 6.0f * S);
+        const ImVec2 panePos(cx, contentY);
+        const ImVec2 paneSz(cw, contentH);
 
-        ImGui::SetCursorScreenPos(ImVec2(cx, contentY));
-        ImGui::BeginChild("##luveun_page_scroll", ImVec2(cw, contentH), false, ImGuiWindowFlags_NoBackground);
+        ImGui::SetCursorScreenPos(panePos);
+        ImGui::BeginChild("##luveun_page_scroll", paneSz, false, ImGuiWindowFlags_NoBackground);
         {
-            const float availW = std::max(200.0f * S, ImGui::GetContentRegionAvail().x - 6.0f * S);
+            // Run touch-drag scroll BEFORE processing child taps so scroll suppresses clicks cleanly!
+            UpdateSmoothTouchScroll(panePos, paneSz, S, cfg.active_page);
+
+            const float availW = std::max(200.0f * S, ImGui::GetContentRegionAvail().x - 10.0f * S);
             const float colGap = 10.0f * S;
             const float halfW  = (availW - colGap) * 0.5f;
 
@@ -2552,33 +3341,30 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
             };
 
             if (cfg.active_page == 0) {
-                // HOME DASHBOARD
                 const ImVec2 hp0 = ImGui::GetCursorScreenPos();
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(accent, 0.45f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "BYTE Stage 2.5 — Pure External Kernel Engine", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "Stage 2.8 — Hardened External Engine", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "CODM PID: %d  |  PLY: %d  BOT: %d  |  VP: %s",
                               ws.codm_pid, ws.total_real, ws.total_bots, ws.has_vp ? "LOCKED" : "WAIT");
-                std::snprintf(st2, sizeof(st2), "Driver: %s  |  Camera Origin: %s",
-                              g_eng.dev_path.c_str(), ws.has_cam_pos ? "VP-SOLVED OK" : "WAIT MATCH");
+                std::snprintf(st2, sizeof(st2), "Driver: %s  |  Swipe anywhere to scroll",
+                              g_eng.dev_path.c_str());
                 DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 38.0f * S), 13.0f * S, WithAlphaU32(accent, op), st1, true);
                 DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 58.0f * S), 12.2f * S, muted, st2, false);
                 ImGui::SetCursorScreenPos(ImVec2(hp0.x, hp1.y + 10.0f * S));
 
-                two_col_toggles("##hm_esp", "Player ESP", "Classic & Ghibli", &cfg.esp_enabled,
+                two_col_toggles("##hm_esp", "Player ESP", "Master switch", &cfg.esp_enabled,
                                 "##hm_rad", "2D Mini Radar", "Draggable circular", &cfg.radar_enabled);
                 two_col_toggles("##hm_skel", "16-Bone Skeleton", "Anti-twitch filter", &cfg.esp_skeleton,
                                 "##hm_bots", "Hide Bots", "Players only", &cfg.hide_bots);
 
-                // Built-in Capture Row: Full-Display Screenshot & Screen Record!
                 const ImVec2 capRow = ImGui::GetCursorScreenPos();
                 const float capH = 46.0f * S;
                 ImGui::SetCursorScreenPos(capRow);
-                if (ImGui::InvisibleButton("##home_shot_btn", ImVec2(halfW, capH))) {
-                    TriggerRootScreenshot();
-                }
+                ImGui::InvisibleButton("##home_shot_btn", ImVec2(halfW, capH));
+                if (IsScrollSafeTap()) TriggerRootScreenshot();
                 DrawStudioRect(cd, capRow, ImVec2(capRow.x + halfW, capRow.y + capH), 13.0f * S,
                                WithAlphaU32(accent, 0.90f * op), border, 1.0f, dark, op, false);
                 const char* shotTxt = "Take Full Screenshot (PNG)";
@@ -2588,9 +3374,8 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
 
                 const ImVec2 recP0(capRow.x + halfW + colGap, capRow.y);
                 ImGui::SetCursorScreenPos(recP0);
-                if (ImGui::InvisibleButton("##home_rec_btn", ImVec2(halfW, capH))) {
-                    ToggleRootScreenRecord();
-                }
+                ImGui::InvisibleButton("##home_rec_btn", ImVec2(halfW, capH));
+                if (IsScrollSafeTap()) ToggleRootScreenRecord();
                 const bool isRec = (g_eng.record_pid.load() > 0);
                 DrawStudioRect(cd, recP0, ImVec2(recP0.x + halfW, recP0.y + capH), 13.0f * S,
                                isRec ? WithAlphaU32(IM_COL32(226, 56, 72, 255), op) : cardBg,
@@ -2599,9 +3384,8 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 const ImVec2 rtSz = CalcFontSz(recTxt, 13.5f * S, true);
                 DrawUiText(cd, ImVec2(recP0.x + (halfW - rtSz.x) * 0.5f, recP0.y + (capH - rtSz.y) * 0.5f),
                            13.5f * S, isRec ? IM_COL32(255, 255, 255, 255) : ink, recTxt, true);
-                ImGui::SetCursorScreenPos(ImVec2(capRow.x, capRow.y + capH + 10.0f * S));
+                ImGui::SetCursorScreenPos(ImVec2(capRow.x, capRow.y + capH + 14.0f * S));
             } else if (cfg.active_page == 1) {
-                // VISUALS / ORIGINAL ESP
                 static const char* kStyles[2] = { "Classic (Original)", "Ghibli (Kitsune)" };
                 DrawStudioSegmentRow("##esp_sty", "ESP Visual Theme", &cfg.esp_style, kStyles, 2, availW, S, cfg);
 
@@ -2615,6 +3399,13 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                                 "##v_cnt", "Counter [PLY|BOT]", "Top capsule", &cfg.esp_count);
                 two_col_toggles("##v_alt", "Off-Screen Darts", "6 closest threats", &cfg.esp_alert,
                                 "##v_bot", "Hide Bots", "Real players only", &cfg.hide_bots);
+                two_col_toggles("##v_fill", "Wallhack Fill+Glow", "Read-Only body fill", &cfg.esp_filled_box,
+                                "##v_skl", "Operator Skills", "BR Class / Ult badge", &cfg.esp_skill);
+                two_col_toggles("##v_lck", "Closest Enemy Lock", "FOV reticle + HUD", &cfg.esp_closest_lock,
+                                "##v_thr", "Threat Warning", "Close/behind alert", &cfg.esp_threat_warn);
+                if (cfg.esp_threat_warn) {
+                    DrawStudioSliderCard("##v_tdst", "Threat Alert Distance", &cfg.threat_dist_m, 10.0f, 60.0f, "%.0f m", availW, S, cfg);
+                }
 
                 static const char* kAnchors[3] = { "Top", "Center", "Bottom" };
                 DrawStudioSegmentRow("##esp_la", "Snapline Anchor", &cfg.esp_line_target, kAnchors, 3, availW, S, cfg);
@@ -2627,8 +3418,31 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                     DrawStudioSliderCard("##esp_fr", "FOV Radius", &cfg.fov_radius, 40.0f, 420.0f, "%.0f px", availW, S, cfg);
                 }
                 DrawStudioSliderCard("##esp_st", "Skeleton Thickness", &cfg.skel_thick, 1.0f, 3.5f, "%.1f px", availW, S, cfg);
+                ImGui::Dummy(ImVec2(1.0f, 16.0f * S));
             } else if (cfg.active_page == 2) {
-                // RADAR
+                const ImVec2 ab0 = ImGui::GetCursorScreenPos();
+                const ImVec2 ab1(ab0.x + availW, ab0.y + 56.0f * S);
+                ImDrawList* cd = ImGui::GetWindowDrawList();
+                DrawStudioRect(cd, ab0, ab1, 13.0f * S, cardBg, WithAlphaU32(accent, 0.50f * op), 1.1f, dark, op, false);
+                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 9.0f * S), 13.5f * S, ink, "Stealth Lazy /dev/uinput Touch Aim (Zero Memory Writes)", true);
+                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 30.0f * S), 11.8f * S, muted, "Virtual touch exists ONLY while ON. Drag the on-screen FIRE ZONE over your shoot button.", false);
+                ImGui::SetCursorScreenPos(ImVec2(ab0.x, ab1.y + 10.0f * S));
+
+                two_col_toggles("##am_en", "Enable Touch Aim", "Lazy uinput inject", &cfg.touch_aim_enabled,
+                                "##am_fz", "Fire Zone Only", "Drag over shoot btn", &cfg.touch_aim_fire_zone_only);
+                two_col_toggles("##am_hm", "Humanize Curve", "Taper + micro-jitter", &cfg.touch_aim_humanize,
+                                "##am_sb", "Skip Bots", "Real players only", &cfg.touch_aim_skip_bots);
+
+                static const char* kBones[3] = { "Head", "Neck", "Chest" };
+                DrawStudioSegmentRow("##am_bn", "Target Aim Bone", &cfg.touch_aim_bone, kBones, 3, availW, S, cfg);
+                DrawStudioSliderCard("##am_fv", "Aim FOV Radius", &cfg.touch_aim_fov, 40.0f, 360.0f, "%.0f px", availW, S, cfg);
+                DrawStudioSliderCard("##am_sm", "Smoothness (Higher = Legit)", &cfg.touch_aim_smooth, 2.0f, 16.0f, "%.1f", availW, S, cfg);
+                DrawStudioSliderCard("##am_md", "Max Aim Distance", &cfg.touch_aim_max_dist, 20.0f, 220.0f, "%.0f m", availW, S, cfg);
+                if (cfg.touch_aim_fire_zone_only) {
+                    DrawStudioSliderCard("##am_fr", "Fire Zone Circle Size", &cfg.fire_zone_r, 45.0f, 160.0f, "%.0f px", availW, S, cfg);
+                }
+                ImGui::Dummy(ImVec2(1.0f, 14.0f * S));
+            } else if (cfg.active_page == 4) {
                 two_col_toggles("##r_en", "Circular 2D Radar", "Drag to move", &cfg.radar_enabled,
                                 "##r_rot", "Rotate With View", "Compass & FOV cone", &cfg.radar_rotate);
                 DrawStudioSliderCard("##r_rng", "Radar Range", &cfg.radar_range, 40.0f, 350.0f, "%.0f m", availW, S, cfg);
@@ -2643,9 +3457,8 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                               ws.has_cam_pos ? "VP-CAMERA" : (ws.has_local_pos ? "LOCAL MESH" : "WAIT"),
                               ws.local_pos.x, ws.local_pos.y, ws.local_pos.z);
                 DrawUiText(cd, ImVec2(rp0.x + 14.0f * S, rp0.y + 16.0f * S), 13.5f * S, ink, rbuf, true);
-                ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp1.y + 8.0f * S));
+                ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp1.y + 14.0f * S));
             } else if (cfg.active_page == 3) {
-                // HITBOX
                 const ImVec2 hb0 = ImGui::GetCursorScreenPos();
                 const ImVec2 hb1(hb0.x + availW, hb0.y + 58.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
@@ -2661,7 +3474,8 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
 
                 const ImVec2 rp = ImGui::GetCursorScreenPos();
                 const float bh = 42.0f * S;
-                if (ImGui::InvisibleButton("##hb_restore_btn", ImVec2(availW, bh))) {
+                ImGui::InvisibleButton("##hb_restore_btn", ImVec2(availW, bh));
+                if (IsScrollSafeTap()) {
                     cfg.hitbox_enabled = false;
                     g_eng.force_restore_hitboxes.store(true);
                     SetToast("Vanilla hitboxes restored");
@@ -2670,15 +3484,15 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 const char* rtxt = "Restore Vanilla Hitboxes Now";
                 const ImVec2 rsz = CalcFontSz(rtxt, 13.5f * S, true);
                 DrawUiText(cd, ImVec2(rp.x + (availW - rsz.x) * 0.5f, rp.y + (bh - rsz.y) * 0.5f), 13.5f * S, ink, rtxt, true);
+                ImGui::Dummy(ImVec2(1.0f, 14.0f * S));
             } else {
-                // SETTINGS & APPEARANCE (8 Studio Themes!)
                 static const char* kThemeNames[THEME_COUNT] = {
                     "Dawn Violet", "Sky Blue", "Night Red", "Amber Gold",
                     "Winter Cyan", "Emerald", "Light White", "Sakura Pink"
                 };
                 const ImVec2 tp0 = ImGui::GetCursorScreenPos();
                 ImDrawList* cd = ImGui::GetWindowDrawList();
-                DrawUiText(cd, ImVec2(tp0.x + 2.0f * S, tp0.y), 14.0f * S, ink, "StudioUI Theme Palette (from jni)", true);
+                DrawUiText(cd, ImVec2(tp0.x + 2.0f * S, tp0.y), 14.0f * S, ink, "StudioUI Theme Palette", true);
                 const float chipW = (availW - 3.0f * 8.0f * S) * 0.25f;
                 const float chipH = 34.0f * S;
                 for (int ti = 0; ti < THEME_COUNT; ++ti) {
@@ -2690,9 +3504,8 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                     char tid[24];
                     std::snprintf(tid, sizeof(tid), "##thm_%d", ti);
                     ImGui::SetCursorScreenPos(b0);
-                    if (ImGui::InvisibleButton(tid, ImVec2(chipW, chipH))) {
-                        cfg.theme_id = ti;
-                    }
+                    ImGui::InvisibleButton(tid, ImVec2(chipW, chipH));
+                    if (IsScrollSafeTap()) cfg.theme_id = ti;
                     const ImU32 tAcc = ThemeAccentCol(ti);
                     const bool isSel = (cfg.theme_id == ti);
                     DrawStudioRect(cd, b0, b1, 10.0f * S, isSel ? WithAlphaU32(tAcc, op) : cardBg,
@@ -2709,30 +3522,66 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 two_col_toggles("##st_sp", "Streamproof (Hide)", "Hide from screencap", &cfg.streamproof,
                                 "##st_td", "Touch Cursor Dot", "Debug tap point", &cfg.show_touch_dot);
 
+                // Pure Read-Only System Stretch Screen (wm size — zero game memory writes!)
+                if (DrawStudioToggleCard("##st_str", "Stretch Screen (wm size)", "Zero memory writes, auto-resets", &cfg.stretch_enabled, availW, S, cfg)) {
+                    ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(tp0.x, ImGui::GetCursorScreenPos().y + 6.0f * S));
+                static const char* kStretchPresets[3] = { "16:10 Wide", "4:3 Stretched", "iPad 4:3" };
+                if (DrawStudioSegmentRow("##st_spr", "Stretch Aspect Preset", &cfg.stretch_preset, kStretchPresets, 3, availW, S, cfg)) {
+                    if (cfg.stretch_enabled) ApplyStretchScreenState(true, cfg.stretch_preset);
+                }
+
                 static const char* kRots[5] = { "Auto", "0°", "90°", "180°", "270°" };
                 int ridx = cfg.touch_rot_override + 1;
                 if (DrawStudioSegmentRow("##st_rot", "Touch Rotation Override", &ridx, kRots, 5, availW, S, cfg)) {
                     cfg.touch_rot_override = ridx - 1;
                 }
 
-                // Exit Overlay Cleanly Button
-                const ImVec2 ep = ImGui::GetCursorScreenPos();
+                // Reset All Features OFF + Exit Buttons
+                const ImVec2 actRow = ImGui::GetCursorScreenPos();
                 const float eh = 44.0f * S;
-                if (ImGui::InvisibleButton("##st_exit_btn", ImVec2(availW, eh))) {
+                ImGui::SetCursorScreenPos(actRow);
+                ImGui::InvisibleButton("##st_reset_btn", ImVec2(halfW, eh));
+                if (IsScrollSafeTap()) {
+                    const int keepTheme = cfg.theme_id;
+                    const float keepAlpha = cfg.ui_alpha;
+                    const int keepRot = cfg.touch_rot_override;
+                    cfg = OverlayConfig{};
+                    cfg.menu_open = true;
+                    cfg.active_page = 5;
+                    ApplyStretchScreenState(false, 0);
+                    cfg.theme_id = keepTheme;
+                    cfg.ui_alpha = keepAlpha;
+                    cfg.touch_rot_override = keepRot;
+                    g_eng.force_restore_hitboxes.store(true);
+                    SetToast("All features turned OFF");
+                }
+                DrawStudioRect(cd, actRow, ImVec2(actRow.x + halfW, actRow.y + eh), 12.0f * S, cardBg, border, 1.0f, dark, op, false);
+                const char* rstTxt = "Turn All Features OFF";
+                const ImVec2 rstSz = CalcFontSz(rstTxt, 13.5f * S, true);
+                DrawUiText(cd, ImVec2(actRow.x + (halfW - rstSz.x) * 0.5f, actRow.y + (eh - rstSz.y) * 0.5f),
+                           13.5f * S, ink, rstTxt, true);
+
+                const ImVec2 ex0(actRow.x + halfW + colGap, actRow.y);
+                ImGui::SetCursorScreenPos(ex0);
+                ImGui::InvisibleButton("##st_exit_btn", ImVec2(halfW, eh));
+                if (IsScrollSafeTap()) {
                     g_eng.exit_requested.store(true);
                     g_eng.running.store(false);
                 }
-                DrawStudioRect(cd, ep, ImVec2(ep.x + availW, ep.y + eh), 12.0f * S,
+                DrawStudioRect(cd, ex0, ImVec2(ex0.x + halfW, ex0.y + eh), 12.0f * S,
                                WithAlphaU32(IM_COL32(214, 46, 62, 255), op), 0, 0.0f, dark, op, false);
                 const char* etxt = "Exit Overlay Cleanly";
-                const ImVec2 esz = CalcFontSz(etxt, 14.0f * S, true);
-                DrawUiText(cd, ImVec2(ep.x + (availW - esz.x) * 0.5f, ep.y + (eh - esz.y) * 0.5f),
-                           14.0f * S, IM_COL32(255, 255, 255, 255), etxt, true);
+                const ImVec2 esz = CalcFontSz(etxt, 13.5f * S, true);
+                DrawUiText(cd, ImVec2(ex0.x + (halfW - esz.x) * 0.5f, ex0.y + (eh - esz.y) * 0.5f),
+                           13.5f * S, IM_COL32(255, 255, 255, 255), etxt, true);
+                ImGui::SetCursorScreenPos(ImVec2(actRow.x, actRow.y + eh + 16.0f * S));
             }
         }
         ImGui::EndChild();
 
-        // Bottom-Right Resize Grip (exact ApplicationUI.h L3640-3648!)
+        // Bottom-Right Resize Grip
         const ImVec2 gripPos(end.x - 24.0f * S, end.y - 24.0f * S);
         ImGui::SetCursorScreenPos(gripPos);
         ImGui::InvisibleButton("##luveun_resize_grip", ImVec2(24.0f * S, 24.0f * S));
@@ -2740,7 +3589,6 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
             s_winSize.x += ImGui::GetIO().MouseDelta.x;
             s_winSize.y += ImGui::GetIO().MouseDelta.y;
         }
-        // Subtle diagonal grip ticks
         d->AddLine(ImVec2(end.x - 14.0f * S, end.y - 6.0f * S), ImVec2(end.x - 6.0f * S, end.y - 14.0f * S), muted, 1.5f * S);
         d->AddLine(ImVec2(end.x - 9.0f * S,  end.y - 6.0f * S), ImVec2(end.x - 6.0f * S, end.y - 9.0f * S),  muted, 1.5f * S);
     }
@@ -2756,6 +3604,39 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
     }
 
     const float S = std::clamp(std::min(sw, sh) / 700.0f, 0.72f, 1.42f);
+
+    // Draggable Fire-Button Trigger Zone for Touch Aim
+    if (cfg.touch_aim_enabled && cfg.touch_aim_fire_zone_only) {
+        const float r = std::clamp(cfg.fire_zone_r, 45.0f, 160.0f);
+        const float cx = std::clamp(cfg.fire_zone_x * sw, r + 4.0f, std::max(r + 4.0f, sw - r - 4.0f));
+        const float cy = std::clamp(cfg.fire_zone_y * sh, r + 4.0f, std::max(r + 4.0f, sh - r - 4.0f));
+        if (cfg.menu_open) {
+            ImGui::SetNextWindowPos(ImVec2(cx - r, cy - r), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(r * 2.0f, r * 2.0f), ImGuiCond_Always);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+            if (ImGui::Begin("##aim_fire_zone_drag", nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground)) {
+                ImGui::SetCursorScreenPos(ImVec2(cx - r, cy - r));
+                ImGui::InvisibleButton("##fire_zone_hit", ImVec2(r * 2.0f, r * 2.0f));
+                if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 3.0f)) {
+                    cfg.fire_zone_x = std::clamp((cx + ImGui::GetIO().MouseDelta.x) / std::max(1.0f, sw), 0.05f, 0.95f);
+                    cfg.fire_zone_y = std::clamp((cy + ImGui::GetIO().MouseDelta.y) / std::max(1.0f, sh), 0.05f, 0.95f);
+                }
+                ImDrawList* fdl = ImGui::GetWindowDrawList();
+                const ImU32 acc = ThemeAccentCol(cfg.theme_id);
+                fdl->AddCircleFilled(ImVec2(cx, cy), r, WithAlphaU32(acc, 0.16f), 32);
+                fdl->AddCircle(ImVec2(cx, cy), r, WithAlphaU32(acc, 0.90f), 32, 2.0f);
+                const ImVec2 tsz = CalcFontSz("FIRE ZONE", 13.0f * S, true);
+                DrawUiText(fdl, ImVec2(cx - tsz.x * 0.5f, cy - tsz.y * 0.5f), 13.0f * S, IM_COL32(255, 255, 255, 240), "FIRE ZONE", true);
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+        } else {
+            ImGui::GetBackgroundDrawList()->AddCircle(ImVec2(cx, cy), r, WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.28f), 28, 1.2f);
+        }
+    }
 
     RenderOriginalRadar2D(ws, cfg, sw, sh);
     RenderStudioControlCenter(ws, cfg, sw, sh, S);
@@ -2777,9 +3658,10 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
 }
 
 // =========================================================================
-// EGL + GLES3 Render Thread (Real DeltaTime + Queued Multi-Touch + StudioFonts)
+// EGL + GLES3 Render Thread
 // =========================================================================
 static void RenderThreadMain() {
+    prctl(PR_SET_NAME, "RenderThread", 0, 0, 0);
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, nullptr, nullptr)) {
         g_eng.running.store(false);
@@ -2839,7 +3721,6 @@ static void RenderThreadMain() {
     io.IniFilename = nullptr;
     io.MouseDragThreshold = 4.0f;
 
-    // Load exact embedded StudioUI Regular + Heading TTF fonts from jni.zip!
     ImFontConfig fcfg;
     fcfg.FontDataOwnedByAtlas = false;
     fcfg.OversampleH = 2;
@@ -2854,8 +3735,8 @@ static void RenderThreadMain() {
     if (!g_eng.title_font) g_eng.title_font = g_eng.body_font;
     io.FontDefault = g_eng.body_font;
 
-    ImGui::GetStyle().ScrollbarSize = 8.0f;
-    ImGui::GetStyle().ScrollbarRounding = 4.0f;
+    ImGui::GetStyle().ScrollbarSize = 12.0f;
+    ImGui::GetStyle().ScrollbarRounding = 6.0f;
     ImGui_ImplOpenGL3_Init("#version 300 es");
 
     auto prev_tp = std::chrono::steady_clock::now();
@@ -2882,7 +3763,6 @@ static void RenderThreadMain() {
         const int h = g_eng.screen_h.load(std::memory_order_relaxed);
         io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
 
-        // Drain queued multi-touch events in strict order (pos BEFORE button state)
         {
             std::vector<TouchEvent> events;
             {
@@ -2917,10 +3797,34 @@ static void RenderThreadMain() {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+        if (g_eng.shot_requested.exchange(false, std::memory_order_acq_rel)) {
+            const bool include_ov = !cfg.streamproof;
+            std::vector<uint8_t> flipped;
+            if (include_ov && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+                const size_t row_bytes = static_cast<size_t>(w) * 4u;
+                std::vector<uint8_t> raw(row_bytes * static_cast<size_t>(h));
+                glFinish();
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+                flipped.resize(raw.size());
+                for (int row = 0; row < h; ++row) {
+                    std::memcpy(flipped.data() + static_cast<size_t>(row) * row_bytes,
+                                raw.data() + static_cast<size_t>(h - 1 - row) * row_bytes,
+                                row_bytes);
+                }
+            }
+            std::lock_guard<std::mutex> lk(g_eng.shot_mtx);
+            g_eng.shot_w = w;
+            g_eng.shot_h = h;
+            g_eng.shot_include_overlay = include_ov;
+            g_eng.shot_rgba.swap(flipped);
+            g_eng.shot_ready = true;
+        }
+
         eglSwapBuffers(dpy, egl_surf);
     }
 
-    // Stop active recording if still running
     const pid_t rec = g_eng.record_pid.exchange(-1);
     if (rec > 0) {
         kill(rec, SIGINT);
@@ -2979,6 +3883,7 @@ JNIEXPORT jint JNICALL Java_ByteOverlayHost_nativeStart(
     g_eng.running.store(true);
     g_eng.touch_thread = std::thread(TouchThreadMain);
     g_eng.reader_thread = std::thread(ReaderThreadMain);
+    g_eng.aim_thread = std::thread(AimThreadMain);
     g_eng.render_thread = std::thread(RenderThreadMain);
     return 0;
 }
@@ -2998,9 +3903,13 @@ JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeSwapSurface(
 
 JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeStop(JNIEnv*, jclass) {
     g_eng.running.store(false);
+    if (g_eng.aim_thread.joinable()) g_eng.aim_thread.join();
     if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
     if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
     if (g_eng.touch_thread.joinable()) g_eng.touch_thread.join();
+    if (g_eng.stretch_applied.exchange(false)) {
+        std::system("wm size reset >/dev/null 2>&1");
+    }
 }
 
 JNIEXPORT jboolean JNICALL Java_ByteOverlayHost_nativeIsRunning(JNIEnv*, jclass) {
@@ -3009,6 +3918,44 @@ JNIEXPORT jboolean JNICALL Java_ByteOverlayHost_nativeIsRunning(JNIEnv*, jclass)
 
 JNIEXPORT jboolean JNICALL Java_ByteOverlayHost_nativeIsStreamproof(JNIEnv*, jclass) {
     return g_eng.streamproof_flag.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_ByteOverlayHost_nativeTakeOverlayFrame(
+    JNIEnv* env, jclass, jintArray jmeta) {
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    bool include_ov = true;
+    {
+        std::lock_guard<std::mutex> lk(g_eng.shot_mtx);
+        if (!g_eng.shot_ready) return nullptr;
+        g_eng.shot_ready = false;
+        w = g_eng.shot_w;
+        h = g_eng.shot_h;
+        include_ov = g_eng.shot_include_overlay;
+        rgba.swap(g_eng.shot_rgba);
+    }
+
+    if (jmeta && env->GetArrayLength(jmeta) >= 3) {
+        jint meta[3] = { w, h, include_ov ? 1 : 0 };
+        env->SetIntArrayRegion(jmeta, 0, 3, meta);
+    }
+
+    const jsize len = static_cast<jsize>(rgba.size());
+    jbyteArray out = env->NewByteArray(len);
+    if (out && len > 0) {
+        env->SetByteArrayRegion(out, 0, len, reinterpret_cast<const jbyte*>(rgba.data()));
+    }
+    return out;
+}
+
+JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeNotifyToast(
+    JNIEnv* env, jclass, jstring jmsg) {
+    if (!jmsg) return;
+    const char* cmsg = env->GetStringUTFChars(jmsg, nullptr);
+    if (cmsg) {
+        SetToast(cmsg, 3000);
+        env->ReleaseStringUTFChars(jmsg, cmsg);
+    }
 }
 
 } // extern "C"
