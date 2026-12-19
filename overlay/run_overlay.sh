@@ -25,5 +25,5 @@ chmod 444 "${TMP_DIR}/byte_overlay.dex"
 chcon u:object_r:system_file:s0 "${TMP_DIR}/libbyte_overlay.so" 2>/dev/null
 chcon u:object_r:shell_data_file:s0 "${TMP_DIR}/byte_overlay.dex" 2>/dev/null
 
-echo "[*] Launching BYTE Stage 2.1 SurfaceControl Overlay (/dev/${DEV_NAME})..."
+echo "[*] Launching BYTE Stage 2.2 SurfaceControl Overlay (/dev/${DEV_NAME})..."
 exec env CLASSPATH="${TMP_DIR}/byte_overlay.dex" app_process64 "${TMP_DIR}" ByteOverlayHost "/dev/${DEV_NAME}" "${TMP_DIR}/libbyte_overlay.so"

@@ -9,7 +9,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
- * BYTE Stage 2.1 — Direct SurfaceControl Overlay Host (Zero WindowManager).
+ * BYTE Stage 2.2 — Direct SurfaceControl Overlay Host (Zero WindowManager).
  * Bypasses Android 14 QPR3 / Android 15+ IWindowManager.openSession() Unknown pid restriction
  * by creating a top-most translucent SurfaceControl directly in SurfaceFlinger.
  */
@@ -130,7 +130,12 @@ public final class ByteOverlayHost {
 
         SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
         tx.setLayer(sc, Integer.MAX_VALUE);
-        tx.setPosition(sc, 0.0f, 0.0f);
+        try {
+            Method mPos = SurfaceControl.Transaction.class.getDeclaredMethod(
+                "setPosition", SurfaceControl.class, float.class, float.class);
+            mPos.setAccessible(true);
+            mPos.invoke(tx, sc, 0.0f, 0.0f);
+        } catch (Throwable ignored) {}
         tx.setAlpha(sc, 1.0f);
 
         // Bind to primary display layerStack & mark trusted overlay if methods exist
@@ -148,8 +153,9 @@ public final class ByteOverlayHost {
             mTrusted.invoke(tx, sc, true);
         } catch (Throwable ignored) {}
 
-        tx.show(sc);
+        tx.setVisibility(sc, true);
         tx.apply();
+        tx.close();
         return sc;
     }
 
@@ -160,8 +166,9 @@ public final class ByteOverlayHost {
         if (sc != null) {
             try {
                 SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-                tx.remove(sc);
+                tx.reparent(sc, null);
                 tx.apply();
+                tx.close();
             } catch (Throwable ignored) {}
             try { sc.release(); } catch (Throwable ignored) {}
         }
@@ -171,7 +178,7 @@ public final class ByteOverlayHost {
         final String devPath = (args.length > 0) ? args[0] : "/dev/diag_ipc0";
         final String libPath = (args.length > 1) ? args[1] : "/data/local/tmp/libbyte_overlay.so";
 
-        System.out.println("[HOST] BYTE Stage 2.1 SurfaceControl Host starting (pid=" + Process.myPid() + ")");
+        System.out.println("[HOST] BYTE Stage 2.2 SurfaceControl Host starting (pid=" + Process.myPid() + ")");
         System.load(libPath);
         System.out.println("[HOST] Loaded native library: " + libPath);
 

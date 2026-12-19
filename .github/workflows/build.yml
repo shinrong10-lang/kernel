@@ -1,4 +1,4 @@
-name: Build BYTE GKI 6.1 Kernel Mod + Stage 2.1 SurfaceControl Overlay
+name: GKI 6.1 Module & Overlay Pipeline (v3.7)
 
 on:
   workflow_dispatch:
@@ -99,5 +99,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_overlay-arm64-stage2_1
+          name: byte_overlay-arm64-stage2_2
           path: out_stage2/

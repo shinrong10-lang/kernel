@@ -1,4 +1,4 @@
-// BYTE Stage 2.1 — Direct SurfaceControl External Luveun Overlay Engine
+// BYTE Stage 2.2 — Direct SurfaceControl External Luveun Overlay Engine
 // Hardware-verified on Redmi Turbo 3 (Snapdragon 8s Gen 3, GKI 6.1 kcfi=1, byte_mem.ko v3.2)
 
 #include <EGL/egl.h>
@@ -171,6 +171,11 @@ static inline bool TestBit(const uint8_t* bits, int bit) {
     return (bits[bit / 8] & (1u << (bit % 8))) != 0;
 }
 
+template <typename T>
+static inline bool WriteVal(const byte_mem::Client& cli, uint64_t addr, const T& val) {
+    return cli.WriteRaw(addr, &val, static_cast<uint32_t>(sizeof(T)));
+}
+
 static bool IsPlausibleWorldCoord(const byte_mem::Vec3& v) {
     if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
     const float mag2 = v.x * v.x + v.y * v.y + v.z * v.z;
@@ -304,17 +309,17 @@ static void RestoreAllHitboxes(byte_mem::Client& cli) {
     for (const auto& kv : g_eng.orig_colliders) {
         const uint64_t ac = kv.first;
         const OrigCollider& oc = kv.second;
-        cli.Write<float>(ac + codm::kColliderBoxX, oc.x);
-        cli.Write<float>(ac + codm::kColliderBoxY, oc.y);
-        cli.Write<float>(ac + codm::kColliderBoxZ, oc.z);
+        WriteVal(cli, ac + codm::kColliderBoxX, oc.x);
+        WriteVal(cli, ac + codm::kColliderBoxY, oc.y);
+        WriteVal(cli, ac + codm::kColliderBoxZ, oc.z);
     }
     for (const auto& kv : g_eng.orig_bounds) {
         const uint64_t pawn = kv.first;
         const OrigPawnBounds& ob = kv.second;
-        cli.Write<float>(pawn + codm::kPawnMeleeRadius, ob.melee_r);
-        cli.Write<float>(pawn + codm::kPawnBoundsX, ob.bx);
-        cli.Write<float>(pawn + codm::kPawnBoundsY, ob.by);
-        cli.Write<float>(pawn + codm::kPawnBoundsZ, ob.bz);
+        WriteVal(cli, pawn + codm::kPawnMeleeRadius, ob.melee_r);
+        WriteVal(cli, pawn + codm::kPawnBoundsX, ob.bx);
+        WriteVal(cli, pawn + codm::kPawnBoundsY, ob.by);
+        WriteVal(cli, pawn + codm::kPawnBoundsZ, ob.bz);
     }
     g_eng.orig_colliders.clear();
     g_eng.orig_bounds.clear();
@@ -338,10 +343,10 @@ static void ApplyHitboxesForPawn(byte_mem::Client& cli, uint64_t pawn,
     }
     if (it_b != g_eng.orig_bounds.end()) {
         const float max_s = std::max(head_scale, body_scale);
-        cli.Write<float>(pawn + codm::kPawnMeleeRadius, it_b->second.melee_r * max_s);
-        cli.Write<float>(pawn + codm::kPawnBoundsX, it_b->second.bx * body_scale);
-        cli.Write<float>(pawn + codm::kPawnBoundsY, it_b->second.by * max_s);
-        cli.Write<float>(pawn + codm::kPawnBoundsZ, it_b->second.bz * body_scale);
+        WriteVal(cli, pawn + codm::kPawnMeleeRadius, it_b->second.melee_r * max_s);
+        WriteVal(cli, pawn + codm::kPawnBoundsX, it_b->second.bx * body_scale);
+        WriteVal(cli, pawn + codm::kPawnBoundsY, it_b->second.by * max_s);
+        WriteVal(cli, pawn + codm::kPawnBoundsZ, it_b->second.bz * body_scale);
         g_eng.hitbox_applied_any = true;
     }
 
@@ -379,9 +384,9 @@ static void ApplyHitboxesForPawn(byte_mem::Client& cli, uint64_t pawn,
         }
         const bool is_head = (it_c->second.hit_group == 1 || it_c->second.hit_group == 2);
         const float s = is_head ? head_scale : body_scale;
-        cli.Write<float>(ac + codm::kColliderBoxX, it_c->second.x * s);
-        cli.Write<float>(ac + codm::kColliderBoxY, it_c->second.y * s);
-        cli.Write<float>(ac + codm::kColliderBoxZ, it_c->second.z * s);
+        WriteVal(cli, ac + codm::kColliderBoxX, it_c->second.x * s);
+        WriteVal(cli, ac + codm::kColliderBoxY, it_c->second.y * s);
+        WriteVal(cli, ac + codm::kColliderBoxZ, it_c->second.z * s);
         g_eng.hitbox_applied_any = true;
     }
 }
@@ -925,7 +930,7 @@ static void RenderLuveunUi(const WorldSnapshot& ws) {
     if (cfg.menu_open) {
         ImGui::SetNextWindowPos(ImVec2(170.0f, 90.0f), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize(ImVec2(560.0f, 440.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("BYTE STAGE 2.1 — EXTERNAL LUVEUN", &cfg.menu_open,
+        if (ImGui::Begin("BYTE STAGE 2.2 — EXTERNAL LUVEUN", &cfg.menu_open,
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
             if (ImGui::BeginTabBar("byte_tabs")) {
                 if (ImGui::BeginTabItem("ESP")) {
