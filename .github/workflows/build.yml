@@ -1,4 +1,4 @@
-name: GKI 6.1 Module & Overlay Pipeline (v4.6)
+name: GKI 6.1 Module & Overlay Pipeline (v4.7)
 
 on:
   workflow_dispatch:
@@ -112,5 +112,5 @@ jobs:
           ls -lh out_ab_probe/
       - uses: actions/upload-artifact@v4
         with:
-          name: ab_probe-arm64-v1_0
+          name: ab_probe-arm64-v1_1
           path: out_ab_probe/

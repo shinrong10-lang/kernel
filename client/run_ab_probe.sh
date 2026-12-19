@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# BYTE Engineering — Arena Breakout Global Read-Only Recon Runner
+# BYTE Engineering — Arena Breakout Global Read-Only Recon Runner v1.1
 # Usage: sh /data/local/tmp/run_ab_probe.sh [diag_ipc0] [com.proximabeta.mf.uamo]
 
 DEV_NAME="${1:-diag_ipc0}"
@@ -28,7 +28,7 @@ fi
 chown 0:0 "$BIN" 2>/dev/null || true
 chmod 755 "$BIN" 2>/dev/null || true
 
-echo "[BYTE] Running strictly Read-Only Arena Breakout probe via /dev/$DEV_NAME..."
+echo "[BYTE] Running strictly Read-Only Arena Breakout probe v1.1 via /dev/$DEV_NAME..."
 "$BIN" --dev "/dev/$DEV_NAME" --pkg "$PKG" --out "$OUT"
 RC=$?
 

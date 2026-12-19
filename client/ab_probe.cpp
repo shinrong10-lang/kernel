@@ -145,9 +145,63 @@ static std::vector<MapSegment> ReadProcMaps(int32_t pid) {
 
 static bool IsAnonBssPath(const std::string& p) {
     if (p.empty()) return true;
-    if (p.find("[anon:.bss") == 0) return true;
     if (p == "[anon]") return true;
+    if (p.find("[anon:.bss") == 0) return true;
+    if (p.find("[anon:") == 0) {
+        if (p.find("dalvik") != std::string::npos) return false;
+        if (p.find("stack") != std::string::npos) return false;
+        if (p.find("scudo") != std::string::npos) return false;
+        if (p.find("malloc") != std::string::npos) return false;
+        return true;
+    }
     return false;
+}
+
+static bool RangeCoveredBySegments(const std::vector<MapSegment>& segs, uint64_t start, uint64_t end) {
+    for (const auto& s : segs) {
+        if (s.start <= start && s.end >= end) return true;
+    }
+    return false;
+}
+
+static void AttachElfPtLoadBss(uint64_t mod_base,
+                               const std::vector<Elf64_Phdr>& phdrs,
+                               uint32_t page_size,
+                               ModuleCluster& mc,
+                               DualLog* log = nullptr) {
+    const uint64_t pg = (page_size >= 4096U) ? static_cast<uint64_t>(page_size) : 4096ULL;
+    const uint64_t mask = pg - 1ULL;
+
+    for (size_t i = 0; i < phdrs.size(); ++i) {
+        const auto& ph = phdrs[i];
+        if (ph.p_type != PT_LOAD) continue;
+        if (ph.p_memsz <= ph.p_filesz) continue;
+
+        const uint64_t file_tail_va = (mod_base + ph.p_vaddr + ph.p_filesz + mask) & ~mask;
+        const uint64_t mem_end_va   = (mod_base + ph.p_vaddr + ph.p_memsz  + mask) & ~mask;
+        if (mem_end_va <= file_tail_va) continue;
+        if ((mem_end_va - file_tail_va) > (128ULL * 1024ULL * 1024ULL)) continue;
+
+        if (!RangeCoveredBySegments(mc.writable_segs, file_tail_va, mem_end_va)) {
+            MapSegment bss_seg{};
+            bss_seg.start    = file_tail_va;
+            bss_seg.end      = mem_end_va;
+            bss_seg.file_off = 0;
+            bss_seg.perms    = "rw-p";
+            bss_seg.path     = "[elf:PT_LOAD.bss]";
+            mc.writable_segs.push_back(bss_seg);
+            if (mem_end_va > mc.bss_end) mc.bss_end = mem_end_va;
+            if (log) {
+                log->Printf("  [ELF .bss ATTACHED] PT_LOAD[%zu]: 0x%016llx - 0x%016llx (RVA 0x%08llx..0x%08llx, %.2f MB)\n",
+                            i,
+                            static_cast<unsigned long long>(file_tail_va),
+                            static_cast<unsigned long long>(mem_end_va),
+                            static_cast<unsigned long long>(file_tail_va - mod_base),
+                            static_cast<unsigned long long>(mem_end_va - mod_base),
+                            static_cast<double>(mem_end_va - file_tail_va) / 1048576.0);
+            }
+        }
+    }
 }
 
 static bool ResolveRealModuleCluster(const std::vector<MapSegment>& all_maps,
@@ -410,11 +464,11 @@ static std::vector<FNamePoolCandidate> ScanFNamePool(
 
     for (const auto& reg : regions) {
         if (reg.size < 0x100) continue;
-        // Scan 8-byte aligned slots for { CurrentBlock (u32), CurrentByteCursor (u32), Blocks[0..N] }
-        for (size_t off = 0; off + 0x40 <= reg.size; off += 8) {
+        // Scan 4-byte aligned slots for { CurrentBlock (u32), CurrentByteCursor (u32), [pad], Blocks[0..N] }
+        for (size_t off = 0; off + 0x40 <= reg.size; off += 4) {
             const uint32_t page = static_cast<uint32_t>(off / reg.page_size);
             if (!reg.page_valid[page]) {
-                off = (static_cast<size_t>(page + 1) * reg.page_size) - 8;
+                off = (static_cast<size_t>(page + 1) * reg.page_size) - 4;
                 continue;
             }
 
@@ -423,14 +477,18 @@ static std::vector<FNamePoolCandidate> ScanFNamePool(
             std::memcpy(&cur_block, reg.data.data() + off, 4);
             std::memcpy(&cur_cursor, reg.data.data() + off + 4, 4);
 
-            // Plausible UE4 FNameEntryAllocator bounds (Shooting Range usually has 30..800 blocks)
-            if (cur_block < 2U || cur_block > 4096U) continue;
-            if (cur_cursor == 0U || cur_cursor > 0x40000U) continue;
+            // Plausible UE4 FNameEntryAllocator bounds (Shooting Range usually has 20..2000 blocks)
+            if (cur_block < 2U || cur_block > 8192U) continue;
+            if (cur_cursor == 0U || cur_cursor > 0x80000U) continue;
+
+            // Blocks[0] is 8-byte aligned: usually at off+8 (if off is 8B-aligned) or off+12 (if off is +4 mod 8)
+            const size_t blk_delta = ((off & 7U) == 0U) ? 8U : 12U;
+            if (off + blk_delta + 24U > reg.size) continue;
 
             uint64_t b0 = 0, b1 = 0, b2 = 0;
-            std::memcpy(&b0, reg.data.data() + off + 8, 8);
-            std::memcpy(&b1, reg.data.data() + off + 16, 8);
-            std::memcpy(&b2, reg.data.data() + off + 24, 8);
+            std::memcpy(&b0, reg.data.data() + off + blk_delta + 0,  8);
+            std::memcpy(&b1, reg.data.data() + off + blk_delta + 8,  8);
+            std::memcpy(&b2, reg.data.data() + off + blk_delta + 16, 8);
 
             if (!IsLikelyHeapPtr(b0, ue4_base, ue4_end)) continue;
             if (!IsLikelyHeapPtr(b1, ue4_base, ue4_end)) continue;
@@ -438,7 +496,7 @@ static std::vector<FNamePoolCandidate> ScanFNamePool(
             if (b0 == b1 || b1 == b2) continue;
 
             // Check that slot right after CurrentBlock is NULL (if within region)
-            const size_t after_off = off + 8U + static_cast<size_t>(cur_block + 1U) * 8U;
+            const size_t after_off = off + blk_delta + static_cast<size_t>(cur_block + 1U) * 8U;
             if (after_off + 8U <= reg.size) {
                 uint64_t after_ptr = 0;
                 std::memcpy(&after_ptr, reg.data.data() + after_off, 8);
@@ -451,7 +509,7 @@ static std::vector<FNamePoolCandidate> ScanFNamePool(
 
             FNamePoolCandidate cand{};
             cand.cur_block_va   = reg.start + off;
-            cand.blocks_va      = reg.start + off + 8ULL;
+            cand.blocks_va      = reg.start + off + blk_delta;
             cand.blocks_rva     = cand.blocks_va - ue4_base;
             cand.current_block  = cur_block;
             cand.current_cursor = cur_cursor;
@@ -657,29 +715,43 @@ static std::vector<GUObjectArrayCandidate> ScanGUObjectArray(
                 continue;
             }
 
-            uint64_t objects_ptr = 0, prealloc_ptr = 0;
-            int32_t max_el = 0, num_el = 0, max_ch = 0, num_ch = 0;
-            std::memcpy(&objects_ptr,  reg.data.data() + off + 0,  8);
-            std::memcpy(&prealloc_ptr, reg.data.data() + off + 8,  8);
-            std::memcpy(&max_el,       reg.data.data() + off + 16, 4);
-            std::memcpy(&num_el,       reg.data.data() + off + 20, 4);
-            std::memcpy(&max_ch,       reg.data.data() + off + 24, 4);
-            std::memcpy(&num_ch,       reg.data.data() + off + 28, 4);
-
+            uint64_t objects_ptr = 0;
+            std::memcpy(&objects_ptr, reg.data.data() + off, 8);
             if (!IsLikelyHeapPtr(objects_ptr, ue4_base, ue4_end)) continue;
-            if (prealloc_ptr != 0ULL && !IsLikelyHeapPtr(prealloc_ptr, ue4_base, ue4_end)) continue;
-            if (max_el < 65536 || max_el > 10000000) continue;
-            if (num_el < 10000 || num_el > max_el) continue;
-            if (max_ch < 2 || max_ch > 1024) continue;
-            if (num_ch < 1 || num_ch > max_ch) continue;
 
+            // Support Variant A (Objects + PreAllocatedObjects + 4x i32) and Variant B (Objects + 4x i32)
+            uint64_t prealloc_ptr = 0;
+            int32_t max_el = 0, num_el = 0, max_ch = 0, num_ch = 0;
             uint32_t detected_chunk_sz = 0;
-            for (uint32_t csz : {65536U, 16384U, 32768U}) {
-                const int32_t exp_max_ch = static_cast<int32_t>((static_cast<uint64_t>(max_el) + csz - 1U) / csz);
-                const int32_t exp_num_ch = static_cast<int32_t>((static_cast<uint64_t>(num_el) + csz - 1U) / csz);
-                if (std::abs(max_ch - exp_max_ch) <= 1 && std::abs(num_ch - exp_num_ch) <= 1) {
-                    detected_chunk_sz = csz;
-                    break;
+
+            for (int variant = 0; variant < 2 && detected_chunk_sz == 0; ++variant) {
+                const size_t i32_off = (variant == 0) ? 16U : 8U;
+                if (off + i32_off + 16U > reg.size) continue;
+                uint64_t pa = 0;
+                if (variant == 0) {
+                    std::memcpy(&pa, reg.data.data() + off + 8, 8);
+                    if (pa != 0ULL && !IsLikelyHeapPtr(pa, ue4_base, ue4_end)) continue;
+                }
+                int32_t me = 0, ne = 0, mc = 0, nc = 0;
+                std::memcpy(&me, reg.data.data() + off + i32_off + 0,  4);
+                std::memcpy(&ne, reg.data.data() + off + i32_off + 4,  4);
+                std::memcpy(&mc, reg.data.data() + off + i32_off + 8,  4);
+                std::memcpy(&nc, reg.data.data() + off + i32_off + 12, 4);
+
+                if (me < 16384 || me > 10000000) continue;
+                if (ne < 4096 || ne > me) continue;
+                if (mc < 1 || mc > 2048) continue;
+                if (nc < 1 || nc > mc) continue;
+
+                for (uint32_t csz : {65536U, 16384U, 32768U, 131072U}) {
+                    const int32_t exp_mc = static_cast<int32_t>((static_cast<uint64_t>(me) + csz - 1U) / csz);
+                    const int32_t exp_nc = static_cast<int32_t>((static_cast<uint64_t>(ne) + csz - 1U) / csz);
+                    if (std::abs(mc - exp_mc) <= 1 && std::abs(nc - exp_nc) <= 1) {
+                        prealloc_ptr = pa;
+                        max_el = me; num_el = ne; max_ch = mc; num_ch = nc;
+                        detected_chunk_sz = csz;
+                        break;
+                    }
                 }
             }
             if (detected_chunk_sz == 0) continue;
@@ -1021,6 +1093,11 @@ static std::vector<GWorldCandidate> ScanGWorld(
             }
         }
 
+        if (cand.class_name == "GameEngine" || cand.class_name == "GameViewportClient" ||
+            cand.class_name == "World" || cand.class_name == "WorldProxy") {
+            if (cand.score < 120) cand.score = 125;
+        }
+
         if (cand.score >= 120) {
             results.push_back(cand);
         }
@@ -1243,6 +1320,37 @@ static void InspectWorldActors(DualLog& log,
     }
 }
 
+static void DumpUWorldPointers(DualLog& log,
+                               const byte_mem::Client& cli,
+                               FNameResolver& names,
+                               uint64_t world_ptr,
+                               uint64_t ue4_base,
+                               uint64_t ue4_file_end,
+                               uint64_t ue4_total_end) {
+    if (!names.IsReady() || world_ptr == 0ULL) return;
+    uint8_t wbuf[0x280] = {};
+    if (!cli.ReadRaw(world_ptr, wbuf, sizeof(wbuf))) return;
+
+    log.Printf("  [UWorld Embedded UObject Pointers (+0x028..+0x278)]\n");
+    int printed = 0;
+    for (uint32_t off = 0x28U; off + 8U <= sizeof(wbuf) && printed < 24; off += 8U) {
+        uint64_t p = 0;
+        std::memcpy(&p, wbuf + off, 8);
+        if (!IsLikelyHeapPtr(p, ue4_base, ue4_total_end)) continue;
+        p = byte_mem::Client::UntagUserPtr(p);
+        uint64_t vtbl = 0;
+        if (!cli.Read<uint64_t>(p, vtbl) || !IsLikelyUe4Ptr(vtbl, ue4_base, ue4_file_end)) continue;
+        std::string nm, cls;
+        TryResolveUObjectName(cli, names, p, nm, cls);
+        if (!cls.empty() || !nm.empty()) {
+            log.Printf("    UWorld+0x%03X -> 0x%016llx  Class='%s'  Name='%s'\n",
+                       off, static_cast<unsigned long long>(p), cls.c_str(), nm.c_str());
+            printed++;
+        }
+    }
+}
+
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1270,7 +1378,7 @@ int main(int argc, char** argv) {
     log.Open(out_path);
 
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Global (UE4) Read-Only Kernel Probe\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Global (UE4) Read-Only Kernel Recon Probe v1.1\n");
     log.Printf("  Mode: 100%% READ-ONLY (Zero Memory Writes, Zero .text Patches)\n");
     log.Printf("========================================================================\n");
     log.Printf("Target Package : %s\n", pkg_name.c_str());
@@ -1355,7 +1463,26 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 4. Verify ELF64 header at REAL libUE4.so base via kernel driver
+    // Log the next 8 /proc/<pid>/maps entries immediately after libUE4.so file_end (diagnoses Bionic .bss VMA tags)
+    log.Printf("  [Maps Immediately After libUE4.so File End (0x%016llx)]\n",
+               static_cast<unsigned long long>(ue4.file_end));
+    {
+        int shown = 0;
+        for (const auto& m : all_maps) {
+            if (m.start >= ue4.file_end) {
+                log.Printf("    0x%016llx-0x%016llx %s off=0x%llx (%.2f MB) %s\n",
+                           static_cast<unsigned long long>(m.start),
+                           static_cast<unsigned long long>(m.end),
+                           m.perms.c_str(),
+                           static_cast<unsigned long long>(m.file_off),
+                           static_cast<double>(m.Size()) / 1048576.0,
+                           m.path.empty() ? "<blank>" : m.path.c_str());
+                if (++shown >= 8) break;
+            }
+        }
+    }
+
+    // 4. Verify ELF64 header at REAL libUE4.so base via kernel driver & attach PT_LOAD .bss ranges directly!
     Elf64_Ehdr ehdr{};
     if (cli.Read<Elf64_Ehdr>(ue4.base, ehdr) &&
         std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
@@ -1381,6 +1508,7 @@ int main(int argc, char** argv) {
                                            ? (phdrs[i].p_memsz - phdrs[i].p_filesz) : 0ULL));
                     }
                 }
+                AttachElfPtLoadBss(ue4.base, phdrs, info.page_size, ue4, &log);
             }
         }
     } else {
@@ -1513,6 +1641,8 @@ int main(int argc, char** argv) {
                        w.player_ctrl_off, static_cast<unsigned long long>(w.player_ctrl_ptr));
 
             if (i == 0) {
+                DumpUWorldPointers(log, cli, name_resolver, w.world_ptr,
+                                   ue4.base, ue4.file_end, ue4.bss_end);
                 InspectWorldActors(log, cli, name_resolver, w, ue4.base, ue4.file_end, ue4.bss_end);
                 InspectPlayerControllerAndCamera(log, cli, name_resolver, w.player_ctrl_ptr,
                                                  ue4.base, ue4.file_end, ue4.bss_end);
