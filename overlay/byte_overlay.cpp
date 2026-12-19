@@ -1,4 +1,4 @@
-// Stage 2.8 — Hardened Pure-External LUV/EUN StudioUI (Operator Skills, Threat Warn, Closest Lock, Lazy uinput Touch Aim, Stretch Screen, Composite Shot)
+// Stage 2.10 - Pure-External LUV/EUN StudioUI (External Soft Aimlock + Live BR Skill Mapper & Probe)
 // 100% Read-Only by Default (Zero .so injection, zero .text hooks)
 // Hardware-verified on Redmi Turbo 3 (Snapdragon 8s Gen 3, GKI 6.1 kcfi=1, byte_mem.ko v3.2)
 
@@ -12,7 +12,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
-#include <sys/time.h>
 #include <sys/prctl.h>
 #include <poll.h>
 #include <signal.h>
@@ -50,7 +49,9 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr int kMaxSkeletonSegs = 16;
-static constexpr int kConfigVersion = 29;
+static constexpr int kConfigVersion = 30;
+static constexpr const char* kSkillMapPath = "/data/local/tmp/byte_skills.ini";
+static constexpr const char* kProbeOutPath = "/data/local/tmp/byte_probe.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.sys_cfg.dat";
 
 struct BoneSeg3D {
@@ -143,21 +144,16 @@ struct OverlayConfig {
     bool esp_threat_warn = false;  // Close-range / behind-you directional threat banner
     float threat_dist_m = 25.0f;
 
-    // Stage 2.9 Single-Device Physical-Slot Touch Aim (Zero uinput, Zero Game Memory Writes!)
-    bool touch_aim_enabled = false;
-    int touch_aim_bone = 0;        // 0=Head, 1=Neck, 2=Chest
-    float touch_aim_fov = 160.0f;
-    float touch_aim_smooth = 6.5f; // Higher = smoother / more human
-    float touch_aim_sens = 1.00f;  // Camera sensitivity multiplier (0.20x - 3.00x)
-    float touch_aim_max_dist = 120.0f;
-    bool touch_aim_skip_bots = false;
-    bool touch_aim_humanize = true;
-    bool touch_aim_fire_zone_only = true; // Only engage when thumb touches fire trigger circle
-    float fire_zone_x = 0.86f;     // Normalized screen coords (0..1)
-    float fire_zone_y = 0.72f;
-    float fire_zone_r = 92.0f;     // px
-    float look_pad_x = 0.58f;      // Draggable empty right-screen camera look anchor (0..1)
-    float look_pad_y = 0.50f;
+    // Stage 2.10 External Soft Aimlock (OFF by default -> 100% Read-Only until enabled!)
+    bool soft_aim_enabled = false;
+    int soft_aim_trigger = 0;      // 0=Fire/ADS, 1=Fire Only, 2=ADS Only, 3=Always (In FOV)
+    int soft_aim_bone = 0;         // 0=Head, 1=Neck, 2=Chest
+    float soft_aim_fov = 150.0f;   // px around crosshair
+    float soft_aim_smooth = 7.0f;  // Higher = softer / more human pull
+    float soft_aim_max_step = 2.8f;// Max degrees per 10ms tick (prevents snaps)
+    float soft_aim_max_dist = 140.0f;
+    bool soft_aim_skip_bots = false;
+    bool soft_aim_humanize = true;
 
     // Stage 2.8 System Stretch Screen via wm size (OFF by default, auto-resets on OFF/Exit)
     bool stretch_enabled = false;
@@ -195,12 +191,16 @@ struct WorldSnapshot {
     int32_t codm_pid = -1;
     uint64_t unity_base = 0;
     uint64_t match_game = 0;
+    uint64_t local_ctrl = 0;
     uint64_t local_pawn = 0;
     uint64_t native_cam = 0;
     bool has_vp = false;
     float vp[16]{};
     float cam_fwd_x = 0.0f;
+    float cam_fwd_y = 0.0f;
     float cam_fwd_z = 1.0f;
+    int32_t local_chip_skill = 0;
+    int32_t local_ult_skill = 0;
     bool has_cam_pos = false;
     byte_mem::Vec3 cam_pos{};
     bool has_local_pos = false;
@@ -210,6 +210,9 @@ struct WorldSnapshot {
     std::vector<PawnSnapshot> enemies;
     std::vector<std::string> udp_endpoints;
     std::string skill_decode_status;
+    std::string aim_lock_status;
+    bool local_is_firing = false;
+    bool local_is_aiming = false;
 };
 
 struct OrigCollider {
@@ -271,38 +274,63 @@ struct EngineState {
     bool touch_active = false;
     float last_touch_x = 0.0f;
     float last_touch_y = 0.0f;
-    // Track up to 10 live hardware touch slots so Fire-Zone detection works while moving/aiming!
-    struct FingerSlot {
-        bool down = false;
-        float sx = 0.0f;
-        float sy = 0.0f;
-    };
-    FingerSlot hw_slots[10]{};
-    int phys_min_x = 0;
-    int phys_max_x = 1220;
-    int phys_min_y = 0;
-    int phys_max_y = 2712;
-    int phys_max_slot = 9;
-    int aim_slot = 9;
-    int last_hw_slot = 0;
-    int hw_down_count = 0;
-    bool phys_can_write = false;
-    int phys_touch_fd = -1;
-    std::mutex phys_write_mtx;
-
-    // Runtime-decoded PlayerInfo skill field chains (100% read-only ARM64 getter decode)
-    struct SkillFieldChain {
+    // Runtime-decoded IL2CPP 1-hop / 2-hop field chain (100% read-only ARM64 decode)
+    struct FieldChain {
         bool valid = false;
         int hops = 0;
         uint32_t off1 = 0;
         uint32_t off2 = 0;
     };
-    bool skills_decoded = false;
-    SkillFieldChain chain_chip_skill{};
-    SkillFieldChain chain_ult_skill{};
-    SkillFieldChain chain_wild_skill{};
-    SkillFieldChain chain_small_skill{};
+
+    enum AimFieldKind {
+        AIM_KIND_NONE = 0,
+        AIM_KIND_QUAT = 1,       // Unity Quaternion {x,y,z,w}
+        AIM_KIND_EULER_PY = 2,   // Unity Euler {pitch, yaw, (roll)} in degrees
+        AIM_KIND_EULER_YP = 3    // Reversed {yaw, pitch} in degrees
+    };
+
+    struct AimFieldTarget {
+        bool valid = false;
+        bool verified = false;
+        bool on_ctrl = false;    // false = LocalPawn, true = LocalController
+        int hops = 0;
+        uint32_t off1 = 0;
+        uint32_t off2 = 0;
+        AimFieldKind kind = AIM_KIND_NONE;
+        bool yaw_360 = false;    // true if game stores yaw in [0, 360) instead of [-180, 180]
+        bool pitch_neg_up = true;// true for Unity YXZ (negative pitch = looking up)
+    };
+
+    struct ScanCand {
+        bool on_ctrl = false;
+        uint32_t off = 0;
+        AimFieldKind kind = AIM_KIND_NONE;
+        bool yaw_360 = false;
+        bool pitch_neg_up = true;
+    };
+
+    bool decoders_ready = false;
+    FieldChain chain_chip_skill{};
+    FieldChain chain_ult_skill{};
+    FieldChain chain_wild_skill{};
+    FieldChain chain_small_skill{};
+    FieldChain chain_is_aiming{};
+    FieldChain chain_is_firing{};
+    AimFieldTarget aim_field{};
     std::string skill_decode_status = "waiting...";
+    std::string aim_decode_status = "waiting...";
+
+    // Two-pose live camera-angle correlation scanner (fallback if set_AimRotation is complex)
+    bool scan_has_pose1 = false;
+    float scan_pose1_pitch = 0.0f;
+    float scan_pose1_yaw = 0.0f;
+    std::vector<ScanCand> scan_cands;
+    std::atomic<bool> rescan_aim_req{false};
+    std::atomic<bool> dump_probe_req{false};
+
+    std::mutex skill_map_mtx;
+    std::unordered_map<int32_t, std::string> custom_skill_exact;
+    std::unordered_map<int32_t, std::string> custom_skill_family;
 
     std::atomic<int> collider_tr_off{-1};
 
@@ -335,7 +363,7 @@ struct EngineState {
     int phys_disp_w = 0;
     int phys_disp_h = 0;
 
-    // Stage 2.8 Locked Target (computed every frame for Closest Lock + Lazy uinput Aim)
+    // Stage 2.10 Locked Target (for Closest Lock HUD + Soft Aimlock)
     struct LockedTarget {
         bool valid = false;
         float sx = 0.0f;
@@ -347,8 +375,6 @@ struct EngineState {
     };
     std::mutex lock_mtx;
     LockedTarget locked_target{};
-
-    std::thread aim_thread;
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -406,20 +432,15 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "esp_closest_lock=%d\n", c.esp_closest_lock ? 1 : 0);
     std::fprintf(f, "esp_threat_warn=%d\n", c.esp_threat_warn ? 1 : 0);
     std::fprintf(f, "threat_dist_m=%.1f\n", c.threat_dist_m);
-    std::fprintf(f, "touch_aim_enabled=%d\n", c.touch_aim_enabled ? 1 : 0);
-    std::fprintf(f, "touch_aim_bone=%d\n", c.touch_aim_bone);
-    std::fprintf(f, "touch_aim_fov=%.1f\n", c.touch_aim_fov);
-    std::fprintf(f, "touch_aim_smooth=%.2f\n", c.touch_aim_smooth);
-    std::fprintf(f, "touch_aim_sens=%.2f\n", c.touch_aim_sens);
-    std::fprintf(f, "touch_aim_max_dist=%.1f\n", c.touch_aim_max_dist);
-    std::fprintf(f, "touch_aim_skip_bots=%d\n", c.touch_aim_skip_bots ? 1 : 0);
-    std::fprintf(f, "touch_aim_humanize=%d\n", c.touch_aim_humanize ? 1 : 0);
-    std::fprintf(f, "touch_aim_fire_zone_only=%d\n", c.touch_aim_fire_zone_only ? 1 : 0);
-    std::fprintf(f, "fire_zone_x=%.3f\n", c.fire_zone_x);
-    std::fprintf(f, "fire_zone_y=%.3f\n", c.fire_zone_y);
-    std::fprintf(f, "fire_zone_r=%.1f\n", c.fire_zone_r);
-    std::fprintf(f, "look_pad_x=%.3f\n", c.look_pad_x);
-    std::fprintf(f, "look_pad_y=%.3f\n", c.look_pad_y);
+    std::fprintf(f, "soft_aim_enabled=%d\n", c.soft_aim_enabled ? 1 : 0);
+    std::fprintf(f, "soft_aim_trigger=%d\n", c.soft_aim_trigger);
+    std::fprintf(f, "soft_aim_bone=%d\n", c.soft_aim_bone);
+    std::fprintf(f, "soft_aim_fov=%.1f\n", c.soft_aim_fov);
+    std::fprintf(f, "soft_aim_smooth=%.2f\n", c.soft_aim_smooth);
+    std::fprintf(f, "soft_aim_max_step=%.2f\n", c.soft_aim_max_step);
+    std::fprintf(f, "soft_aim_max_dist=%.1f\n", c.soft_aim_max_dist);
+    std::fprintf(f, "soft_aim_skip_bots=%d\n", c.soft_aim_skip_bots ? 1 : 0);
+    std::fprintf(f, "soft_aim_humanize=%d\n", c.soft_aim_humanize ? 1 : 0);
     std::fprintf(f, "stretch_preset=%d\n", c.stretch_preset);
     std::fprintf(f, "server_hud=%d\n", c.server_hud ? 1 : 0);
     std::fclose(f);
@@ -480,20 +501,15 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "esp_closest_lock") c.esp_closest_lock = (iv != 0);
         else if (k == "esp_threat_warn") c.esp_threat_warn = (iv != 0);
         else if (k == "threat_dist_m") c.threat_dist_m = std::clamp(fv, 10.0f, 60.0f);
-        else if (k == "touch_aim_enabled") c.touch_aim_enabled = (iv != 0);
-        else if (k == "touch_aim_bone") c.touch_aim_bone = std::clamp(iv, 0, 2);
-        else if (k == "touch_aim_fov") c.touch_aim_fov = std::clamp(fv, 40.0f, 360.0f);
-        else if (k == "touch_aim_smooth") c.touch_aim_smooth = std::clamp(fv, 2.0f, 16.0f);
-        else if (k == "touch_aim_sens") c.touch_aim_sens = std::clamp(fv, 0.20f, 3.00f);
-        else if (k == "touch_aim_max_dist") c.touch_aim_max_dist = std::clamp(fv, 20.0f, 220.0f);
-        else if (k == "touch_aim_skip_bots") c.touch_aim_skip_bots = (iv != 0);
-        else if (k == "touch_aim_humanize") c.touch_aim_humanize = (iv != 0);
-        else if (k == "touch_aim_fire_zone_only") c.touch_aim_fire_zone_only = (iv != 0);
-        else if (k == "fire_zone_x") c.fire_zone_x = std::clamp(fv, 0.05f, 0.95f);
-        else if (k == "fire_zone_y") c.fire_zone_y = std::clamp(fv, 0.05f, 0.95f);
-        else if (k == "fire_zone_r") c.fire_zone_r = std::clamp(fv, 45.0f, 160.0f);
-        else if (k == "look_pad_x") c.look_pad_x = std::clamp(fv, 0.35f, 0.92f);
-        else if (k == "look_pad_y") c.look_pad_y = std::clamp(fv, 0.12f, 0.88f);
+        else if (k == "soft_aim_enabled") c.soft_aim_enabled = (iv != 0);
+        else if (k == "soft_aim_trigger") c.soft_aim_trigger = std::clamp(iv, 0, 3);
+        else if (k == "soft_aim_bone") c.soft_aim_bone = std::clamp(iv, 0, 2);
+        else if (k == "soft_aim_fov") c.soft_aim_fov = std::clamp(fv, 40.0f, 360.0f);
+        else if (k == "soft_aim_smooth") c.soft_aim_smooth = std::clamp(fv, 2.0f, 20.0f);
+        else if (k == "soft_aim_max_step") c.soft_aim_max_step = std::clamp(fv, 0.5f, 8.0f);
+        else if (k == "soft_aim_max_dist") c.soft_aim_max_dist = std::clamp(fv, 20.0f, 260.0f);
+        else if (k == "soft_aim_skip_bots") c.soft_aim_skip_bots = (iv != 0);
+        else if (k == "soft_aim_humanize") c.soft_aim_humanize = (iv != 0);
         else if (k == "stretch_preset") c.stretch_preset = std::clamp(iv, 0, 2);
         else if (k == "server_hud") c.server_hud = (iv != 0);
     }
@@ -577,9 +593,45 @@ static void ApplyStretchScreenState(bool enable, int preset) {
     SetToast(msg);
 }
 
+static void LoadCustomSkillMap(bool show_toast = false) {
+    std::unordered_map<int32_t, std::string> exact;
+    std::unordered_map<int32_t, std::string> family;
+    std::ifstream ifs(kSkillMapPath);
+    int loaded = 0;
+    if (ifs.is_open()) {
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string ks = line.substr(0, eq);
+            std::string vs = line.substr(eq + 1);
+            while (!vs.empty() && (vs.back() == '\r' || vs.back() == '\n' || vs.back() == ' ')) vs.pop_back();
+            size_t lead = 0;
+            while (lead < vs.size() && vs[lead] == ' ') ++lead;
+            vs = vs.substr(lead);
+            const int32_t id = std::atoi(ks.c_str());
+            if (id > 0 && !vs.empty()) {
+                exact[id] = vs;
+                if (id >= 100000000) family[id / 100] = vs;
+                ++loaded;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_eng.skill_map_mtx);
+        g_eng.custom_skill_exact.swap(exact);
+        g_eng.custom_skill_family.swap(family);
+    }
+    if (show_toast) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Loaded %d skill names", loaded);
+        SetToast(buf);
+    }
+}
+
 static std::string FormatOperatorSkillLabel(int32_t chip_id, int32_t ult_id,
                                             int32_t wild_id, int32_t small_id) {
-    // Prioritize ChipUltSkillID (active Battle Royale Class chip), then MP Ult, WildCard, Small
     int32_t id = 0;
     if (chip_id > 0 && chip_id < 2000000000) id = chip_id;
     else if (ult_id > 0 && ult_id < 2000000000) id = ult_id;
@@ -587,59 +639,64 @@ static std::string FormatOperatorSkillLabel(int32_t chip_id, int32_t ult_id,
     else if (small_id > 0 && small_id < 2000000000) id = small_id;
     if (id <= 0) return "";
 
-    auto lookup_name = [](int32_t code) -> const char* {
-        switch (code) {
-            // MP Operator Skills (common ID ranges)
-            case 1001: case 20001: case 1000001: return "PURIFIER";
-            case 1002: case 20002: case 1000002: return "WAR MACH";
-            case 1003: case 20003: case 1000003: return "DEATH M";
-            case 1004: case 20004: case 1000004: return "SHIELD";
-            case 1005: case 20005: case 1000005: return "TEMPEST";
-            case 1006: case 20006: case 1000006: return "SPARROW";
-            case 1007: case 20007: case 1000007: return "GRAV SPK";
-            case 1008: case 20008: case 1000008: return "HIVE";
-            case 1009: case 20009: case 1000009: return "ANNIHIL";
-            case 1010: case 20010: case 1000010: return "SHADOW";
-            case 1011: case 20011: case 1000011: return "EQUALIZ";
-            case 1012: case 20012: case 1000012: return "BALLISTA";
-            case 1013: case 20013: case 1000013: return "BULL CHG";
-            case 1014: case 20014: case 1000014: return "K9 UNIT";
-            case 1015: case 20015: case 1000015: return "KINETIC";
-            case 1016: case 20016: case 1000016: return "TAK-5";
-            case 1017: case 20017: case 1000017: return "CLAW";
-            case 1018: case 20018: case 1000018: return "REACTOR";
-            case 1019: case 20019: case 1000019: return "MISDRCT";
-            case 1020: case 20020: case 1000020: return "MUNITION";
-            case 1021: case 20021: case 1000021: return "HAVOC";
-            // BR Classes (base + upgraded purple chip IDs)
-            case 100001: case 100101: case 30001: case 30101: return "SCOUT";
-            case 100002: case 100102: case 30002: case 30102: return "CLOWN";
-            case 100003: case 100103: case 30003: case 30103: return "MEDIC";
-            case 100004: case 100104: case 30004: case 30104: return "NINJA";
-            case 100005: case 100105: case 30005: case 30105: return "DEFEND";
-            case 100006: case 100106: case 30006: case 30106: return "MECHANIC";
-            case 100007: case 100107: case 30007: case 30107: return "AIRBORNE";
-            case 100008: case 100108: case 30008: case 30108: return "TRICKSTR";
-            case 100009: case 100109: case 30009: case 30109: return "TRAP";
-            case 100010: case 100110: case 30010: case 30110: return "POLTER";
-            case 100011: case 100111: case 30011: case 30111: return "SMOKE";
-            case 100012: case 100112: case 30012: case 30112: return "HACKER";
-            case 100013: case 100113: case 30013: case 30113: return "REFITTER";
-            case 100014: case 100114: case 30014: case 30114: return "DESPERAD";
-            case 100015: case 100115: case 30015: case 30115: return "SPOTTER";
-            case 100016: case 100116: case 30016: case 30116: return "REWIND";
-            case 100017: case 100117: case 30017: case 30117: return "PUMPED";
-            case 100018: case 100118: case 30018: case 30118: return "IGNITER";
-            case 100019: case 100119: case 30019: case 30119: return "RAVAGER";
-            case 100020: case 100120: case 30020: case 30120: return "SHOCK";
-            case 100021: case 100121: case 30021: case 30121: return "JETBOOST";
-            case 100022: case 100122: case 30022: case 30122: return "TELEPORT";
-            default: return nullptr;
+    // 1. Check live user/mapped dictionary (/data/local/tmp/byte_skills.ini) first (exact + family id/100)
+    {
+        std::lock_guard<std::mutex> lk(g_eng.skill_map_mtx);
+        auto it = g_eng.custom_skill_exact.find(id);
+        if (it != g_eng.custom_skill_exact.end()) return it->second;
+        if (id >= 100000000) {
+            auto itf = g_eng.custom_skill_family.find(id / 100);
+            if (itf != g_eng.custom_skill_family.end()) return itf->second;
         }
-    };
+    }
 
-    if (const char* name = lookup_name(id)) return std::string(name);
-    // Preserve full raw ID for any unmapped seasonal BR class / operator skill so it's always visible
+    // 2. Built-in Garena CODM 9-digit BR Class / Skill families (1500XXX01 base & 1500XXX02 upgraded)
+    const int32_t fam = (id >= 150000000 && id < 160000000) ? (id / 100) : id;
+    switch (fam) {
+        case 1500001: case 1500010: return "SCOUT";
+        case 1500002: case 1500020: return "CLOWN";
+        case 1500003: case 1500030: return "MEDIC";
+        case 1500004: case 1500040: return "NINJA";
+        case 1500005: case 1500050: return "DEFEND";
+        case 1500006: case 1500060: return "MECHANIC";
+        case 1500007: case 1500070: return "AIRBORNE";
+        case 1500008: case 1500080: return "TRICKSTR";
+        case 1500009: case 1500090: return "TRAP";
+        case 1500011: case 1500100: return "POLTER";
+        case 1500012: case 1500110: return "SMOKE";
+        case 1500013: case 1500120: return "HACKER";
+        case 1500014: case 1500130: return "REFITTER";
+        case 1500015: case 1500140: return "DESPERAD";
+        case 1500016: case 1500150: return "SPOTTER";
+        case 1500017: case 1500160: return "REWIND";
+        case 1500018: case 1500170: return "PUMPED";
+        case 1500019: case 1500180: return "IGNITER";
+        case 1500021: case 1500190: return "RAVAGER";
+        case 1500022: case 1500200: return "SHOCK";
+        case 1500023: case 1500210: return "JETBOOST";
+        // Short numeric MP Operator IDs
+        case 1001: case 20001: return "PURIFIER";
+        case 1002: case 20002: return "WAR MACH";
+        case 1003: case 20003: return "DEATH M";
+        case 1004: case 20004: return "SHIELD";
+        case 1005: case 20005: return "TEMPEST";
+        case 1006: case 20006: return "SPARROW";
+        case 1007: case 20007: return "GRAV SPK";
+        case 1008: case 20008: return "HIVE";
+        case 1009: case 20009: return "ANNIHIL";
+        case 1010: case 20010: return "SHADOW";
+        case 1011: case 20011: return "EQUALIZ";
+        case 1012: case 20012: return "BALLISTA";
+        case 1013: case 20013: return "BULL CHG";
+        case 1014: case 20014: return "K9 UNIT";
+        case 1015: case 20015: return "KINETIC";
+        case 1016: case 20016: return "TAK-5";
+        case 1017: case 20017: return "CLAW";
+        case 1018: case 20018: return "REACTOR";
+        case 1019: case 20019: return "MISDRCT";
+        default: break;
+    }
+
     char buf[28];
     std::snprintf(buf, sizeof(buf), "SK:%d", id);
     return std::string(buf);
@@ -1173,30 +1230,22 @@ static void ApplyHitboxesForPawn(byte_mem::Client& cli, uint64_t pawn,
 }
 
 // =========================================================================
-// Root Linux /dev/input/event* Multi-Touch Reader + Option C Single-Device Physical-Slot Touch Aim
-// (Zero /dev/uinput device, zero dual-touchscreen cancel conflicts, zero game memory writes!)
+// Root Linux /dev/input/event* Read-Only Touch Reader (Menu & Radar UI Only - Zero Touch Injection!)
 // =========================================================================
 static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                                  int& out_min_y, int& out_max_y,
-                                 int& out_max_slot, bool& out_can_write,
                                  std::string& out_name) {
     DIR* dir = opendir("/dev/input");
     if (!dir) return -1;
 
     int best_fd = -1;
     int best_area = 0;
-    bool best_rw = false;
 
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
         std::string path = std::string("/dev/input/") + ent->d_name;
-        bool is_rw = true;
-        int fd = open(path.c_str(), O_RDWR | O_NONBLOCK);
-        if (fd < 0) {
-            is_rw = false;
-            fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
-        }
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
         if (fd < 0) continue;
 
         uint8_t ev_bits[(EV_MAX + 7) / 8]{};
@@ -1216,17 +1265,10 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                     if (best_fd >= 0) close(best_fd);
                     best_fd = fd;
                     best_area = area;
-                    best_rw = is_rw;
                     out_min_x = abs_x.minimum;
                     out_max_x = abs_x.maximum;
                     out_min_y = abs_y.minimum;
                     out_max_y = abs_y.maximum;
-                    struct input_absinfo abs_slot{};
-                    if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &abs_slot) == 0 && abs_slot.maximum >= 4) {
-                        out_max_slot = std::min(abs_slot.maximum, 15);
-                    } else {
-                        out_max_slot = 9;
-                    }
                     char name[128] = "touchscreen";
                     ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
                     out_name = std::string(ent->d_name) + " (" + name + ")";
@@ -1237,74 +1279,25 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
         close(fd);
     }
     closedir(dir);
-    out_can_write = best_rw;
     return best_fd;
-}
-
-static inline void ScreenToTouchRaw(float sx, float sy, float sw, float sh, int rot,
-                                    int min_x, int max_x, int min_y, int max_y,
-                                    int& out_rx, int& out_ry) {
-    const float fx = std::clamp(sx / std::max(1.0f, sw), 0.0f, 1.0f);
-    const float fy = std::clamp(sy / std::max(1.0f, sh), 0.0f, 1.0f);
-    float nx = fx, ny = fy;
-    if (rot == 1) {
-        nx = 1.0f - fy;
-        ny = fx;
-    } else if (rot == 2) {
-        nx = 1.0f - fx;
-        ny = 1.0f - fy;
-    } else if (rot == 3) {
-        nx = fy;
-        ny = 1.0f - fx;
-    }
-    out_rx = min_x + static_cast<int>(std::lround(nx * static_cast<float>(std::max(1, max_x - min_x))));
-    out_ry = min_y + static_cast<int>(std::lround(ny * static_cast<float>(std::max(1, max_y - min_y))));
-}
-
-static inline void FillInputEv(struct input_event& ev, const struct timeval& tv,
-                               uint16_t type, uint16_t code, int32_t value) {
-    ev.time = tv;
-    ev.type = type;
-    ev.code = code;
-    ev.value = value;
-}
-
-// Atomically writes an entire MT frame into the physical touchscreen fd in ONE syscall
-// and restores ABS_MT_SLOT back to last_hw_slot so hardware fingers never collide!
-static void WritePhysicalSlotBatch(int fd, const struct input_event* evs, size_t count) {
-    if (fd < 0 || !evs || count == 0) return;
-    std::lock_guard<std::mutex> lk(g_eng.phys_write_mtx);
-    ssize_t unused_r = write(fd, evs, count * sizeof(struct input_event));
-    (void)unused_r;
 }
 
 static void TouchThreadMain() {
     prctl(PR_SET_NAME, "InputReader", 0, 0, 0);
-    int min_x = 0, max_x = 1220, min_y = 0, max_y = 2712, max_slot = 9;
-    bool can_write = false;
+    int min_x = 0, max_x = 1220, min_y = 0, max_y = 2712;
     std::string dev_name = "not found";
-    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, max_slot, can_write, dev_name);
-    const int aim_slot = std::clamp(max_slot, 5, 9);
+    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, dev_name);
     {
         std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
         g_eng.touch_dev_name = dev_name;
-        g_eng.phys_min_x = min_x;
-        g_eng.phys_max_x = max_x;
-        g_eng.phys_min_y = min_y;
-        g_eng.phys_max_y = max_y;
-        g_eng.phys_max_slot = max_slot;
-        g_eng.aim_slot = aim_slot;
-        g_eng.phys_can_write = can_write;
-        g_eng.phys_touch_fd = fd;
     }
     if (fd < 0) return;
 
     int cur_slot = 0;
-    int raw_x[10]{};
-    int raw_y[10]{};
-    bool slot_down[10]{};
-    bool dirty_any = false;
-    bool dirty_slot0 = false;
+    int raw_x = 0;
+    int raw_y = 0;
+    bool slot0_down = false;
+    bool dirty = false;
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
         struct pollfd pfd{};
@@ -1322,37 +1315,31 @@ static void TouchThreadMain() {
             const auto& e = evs[i];
             if (e.type == EV_ABS) {
                 if (e.code == ABS_MT_SLOT) {
-                    cur_slot = std::clamp(e.value, 0, 9);
-                    if (cur_slot != aim_slot) {
-                        std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-                        g_eng.last_hw_slot = cur_slot;
-                    }
-                } else if (cur_slot >= 0 && cur_slot < 10 && cur_slot != aim_slot) {
-                    // Ignore our own injected aim_slot so AimThread never feeds back into UI/FireZone!
+                    cur_slot = e.value;
+                } else if (cur_slot == 0) {
                     if (e.code == ABS_MT_TRACKING_ID) {
-                        slot_down[cur_slot] = (e.value >= 0);
-                        dirty_any = true;
-                        if (cur_slot == 0) dirty_slot0 = true;
+                        slot0_down = (e.value >= 0);
+                        dirty = true;
                     } else if (e.code == ABS_MT_POSITION_X) {
-                        raw_x[cur_slot] = e.value;
-                        dirty_any = true;
-                        if (cur_slot == 0) dirty_slot0 = true;
+                        raw_x = e.value;
+                        dirty = true;
                     } else if (e.code == ABS_MT_POSITION_Y) {
-                        raw_y[cur_slot] = e.value;
-                        dirty_any = true;
-                        if (cur_slot == 0) dirty_slot0 = true;
+                        raw_y = e.value;
+                        dirty = true;
                     }
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
-                if (e.value == 0) {
-                    for (int s = 0; s < 10; ++s) {
-                        if (s != aim_slot) slot_down[s] = false;
-                    }
-                    dirty_any = true;
-                    dirty_slot0 = true;
-                }
-            } else if (e.type == EV_SYN && e.code == SYN_REPORT && dirty_any) {
-                dirty_any = false;
+                slot0_down = (e.value != 0);
+                dirty = true;
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT && dirty) {
+                dirty = false;
+                const float nx = std::clamp(
+                    static_cast<float>(raw_x - min_x) / static_cast<float>(std::max(1, max_x - min_x)),
+                    0.0f, 1.0f);
+                const float ny = std::clamp(
+                    static_cast<float>(raw_y - min_y) / static_cast<float>(std::max(1, max_y - min_y)),
+                    0.0f, 1.0f);
+
                 const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
                 const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
                 int rot = g_eng.display_rot.load(std::memory_order_relaxed);
@@ -1363,273 +1350,78 @@ static void TouchThreadMain() {
                     }
                 }
 
-                auto map_slot = [&](int s, float& osx, float& osy) {
-                    const float nx = std::clamp(
-                        static_cast<float>(raw_x[s] - min_x) / static_cast<float>(std::max(1, max_x - min_x)),
-                        0.0f, 1.0f);
-                    const float ny = std::clamp(
-                        static_cast<float>(raw_y[s] - min_y) / static_cast<float>(std::max(1, max_y - min_y)),
-                        0.0f, 1.0f);
-                    osx = nx * sw;
-                    osy = ny * sh;
-                    if (rot == 1) { osx = ny * sw; osy = (1.0f - nx) * sh; }
-                    else if (rot == 2) { osx = (1.0f - nx) * sw; osy = (1.0f - ny) * sh; }
-                    else if (rot == 3) { osx = (1.0f - ny) * sw; osy = nx * sh; }
-                };
+                float sx = nx * sw;
+                float sy = ny * sh;
+                if (rot == 1) { sx = ny * sw; sy = (1.0f - nx) * sh; }
+                else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
+                else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
 
                 std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-                int down_cnt = 0;
-                for (int s = 0; s < 10; ++s) {
-                    if (s == aim_slot) continue;
-                    g_eng.hw_slots[s].down = slot_down[s];
-                    if (slot_down[s]) ++down_cnt;
-                    if (slot_down[s] || s == 0) {
-                        map_slot(s, g_eng.hw_slots[s].sx, g_eng.hw_slots[s].sy);
-                    }
+                if (g_eng.touch_queue.size() < 64) {
+                    g_eng.touch_queue.push_back(TouchEvent{ sx, sy, slot0_down });
                 }
-                g_eng.hw_down_count = down_cnt;
-
-                if (dirty_slot0) {
-                    dirty_slot0 = false;
-                    const float sx0 = g_eng.hw_slots[0].sx;
-                    const float sy0 = g_eng.hw_slots[0].sy;
-                    if (g_eng.touch_queue.size() < 64) {
-                        g_eng.touch_queue.push_back(TouchEvent{ sx0, sy0, slot_down[0] });
-                    }
-                    g_eng.touch_active = slot_down[0];
-                    g_eng.last_touch_x = sx0;
-                    g_eng.last_touch_y = sy0;
-                }
+                g_eng.touch_active = slot0_down;
+                g_eng.last_touch_x = sx;
+                g_eng.last_touch_y = sy;
             }
         }
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-        g_eng.phys_touch_fd = -1;
-        g_eng.phys_can_write = false;
     }
     close(fd);
 }
 
 // =========================================================================
-// Stage 2.9 Option C — Single-Device Physical-Slot Touch Aim Thread
-// Injects smooth drags directly on unused high MT slot (#9) of the real panel!
-// Zero extra virtual touchscreens, zero touch cancellation, zero game writes.
+// Stage 2.10 Read-Only ARM64 Decoders + VP-Verified External Soft Aimlock
 // =========================================================================
-static void AimThreadMain() {
-    prctl(PR_SET_NAME, "HwBinder:1", 0, 0, 0);
-
-    bool stroke_down = false;
-    float cur_x = 0.0f;
-    float cur_y = 0.0f;
-    int32_t next_tid = 50000;
-    uint32_t rng = 0x9E3779B9u;
-    auto next_rand_unit = [&]() -> float {
-        rng ^= rng << 13;
-        rng ^= rng >> 17;
-        rng ^= rng << 5;
-        return (static_cast<float>(rng & 0xFFFFu) / 32768.0f) - 1.0f;
-    };
-
-    auto release_stroke = [&]() {
-        if (!stroke_down) return;
-        int fd = -1, aim_slot = 9, hw_slot = 0, hw_cnt = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-            fd = g_eng.phys_can_write ? g_eng.phys_touch_fd : -1;
-            aim_slot = g_eng.aim_slot;
-            hw_slot = g_eng.last_hw_slot;
-            hw_cnt = g_eng.hw_down_count;
-        }
-        if (fd >= 0) {
-            struct timeval tv{};
-            gettimeofday(&tv, nullptr);
-            struct input_event batch[6]{};
-            size_t n = 0;
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_SLOT, aim_slot);
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_TRACKING_ID, -1);
-            // CRITICAL: Only emit BTN_TOUCH 0 if NO physical human finger is touching!
-            if (hw_cnt == 0) {
-                FillInputEv(batch[n++], tv, EV_KEY, BTN_TOUCH, 0);
-            }
-            FillInputEv(batch[n++], tv, EV_SYN, SYN_REPORT, 0);
-            if (hw_slot != aim_slot) {
-                FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_SLOT, hw_slot);
-                FillInputEv(batch[n++], tv, EV_SYN, SYN_REPORT, 0);
-            }
-            WritePhysicalSlotBatch(fd, batch, n);
-        }
-        stroke_down = false;
-    };
-
-    while (g_eng.running.load(std::memory_order_relaxed)) {
-        OverlayConfig cfg;
-        {
-            std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
-            cfg = g_eng.cfg;
-        }
-
-        if (!cfg.touch_aim_enabled || cfg.menu_open) {
-            release_stroke();
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-            continue;
-        }
-
-        int fd = -1, min_x = 0, max_x = 1220, min_y = 0, max_y = 2712;
-        int aim_slot = 9, hw_slot = 0, hw_cnt = 0;
-        bool trigger_held = !cfg.touch_aim_fire_zone_only;
-
-        const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
-        const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
-        int rot = g_eng.display_rot.load(std::memory_order_relaxed);
-        if (cfg.touch_rot_override >= 0 && cfg.touch_rot_override <= 3) rot = cfg.touch_rot_override;
-
-        {
-            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-            fd = g_eng.phys_can_write ? g_eng.phys_touch_fd : -1;
-            min_x = g_eng.phys_min_x; max_x = g_eng.phys_max_x;
-            min_y = g_eng.phys_min_y; max_y = g_eng.phys_max_y;
-            aim_slot = g_eng.aim_slot;
-            hw_slot = g_eng.last_hw_slot;
-            hw_cnt = g_eng.hw_down_count;
-
-            if (cfg.touch_aim_fire_zone_only) {
-                const float fzx = cfg.fire_zone_x * sw;
-                const float fzy = cfg.fire_zone_y * sh;
-                const float r2 = cfg.fire_zone_r * cfg.fire_zone_r;
-                for (int s = 0; s < 10; ++s) {
-                    if (s == aim_slot || !g_eng.hw_slots[s].down) continue;
-                    const float dx = g_eng.hw_slots[s].sx - fzx;
-                    const float dy = g_eng.hw_slots[s].sy - fzy;
-                    if (dx * dx + dy * dy <= r2) {
-                        trigger_held = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (fd < 0) {
-            stroke_down = false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(80));
-            continue;
-        }
-
-        EngineState::LockedTarget tgt{};
-        {
-            std::lock_guard<std::mutex> lk(g_eng.lock_mtx);
-            tgt = g_eng.locked_target;
-        }
-
-        if (!trigger_held || !tgt.valid || tgt.dist_m > cfg.touch_aim_max_dist) {
-            release_stroke();
-            std::this_thread::sleep_for(std::chrono::milliseconds(8));
-            continue;
-        }
-
-        const float err_x = tgt.sx - (sw * 0.5f);
-        const float err_y = tgt.sy - (sh * 0.5f);
-        const float err_len = std::hypot(err_x, err_y);
-        const float deadzone = cfg.touch_aim_humanize ? 4.0f : 1.8f;
-
-        if (err_len <= deadzone || err_len > cfg.touch_aim_fov * 1.15f) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(8));
-            continue;
-        }
-
-        // Anchor virtual look drag inside the user-positioned LOOK PAD (clean camera space!)
-        const float anchor_x = std::clamp(cfg.look_pad_x * sw, sw * 0.38f, sw * 0.88f);
-        const float anchor_y = std::clamp(cfg.look_pad_y * sh, sh * 0.16f, sh * 0.84f);
-        const float max_span_x = sw * 0.14f;
-        const float max_span_y = sh * 0.20f;
-
-        if (!stroke_down ||
-            std::fabs(cur_x - anchor_x) > max_span_x ||
-            std::fabs(cur_y - anchor_y) > max_span_y) {
-            release_stroke();
-            cur_x = anchor_x + (cfg.touch_aim_humanize ? next_rand_unit() * 10.0f : 0.0f);
-            cur_y = anchor_y + (cfg.touch_aim_humanize ? next_rand_unit() * 10.0f : 0.0f);
-            int rx = 0, ry = 0;
-            ScreenToTouchRaw(cur_x, cur_y, sw, sh, rot, min_x, max_x, min_y, max_y, rx, ry);
-
-            struct timeval tv{};
-            gettimeofday(&tv, nullptr);
-            struct input_event batch[10]{};
-            size_t n = 0;
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_SLOT, aim_slot);
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_TRACKING_ID, next_tid++);
-            if (next_tid > 62000) next_tid = 50000;
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_POSITION_X, rx);
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_POSITION_Y, ry);
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_TOUCH_MAJOR, 24);
-            if (hw_cnt == 0) {
-                FillInputEv(batch[n++], tv, EV_KEY, BTN_TOUCH, 1);
-            }
-            FillInputEv(batch[n++], tv, EV_SYN, SYN_REPORT, 0);
-            if (hw_slot != aim_slot) {
-                FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_SLOT, hw_slot);
-                FillInputEv(batch[n++], tv, EV_SYN, SYN_REPORT, 0);
-            }
-            WritePhysicalSlotBatch(fd, batch, n);
-            stroke_down = true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(8));
-            continue;
-        }
-
-        // Tunable sensitivity + smooth proportional drag with near-target taper
-        const float smooth = std::clamp(cfg.touch_aim_smooth, 2.0f, 16.0f);
-        const float sens   = std::clamp(cfg.touch_aim_sens, 0.20f, 3.00f);
-        float step_x = (err_x * sens) / smooth;
-        float step_y = (err_y * sens) / smooth;
-        if (cfg.touch_aim_humanize) {
-            const float taper = std::clamp(err_len / 26.0f, 0.35f, 1.0f);
-            step_x = step_x * taper + next_rand_unit() * 0.35f;
-            step_y = step_y * taper + next_rand_unit() * 0.35f;
-        }
-        step_x = std::clamp(step_x, -32.0f, 32.0f);
-        step_y = std::clamp(step_y, -26.0f, 26.0f);
-
-        cur_x = std::clamp(cur_x + step_x, sw * 0.30f, sw * 0.94f);
-        cur_y = std::clamp(cur_y + step_y, sh * 0.12f, sh * 0.88f);
-
-        int rx = 0, ry = 0;
-        ScreenToTouchRaw(cur_x, cur_y, sw, sh, rot, min_x, max_x, min_y, max_y, rx, ry);
-
-        struct timeval tv{};
-        gettimeofday(&tv, nullptr);
-        struct input_event batch[7]{};
-        size_t n = 0;
-        FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_SLOT, aim_slot);
-        FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_POSITION_X, rx);
-        FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_POSITION_Y, ry);
-        FillInputEv(batch[n++], tv, EV_SYN, SYN_REPORT, 0);
-        if (hw_slot != aim_slot) {
-            FillInputEv(batch[n++], tv, EV_ABS, ABS_MT_SLOT, hw_slot);
-            FillInputEv(batch[n++], tv, EV_SYN, SYN_REPORT, 0);
-        }
-        WritePhysicalSlotBatch(fd, batch, n);
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
-    }
-
-    release_stroke();
+static inline float WrapAngle180(float deg) {
+    float a = std::fmod(deg + 180.0f, 360.0f);
+    if (a < 0.0f) a += 360.0f;
+    return a - 180.0f;
 }
 
-// =========================================================================
-// Stage 2.9 Read-Only ARM64 Getter Decoder for BR ChipUltSkillID / Operator Skills
-// =========================================================================
-static EngineState::SkillFieldChain DecodeIl2CppIntGetter(const byte_mem::Client& cli,
-                                                          uint64_t unity_base, uint64_t rva,
-                                                          uint32_t fallback_off) {
-    EngineState::SkillFieldChain res{};
+static inline float WrapAngle360(float deg) {
+    float a = std::fmod(deg, 360.0f);
+    if (a < 0.0f) a += 360.0f;
+    return a;
+}
+
+static inline void DirToUnityPitchYaw(float dx, float dy, float dz, float& out_pitch, float& out_yaw) {
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(len) || len < 1e-5f) { out_pitch = 0.0f; out_yaw = 0.0f; return; }
+    const float nx = dx / len;
+    const float ny = std::clamp(dy / len, -1.0f, 1.0f);
+    const float nz = dz / len;
+    out_yaw   = std::atan2(nx, nz) * (180.0f / kPi);
+    out_pitch = -std::asin(ny) * (180.0f / kPi);
+}
+
+static inline void UnityEulerToQuat(float pitch_deg, float yaw_deg, float out_q[4]) {
+    const float hp = pitch_deg * (kPi / 180.0f) * 0.5f;
+    const float hy = yaw_deg   * (kPi / 180.0f) * 0.5f;
+    const float sp = std::sin(hp), cp = std::cos(hp);
+    const float sy = std::sin(hy), cy = std::cos(hy);
+    out_q[0] =  cy * sp;
+    out_q[1] =  sy * cp;
+    out_q[2] = -sy * sp;
+    out_q[3] =  cy * cp;
+}
+
+static inline void QuatToUnityFwd(const float q[4], float& fx, float& fy, float& fz) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    fx = 2.0f * (x * z + w * y);
+    fy = 2.0f * (y * z - w * x);
+    fz = 1.0f - 2.0f * (x * x + y * y);
+}
+
+static EngineState::FieldChain DecodeIl2CppScalarGetter(const byte_mem::Client& cli,
+                                                        uint64_t unity_base, uint64_t rva,
+                                                        bool is_bool, uint32_t fallback_off) {
+    EngineState::FieldChain res{};
     if (unity_base != 0 && rva != 0) {
         uint64_t pc = unity_base + rva;
         for (int branch_hops = 0; branch_hops < 3; ++branch_hops) {
             uint32_t insns[16]{};
             if (!cli.ReadRaw(pc, insns, sizeof(insns))) break;
 
-            // Follow direct B #imm26 trampoline if first instruction is an unconditional branch
             if ((insns[0] & 0xFC000000u) == 0x14000000u) {
                 int32_t imm26 = static_cast<int32_t>(insns[0] & 0x03FFFFFFu);
                 if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
@@ -1637,7 +1429,6 @@ static EngineState::SkillFieldChain DecodeIl2CppIntGetter(const byte_mem::Client
                 continue;
             }
 
-            // Track simple register provenance from X0 (e.g., LDR X8, [X0, #off1] -> LDR W0, [X8, #off2])
             bool reg_from_x0[32]{};
             uint32_t reg_ptr_off[32]{};
             uint32_t reg_add_off[32]{};
@@ -1646,9 +1437,8 @@ static EngineState::SkillFieldChain DecodeIl2CppIntGetter(const byte_mem::Client
 
             for (int i = 0; i < 16; ++i) {
                 const uint32_t insn = insns[i];
-                if (insn == 0xD65F03C0u) break; // RET
+                if (insn == 0xD65F03C0u) break;
 
-                // MOV Xd, Xn (ORR Xd, XZR, Xn): 0xAA0003E0 | (Rm<<16) | Rd
                 if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
                     const uint32_t rd = insn & 31u;
                     const uint32_t rm = (insn >> 16) & 31u;
@@ -1660,55 +1450,65 @@ static EngineState::SkillFieldChain DecodeIl2CppIntGetter(const byte_mem::Client
                     }
                     continue;
                 }
-
-                // ADD Xd, Xn, #imm12 (unshifted): 0x91000000
                 if ((insn & 0xFFC00000u) == 0x91000000u) {
                     const uint32_t rd = insn & 31u;
                     const uint32_t rn = (insn >> 5) & 31u;
                     const uint32_t imm12 = (insn >> 10) & 0xFFFu;
                     if (rd < 31u && rn < 31u && reg_from_x0[rn] && !reg_is_ptr[rn]) {
                         reg_from_x0[rd] = true;
-                        reg_is_ptr[rd] = false;
+                        reg_is_ptr[rd]  = false;
                         reg_add_off[rd] = reg_add_off[rn] + imm12;
                     }
                     continue;
                 }
-
-                // LDR Xt, [Xn, #uimm12*8] (64-bit pointer hop): 0xF9400000
                 if ((insn & 0xFFC00000u) == 0xF9400000u) {
                     const uint32_t rt = insn & 31u;
                     const uint32_t rn = (insn >> 5) & 31u;
                     const uint32_t off = ((insn >> 10) & 0xFFFu) * 8u;
                     if (rt < 31u && rn < 31u && reg_from_x0[rn] && !reg_is_ptr[rn] &&
-                        off >= 0x10u && off <= 0x1800u) {
+                        off >= 0x10u && off <= 0x2400u) {
                         reg_from_x0[rt] = true;
-                        reg_is_ptr[rt] = true;
+                        reg_is_ptr[rt]  = true;
                         reg_ptr_off[rt] = reg_add_off[rn] + off;
                         reg_add_off[rt] = 0;
                     }
                     continue;
                 }
 
-                // LDR Wt, [Xn, #uimm12*4] (0xB9400000) or LDRSW Xt, [Xn, #uimm12*4] (0xB9800000)
-                if ((insn & 0xFFC00000u) == 0xB9400000u || (insn & 0xFFC00000u) == 0xB9800000u) {
-                    const uint32_t rt = insn & 31u;
-                    const uint32_t rn = (insn >> 5) & 31u;
-                    const uint32_t off = ((insn >> 10) & 0xFFFu) * 4u;
-                    if (rt == 0u && rn < 31u && reg_from_x0[rn]) {
-                        if (!reg_is_ptr[rn]) {
-                            const uint32_t total = reg_add_off[rn] + off;
-                            if (total >= 0x10u && total <= 0x1800u) {
-                                res.valid = true;
-                                res.hops = 1;
-                                res.off1 = total;
+                if (is_bool) {
+                    if ((insn & 0xFFC00000u) == 0x39400000u) {
+                        const uint32_t rt = insn & 31u;
+                        const uint32_t rn = (insn >> 5) & 31u;
+                        const uint32_t off = (insn >> 10) & 0xFFFu;
+                        if (rt == 0u && rn < 31u && reg_from_x0[rn]) {
+                            if (!reg_is_ptr[rn]) {
+                                const uint32_t total = reg_add_off[rn] + off;
+                                if (total >= 0x10u && total <= 0x2800u) {
+                                    res.valid = true; res.hops = 1; res.off1 = total;
+                                    return res;
+                                }
+                            } else if (off <= 0x1800u) {
+                                res.valid = true; res.hops = 2; res.off1 = reg_ptr_off[rn]; res.off2 = off;
                                 return res;
                             }
-                        } else if (off <= 0x1800u) {
-                            res.valid = true;
-                            res.hops = 2;
-                            res.off1 = reg_ptr_off[rn];
-                            res.off2 = off;
-                            return res;
+                        }
+                    }
+                } else {
+                    if ((insn & 0xFFC00000u) == 0xB9400000u || (insn & 0xFFC00000u) == 0xB9800000u) {
+                        const uint32_t rt = insn & 31u;
+                        const uint32_t rn = (insn >> 5) & 31u;
+                        const uint32_t off = ((insn >> 10) & 0xFFFu) * 4u;
+                        if (rt == 0u && rn < 31u && reg_from_x0[rn]) {
+                            if (!reg_is_ptr[rn]) {
+                                const uint32_t total = reg_add_off[rn] + off;
+                                if (total >= 0x10u && total <= 0x2400u) {
+                                    res.valid = true; res.hops = 1; res.off1 = total;
+                                    return res;
+                                }
+                            } else if (off <= 0x1800u) {
+                                res.valid = true; res.hops = 2; res.off1 = reg_ptr_off[rn]; res.off2 = off;
+                                return res;
+                            }
                         }
                     }
                 }
@@ -1718,22 +1518,19 @@ static EngineState::SkillFieldChain DecodeIl2CppIntGetter(const byte_mem::Client
     }
 
     if (fallback_off != 0) {
-        res.valid = true;
-        res.hops = 1;
-        res.off1 = fallback_off;
+        res.valid = true; res.hops = 1; res.off1 = fallback_off;
     }
     return res;
 }
 
-static int32_t ReadSkillChainVal(const byte_mem::Client& cli, uint64_t player_info,
-                                 const EngineState::SkillFieldChain& ch) {
-    if (!ch.valid || !byte_mem::Client::IsLikelyUserPtr(player_info)) return 0;
+static int32_t ReadIntChain(const byte_mem::Client& cli, uint64_t obj, const EngineState::FieldChain& ch) {
+    if (!ch.valid || !byte_mem::Client::IsLikelyUserPtr(obj)) return 0;
     int32_t val = 0;
     if (ch.hops == 1) {
-        if (cli.Read<int32_t>(player_info + static_cast<uint64_t>(ch.off1), val)) return val;
+        if (cli.Read<int32_t>(obj + static_cast<uint64_t>(ch.off1), val)) return val;
     } else if (ch.hops == 2) {
         uint64_t sub = 0;
-        if (cli.Read<uint64_t>(player_info + static_cast<uint64_t>(ch.off1), sub)) {
+        if (cli.Read<uint64_t>(obj + static_cast<uint64_t>(ch.off1), sub)) {
             sub = byte_mem::Client::UntagUserPtr(sub);
             if (byte_mem::Client::IsLikelyUserPtr(sub) &&
                 cli.Read<int32_t>(sub + static_cast<uint64_t>(ch.off2), val)) {
@@ -1742,6 +1539,364 @@ static int32_t ReadSkillChainVal(const byte_mem::Client& cli, uint64_t player_in
         }
     }
     return 0;
+}
+
+static bool ReadBoolChain(const byte_mem::Client& cli, uint64_t obj, const EngineState::FieldChain& ch) {
+    if (!ch.valid || !byte_mem::Client::IsLikelyUserPtr(obj)) return false;
+    uint8_t val = 0;
+    if (ch.hops == 1) {
+        if (cli.Read<uint8_t>(obj + static_cast<uint64_t>(ch.off1), val)) return val != 0;
+    } else if (ch.hops == 2) {
+        uint64_t sub = 0;
+        if (cli.Read<uint64_t>(obj + static_cast<uint64_t>(ch.off1), sub)) {
+            sub = byte_mem::Client::UntagUserPtr(sub);
+            if (byte_mem::Client::IsLikelyUserPtr(sub) &&
+                cli.Read<uint8_t>(sub + static_cast<uint64_t>(ch.off2), val)) {
+                return val != 0;
+            }
+        }
+    }
+    return false;
+}
+
+static EngineState::AimFieldTarget DecodeAimRotationSetter(const byte_mem::Client& cli,
+                                                           uint64_t unity_base, uint64_t rva) {
+    EngineState::AimFieldTarget res{};
+    if (!unity_base || !rva) return res;
+
+    uint64_t pc = unity_base + rva;
+    for (int hop = 0; hop < 3; ++hop) {
+        uint32_t insns[32]{};
+        if (!cli.ReadRaw(pc, insns, sizeof(insns))) break;
+
+        if ((insns[0] & 0xFC000000u) == 0x14000000u) {
+            int32_t imm26 = static_cast<int32_t>(insns[0] & 0x03FFFFFFu);
+            if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
+            pc = static_cast<uint64_t>(static_cast<int64_t>(pc) + static_cast<int64_t>(imm26) * 4LL);
+            continue;
+        }
+
+        bool reg_from_x0[32]{};
+        bool reg_is_ptr[32]{};
+        uint32_t reg_ptr_off[32]{};
+        uint32_t reg_add_off[32]{};
+        reg_from_x0[0] = true;
+
+        int scalar_store_cnt = 0;
+        uint32_t first_store_off = 0;
+        bool first_store_is_ptr = false;
+        uint32_t first_store_ptr_off = 0;
+
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t insn = insns[i];
+            if (insn == 0xD65F03C0u) break;
+
+            if ((insn & 0xFFE0FFE0u) == 0xAA0003E0u) {
+                const uint32_t rd = insn & 31u, rm = (insn >> 16) & 31u;
+                if (rd < 31u && rm < 31u) {
+                    reg_from_x0[rd] = reg_from_x0[rm];
+                    reg_is_ptr[rd]  = reg_is_ptr[rm];
+                    reg_ptr_off[rd] = reg_ptr_off[rm];
+                    reg_add_off[rd] = reg_add_off[rm];
+                }
+                continue;
+            }
+            if ((insn & 0xFFC00000u) == 0x91000000u) {
+                const uint32_t rd = insn & 31u, rn = (insn >> 5) & 31u;
+                const uint32_t imm12 = (insn >> 10) & 0xFFFu;
+                if (rd < 31u && rn < 31u && reg_from_x0[rn] && !reg_is_ptr[rn]) {
+                    reg_from_x0[rd] = true;
+                    reg_is_ptr[rd]  = false;
+                    reg_add_off[rd] = reg_add_off[rn] + imm12;
+                }
+                continue;
+            }
+            if ((insn & 0xFFC00000u) == 0xF9400000u) {
+                const uint32_t rt = insn & 31u, rn = (insn >> 5) & 31u;
+                const uint32_t off = ((insn >> 10) & 0xFFFu) * 8u;
+                if (rt < 31u && rn < 31u && reg_from_x0[rn] && !reg_is_ptr[rn] &&
+                    off >= 0x10u && off <= 0x2400u) {
+                    reg_from_x0[rt] = true;
+                    reg_is_ptr[rt]  = true;
+                    reg_ptr_off[rt] = reg_add_off[rn] + off;
+                    reg_add_off[rt] = 0;
+                }
+                continue;
+            }
+            if ((insn & 0xFFC00000u) == 0x3D800000u) {
+                const uint32_t rn = (insn >> 5) & 31u;
+                const uint32_t off = ((insn >> 10) & 0xFFFu) * 16u;
+                if (rn < 31u && reg_from_x0[rn]) {
+                    res.valid = true;
+                    res.kind = EngineState::AIM_KIND_QUAT;
+                    if (!reg_is_ptr[rn]) { res.hops = 1; res.off1 = reg_add_off[rn] + off; }
+                    else { res.hops = 2; res.off1 = reg_ptr_off[rn]; res.off2 = off; }
+                    return res;
+                }
+            }
+            if ((insn & 0xFFC00000u) == 0x6D000000u) {
+                const uint32_t rn = (insn >> 5) & 31u;
+                int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
+                if (imm7 & 0x40) imm7 |= ~0x7F;
+                const int32_t off = imm7 * 8;
+                if (rn < 31u && reg_from_x0[rn] && off >= 0) {
+                    res.valid = true;
+                    res.kind = EngineState::AIM_KIND_QUAT;
+                    if (!reg_is_ptr[rn]) { res.hops = 1; res.off1 = reg_add_off[rn] + static_cast<uint32_t>(off); }
+                    else { res.hops = 2; res.off1 = reg_ptr_off[rn]; res.off2 = static_cast<uint32_t>(off); }
+                    return res;
+                }
+            }
+            if ((insn & 0xFFC00000u) == 0xFD000000u || (insn & 0xFFC00000u) == 0xBD000000u) {
+                const bool is_d = ((insn & 0xFFC00000u) == 0xFD000000u);
+                const uint32_t rn = (insn >> 5) & 31u;
+                const uint32_t off = ((insn >> 10) & 0xFFFu) * (is_d ? 8u : 4u);
+                if (rn < 31u && reg_from_x0[rn]) {
+                    const uint32_t eff = reg_is_ptr[rn] ? off : (reg_add_off[rn] + off);
+                    if (eff >= 0x10u && eff <= 0x2400u) {
+                        if (scalar_store_cnt == 0) {
+                            first_store_off = eff;
+                            first_store_is_ptr = reg_is_ptr[rn];
+                            first_store_ptr_off = reg_ptr_off[rn];
+                        }
+                        scalar_store_cnt += is_d ? 2 : 1;
+                    }
+                }
+            }
+            if ((insn & 0xFFC00000u) == 0x2D000000u) {
+                const uint32_t rn = (insn >> 5) & 31u;
+                int32_t imm7 = static_cast<int32_t>((insn >> 15) & 0x7Fu);
+                if (imm7 & 0x40) imm7 |= ~0x7F;
+                const int32_t off = imm7 * 4;
+                if (rn < 31u && reg_from_x0[rn] && off >= 0) {
+                    const uint32_t eff = reg_is_ptr[rn] ? static_cast<uint32_t>(off)
+                                                        : (reg_add_off[rn] + static_cast<uint32_t>(off));
+                    if (eff >= 0x10u && eff <= 0x2400u) {
+                        if (scalar_store_cnt == 0) {
+                            first_store_off = eff;
+                            first_store_is_ptr = reg_is_ptr[rn];
+                            first_store_ptr_off = reg_ptr_off[rn];
+                        }
+                        scalar_store_cnt += 2;
+                    }
+                }
+            }
+        }
+
+        if (scalar_store_cnt >= 2) {
+            res.valid = true;
+            res.kind = (scalar_store_cnt >= 4) ? EngineState::AIM_KIND_QUAT : EngineState::AIM_KIND_EULER_PY;
+            if (!first_store_is_ptr) { res.hops = 1; res.off1 = first_store_off; }
+            else { res.hops = 2; res.off1 = first_store_ptr_off; res.off2 = first_store_off; }
+            return res;
+        }
+        break;
+    }
+    return res;
+}
+
+static uint64_t ResolveAimFieldAddress(const byte_mem::Client& cli, const EngineState::AimFieldTarget& af,
+                                       uint64_t local_pawn, uint64_t local_ctrl) {
+    if (!af.valid) return 0;
+    const uint64_t base = af.on_ctrl ? local_ctrl : local_pawn;
+    if (!byte_mem::Client::IsLikelyUserPtr(base)) return 0;
+    if (af.hops == 1) return base + static_cast<uint64_t>(af.off1);
+    if (af.hops == 2) {
+        uint64_t sub = 0;
+        if (!cli.Read<uint64_t>(base + static_cast<uint64_t>(af.off1), sub)) return 0;
+        sub = byte_mem::Client::UntagUserPtr(sub);
+        if (!byte_mem::Client::IsLikelyUserPtr(sub)) return 0;
+        return sub + static_cast<uint64_t>(af.off2);
+    }
+    return 0;
+}
+
+static bool ReadAimFieldPitchYaw(const byte_mem::Client& cli, const EngineState::AimFieldTarget& af,
+                                 uint64_t addr, float& out_pitch, float& out_yaw) {
+    if (!byte_mem::Client::IsLikelyUserPtr(addr)) return false;
+    if (af.kind == EngineState::AIM_KIND_QUAT) {
+        float q[4]{};
+        if (!cli.ReadRaw(addr, q, sizeof(q))) return false;
+        const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        if (!std::isfinite(n2) || std::fabs(n2 - 1.0f) > 0.06f) return false;
+        float fx = 0, fy = 0, fz = 1;
+        QuatToUnityFwd(q, fx, fy, fz);
+        DirToUnityPitchYaw(fx, fy, fz, out_pitch, out_yaw);
+        return true;
+    } else if (af.kind == EngineState::AIM_KIND_EULER_PY || af.kind == EngineState::AIM_KIND_EULER_YP) {
+        float v[2]{};
+        if (!cli.ReadRaw(addr, v, sizeof(v))) return false;
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1])) return false;
+        const float raw_p = (af.kind == EngineState::AIM_KIND_EULER_PY) ? v[0] : v[1];
+        const float raw_y = (af.kind == EngineState::AIM_KIND_EULER_PY) ? v[1] : v[0];
+        if (std::fabs(raw_p) > 95.0f || std::fabs(raw_y) > 365.0f) return false;
+        out_pitch = af.pitch_neg_up ? raw_p : -raw_p;
+        out_yaw   = WrapAngle180(raw_y);
+        return true;
+    }
+    return false;
+}
+
+static bool WriteAimFieldPitchYaw(const byte_mem::Client& cli, const EngineState::AimFieldTarget& af,
+                                  uint64_t addr, float pitch_deg, float yaw_deg) {
+    if (!byte_mem::Client::IsLikelyUserPtr(addr)) return false;
+    pitch_deg = std::clamp(pitch_deg, -85.0f, 85.0f);
+    if (af.kind == EngineState::AIM_KIND_QUAT) {
+        float q[4]{};
+        UnityEulerToQuat(pitch_deg, WrapAngle180(yaw_deg), q);
+        return cli.WriteRaw(addr, q, sizeof(q));
+    } else if (af.kind == EngineState::AIM_KIND_EULER_PY || af.kind == EngineState::AIM_KIND_EULER_YP) {
+        const float out_p = af.pitch_neg_up ? pitch_deg : -pitch_deg;
+        const float out_y = af.yaw_360 ? WrapAngle360(yaw_deg) : WrapAngle180(yaw_deg);
+        float v[2];
+        if (af.kind == EngineState::AIM_KIND_EULER_PY) { v[0] = out_p; v[1] = out_y; }
+        else { v[0] = out_y; v[1] = out_p; }
+        return cli.WriteRaw(addr, v, sizeof(v));
+    }
+    return false;
+}
+
+static void StepLiveAimScanner(const byte_mem::Client& cli, uint64_t local_pawn, uint64_t local_ctrl,
+                               float cam_pitch, float cam_yaw, float cam_fx, float cam_fy, float cam_fz) {
+    auto scan_region = [&](uint64_t base, bool on_ctrl, size_t bytes, std::vector<EngineState::ScanCand>& out) {
+        if (!byte_mem::Client::IsLikelyUserPtr(base)) return;
+        std::vector<float> buf(bytes / sizeof(float), 0.0f);
+        if (!cli.ReadRaw(base, buf.data(), static_cast<uint32_t>(bytes))) return;
+        const size_t n = buf.size();
+        for (size_t i = 4; i + 4 <= n; ++i) {
+            const float f0 = buf[i], f1 = buf[i + 1], f2 = buf[i + 2], f3 = buf[i + 3];
+            if (std::isfinite(f0) && std::isfinite(f1) && std::isfinite(f2) && std::isfinite(f3)) {
+                const float n2 = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3;
+                if (std::fabs(n2 - 1.0f) < 0.015f) {
+                    float qfx = 0, qfy = 0, qfz = 1;
+                    QuatToUnityFwd(&buf[i], qfx, qfy, qfz);
+                    const float dot = qfx * cam_fx + qfy * cam_fy + qfz * cam_fz;
+                    if (dot > 0.975f) {
+                        out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_QUAT, false, true });
+                    }
+                }
+            }
+            if (std::isfinite(f0) && std::isfinite(f1)) {
+                if (std::fabs(f0) <= 89.5f && std::fabs(f1) <= 360.5f && (std::fabs(f0) > 0.1f || std::fabs(f1) > 0.1f)) {
+                    const float dy = std::fabs(WrapAngle180(f1 - cam_yaw));
+                    if (dy < 6.0f) {
+                        if (std::fabs(f0 - cam_pitch) < 6.0f) {
+                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_PY, (f1 > 180.0f), true });
+                        } else if (std::fabs(-f0 - cam_pitch) < 6.0f) {
+                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_PY, (f1 > 180.0f), false });
+                        }
+                    }
+                }
+                if (std::fabs(f1) <= 89.5f && std::fabs(f0) <= 360.5f && (std::fabs(f0) > 0.1f || std::fabs(f1) > 0.1f)) {
+                    const float dy = std::fabs(WrapAngle180(f0 - cam_yaw));
+                    if (dy < 6.0f) {
+                        if (std::fabs(f1 - cam_pitch) < 6.0f) {
+                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_YP, (f0 > 180.0f), true });
+                        } else if (std::fabs(-f1 - cam_pitch) < 6.0f) {
+                            out.push_back(EngineState::ScanCand{ on_ctrl, static_cast<uint32_t>(i * 4), EngineState::AIM_KIND_EULER_YP, (f0 > 180.0f), false });
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (!g_eng.scan_has_pose1) {
+        g_eng.scan_cands.clear();
+        scan_region(local_pawn, false, 0x2200, g_eng.scan_cands);
+        scan_region(local_ctrl, true,  0x0900, g_eng.scan_cands);
+        if (!g_eng.scan_cands.empty()) {
+            g_eng.scan_has_pose1 = true;
+            g_eng.scan_pose1_pitch = cam_pitch;
+            g_eng.scan_pose1_yaw   = cam_yaw;
+            char sbuf[96];
+            std::snprintf(sbuf, sizeof(sbuf), "Turn camera >8 deg to lock (%zu cands)", g_eng.scan_cands.size());
+            g_eng.aim_decode_status = sbuf;
+        } else {
+            g_eng.aim_decode_status = "Waiting for in-match pawn...";
+        }
+        return;
+    }
+
+    const float turned = std::hypot(cam_pitch - g_eng.scan_pose1_pitch, WrapAngle180(cam_yaw - g_eng.scan_pose1_yaw));
+    if (turned < 8.0f) return;
+
+    for (const auto& c : g_eng.scan_cands) {
+        EngineState::AimFieldTarget test{};
+        test.valid = true;
+        test.on_ctrl = c.on_ctrl;
+        test.hops = 1;
+        test.off1 = c.off;
+        test.kind = c.kind;
+        test.yaw_360 = c.yaw_360;
+        test.pitch_neg_up = c.pitch_neg_up;
+        const uint64_t addr = ResolveAimFieldAddress(cli, test, local_pawn, local_ctrl);
+        float rp = 0.0f, ry = 0.0f;
+        if (ReadAimFieldPitchYaw(cli, test, addr, rp, ry)) {
+            if (std::fabs(rp - cam_pitch) < 5.0f && std::fabs(WrapAngle180(ry - cam_yaw)) < 5.0f) {
+                test.verified = true;
+                g_eng.aim_field = test;
+                g_eng.scan_has_pose1 = false;
+                g_eng.scan_cands.clear();
+                char sbuf[96];
+                std::snprintf(sbuf, sizeof(sbuf), "LOCKED [%s %s+0x%X]",
+                              c.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
+                              c.on_ctrl ? "Ctrl" : "Pawn", c.off);
+                g_eng.aim_decode_status = sbuf;
+                return;
+            }
+        }
+    }
+
+    g_eng.scan_has_pose1 = false;
+    g_eng.scan_cands.clear();
+}
+
+static void DumpLiveProbeFile(const byte_mem::Client& cli, const WorldSnapshot& ws) {
+    FILE* f = std::fopen(kProbeOutPath, "w");
+    if (!f) {
+        SetToast("Probe write failed");
+        return;
+    }
+    std::fprintf(f, "=== BYTE Stage 2.10 Live Probe ===\n");
+    std::fprintf(f, "PID=%d Unity=0x%llx MatchGame=0x%llx LocalCtrl=0x%llx LocalPawn=0x%llx\n",
+                 ws.codm_pid,
+                 static_cast<unsigned long long>(ws.unity_base),
+                 static_cast<unsigned long long>(ws.match_game),
+                 static_cast<unsigned long long>(ws.local_ctrl),
+                 static_cast<unsigned long long>(ws.local_pawn));
+    std::fprintf(f, "SkillsDecoded: %s\n", g_eng.skill_decode_status.c_str());
+    std::fprintf(f, "AimStatus: %s (valid=%d verified=%d on_ctrl=%d hops=%d off1=0x%X off2=0x%X kind=%d)\n",
+                 g_eng.aim_decode_status.c_str(),
+                 g_eng.aim_field.valid ? 1 : 0, g_eng.aim_field.verified ? 1 : 0,
+                 g_eng.aim_field.on_ctrl ? 1 : 0, g_eng.aim_field.hops,
+                 g_eng.aim_field.off1, g_eng.aim_field.off2, static_cast<int>(g_eng.aim_field.kind));
+    std::fprintf(f, "IsAiming: valid=%d hops=%d off1=0x%X off2=0x%X | IsFiring: valid=%d hops=%d off1=0x%X off2=0x%X\n",
+                 g_eng.chain_is_aiming.valid ? 1 : 0, g_eng.chain_is_aiming.hops, g_eng.chain_is_aiming.off1, g_eng.chain_is_aiming.off2,
+                 g_eng.chain_is_firing.valid ? 1 : 0, g_eng.chain_is_firing.hops, g_eng.chain_is_firing.off1, g_eng.chain_is_firing.off2);
+    std::fprintf(f, "LocalSkill: chip=%d ult=%d\n", ws.local_chip_skill, ws.local_ult_skill);
+
+    auto dump_insns = [&](const char* name, uint64_t rva) {
+        uint32_t ins[16]{};
+        if (ws.unity_base && cli.ReadRaw(ws.unity_base + rva, ins, sizeof(ins))) {
+            std::fprintf(f, "%s (0x%llx):", name, static_cast<unsigned long long>(rva));
+            for (int i = 0; i < 16; ++i) std::fprintf(f, " %08X", ins[i]);
+            std::fprintf(f, "\n");
+        }
+    };
+    dump_insns("set_AimRotation", codm::kRvaPawnSetAimRotation);
+    dump_insns("IsAiming",        codm::kRvaPawnIsAiming);
+    dump_insns("get_IsFiring",    codm::kRvaPawnGetIsFiring);
+    dump_insns("GetAssitAimSpeed",codm::kRvaGetAssitAimSpeed);
+
+    std::fprintf(f, "\n--- Live Enemy Skill IDs (%zu enemies) ---\n", ws.enemies.size());
+    for (const auto& e : ws.enemies) {
+        std::fprintf(f, "nick=%s bot=%d chip=%d ult=%d wild=%d small=%d dist=%.1f\n",
+                     e.nick.c_str(), e.is_bot ? 1 : 0,
+                     e.chip_skill_id, e.ult_skill_id, e.wildcard_skill_id, e.small_skill_id, e.dist);
+    }
+    std::fclose(f);
+    SetToast("Dumped /data/local/tmp/byte_probe.txt");
 }
 
 // =========================================================================
@@ -1778,8 +1933,12 @@ static void ReaderThreadMain() {
                 g_eng.orig_colliders.clear();
                 g_eng.orig_bounds.clear();
                 g_eng.hitbox_applied_any = false;
-                g_eng.skills_decoded = false;
+                g_eng.decoders_ready = false;
+                g_eng.aim_field = EngineState::AimFieldTarget{};
+                g_eng.scan_has_pose1 = false;
+                g_eng.scan_cands.clear();
                 g_eng.skill_decode_status = "waiting...";
+                g_eng.aim_decode_status = "waiting...";
             }
             if (cached_pid > 0) {
                 cli.SetTargetPid(cached_pid);
@@ -1795,26 +1954,46 @@ static void ReaderThreadMain() {
         ws.unity_base = cached_unity;
 
         if (cached_pid > 0 && cached_unity != 0) {
-            if (!g_eng.skills_decoded) {
-                g_eng.chain_chip_skill  = DecodeIl2CppIntGetter(cli, cached_unity, codm::kRvaGetChipUltSkillId, 0);
-                g_eng.chain_ult_skill   = DecodeIl2CppIntGetter(cli, cached_unity, codm::kRvaGetUltSkillId, static_cast<uint32_t>(codm::kInfoUltSkillId));
-                g_eng.chain_wild_skill  = DecodeIl2CppIntGetter(cli, cached_unity, codm::kRvaGetWildCardSkillId, static_cast<uint32_t>(codm::kInfoWildCardSkillId));
-                g_eng.chain_small_skill = DecodeIl2CppIntGetter(cli, cached_unity, codm::kRvaGetSmallUltSkillId, static_cast<uint32_t>(codm::kInfoSmallSkillId));
-                g_eng.skills_decoded = true;
+            if (!g_eng.decoders_ready) {
+                g_eng.chain_chip_skill  = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetChipUltSkillId, false, 0);
+                g_eng.chain_ult_skill   = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetUltSkillId, false, static_cast<uint32_t>(codm::kInfoUltSkillId));
+                g_eng.chain_wild_skill  = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetWildCardSkillId, false, static_cast<uint32_t>(codm::kInfoWildCardSkillId));
+                g_eng.chain_small_skill = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaGetSmallUltSkillId, false, static_cast<uint32_t>(codm::kInfoSmallSkillId));
+                g_eng.chain_is_aiming   = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaPawnIsAiming, true, 0);
+                g_eng.chain_is_firing   = DecodeIl2CppScalarGetter(cli, cached_unity, codm::kRvaPawnGetIsFiring, true, 0);
+                g_eng.aim_field         = DecodeAimRotationSetter(cli, cached_unity, codm::kRvaPawnSetAimRotation);
+                g_eng.decoders_ready    = true;
+
                 char sbuf[96];
-                if (g_eng.chain_chip_skill.valid && g_eng.chain_chip_skill.hops == 2) {
-                    std::snprintf(sbuf, sizeof(sbuf), "Chip:0x%X->0x%X Ult:0x%X",
-                                  g_eng.chain_chip_skill.off1, g_eng.chain_chip_skill.off2, g_eng.chain_ult_skill.off1);
-                } else if (g_eng.chain_chip_skill.valid) {
+                if (g_eng.chain_chip_skill.valid) {
                     std::snprintf(sbuf, sizeof(sbuf), "Chip:0x%X Ult:0x%X",
                                   g_eng.chain_chip_skill.off1, g_eng.chain_ult_skill.off1);
                 } else {
-                    std::snprintf(sbuf, sizeof(sbuf), "Ult:0x%X Wild:0x%X Sm:0x%X",
-                                  g_eng.chain_ult_skill.off1, g_eng.chain_wild_skill.off1, g_eng.chain_small_skill.off1);
+                    std::snprintf(sbuf, sizeof(sbuf), "Ult:0x%X Wild:0x%X",
+                                  g_eng.chain_ult_skill.off1, g_eng.chain_wild_skill.off1);
                 }
                 g_eng.skill_decode_status = sbuf;
+
+                if (g_eng.aim_field.valid) {
+                    char abuf[96];
+                    std::snprintf(abuf, sizeof(abuf), "DECODED [%s 0x%X] - verifying...",
+                                  g_eng.aim_field.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
+                                  g_eng.aim_field.off1);
+                    g_eng.aim_decode_status = abuf;
+                } else {
+                    g_eng.aim_decode_status = "Turn camera in-match to auto-lock";
+                }
             }
+
+            if (g_eng.rescan_aim_req.exchange(false)) {
+                g_eng.aim_field = EngineState::AimFieldTarget{};
+                g_eng.scan_has_pose1 = false;
+                g_eng.scan_cands.clear();
+                g_eng.aim_decode_status = "Rescanning - turn camera >8 deg";
+            }
+
             ws.skill_decode_status = g_eng.skill_decode_status;
+
             cli.ReadChain<uint64_t>(cached_unity,
                 { codm::kRvaMatchGameTypeInfoSlot, 0x0ULL,
                   codm::kIl2CppStaticFieldsOff, codm::kMatchGameStaticOff },
@@ -1823,15 +2002,27 @@ static void ReaderThreadMain() {
 
             cli.ReadChain<uint64_t>(cached_unity,
                 { codm::kRvaLocalPawnTypeInfoSlot, 0x0ULL,
-                  codm::kIl2CppStaticFieldsOff, 0x0ULL,
-                  codm::kLocalPawnCtrlFieldOff },
-                ws.local_pawn);
-            ws.local_pawn = byte_mem::Client::UntagUserPtr(ws.local_pawn);
+                  codm::kIl2CppStaticFieldsOff, 0x0ULL },
+                ws.local_ctrl);
+            ws.local_ctrl = byte_mem::Client::UntagUserPtr(ws.local_ctrl);
+            if (byte_mem::Client::IsLikelyUserPtr(ws.local_ctrl)) {
+                cli.Read<uint64_t>(ws.local_ctrl + codm::kLocalPawnCtrlFieldOff, ws.local_pawn);
+                ws.local_pawn = byte_mem::Client::UntagUserPtr(ws.local_pawn);
+            }
 
             uint32_t local_player_id = 0;
             if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
-                cli.ReadChain<uint32_t>(ws.local_pawn,
-                    { codm::kPawnPlayerInfo, codm::kInfoPlayerId }, local_player_id);
+                uint64_t lp_info = 0;
+                if (cli.Read<uint64_t>(ws.local_pawn + codm::kPawnPlayerInfo, lp_info)) {
+                    lp_info = byte_mem::Client::UntagUserPtr(lp_info);
+                    if (byte_mem::Client::IsLikelyUserPtr(lp_info)) {
+                        cli.Read<uint32_t>(lp_info + codm::kInfoPlayerId, local_player_id);
+                        ws.local_chip_skill = ReadIntChain(cli, lp_info, g_eng.chain_chip_skill);
+                        ws.local_ult_skill  = ReadIntChain(cli, lp_info, g_eng.chain_ult_skill);
+                    }
+                }
+                ws.local_is_aiming = ReadBoolChain(cli, ws.local_pawn, g_eng.chain_is_aiming);
+                ws.local_is_firing = ReadBoolChain(cli, ws.local_pawn, g_eng.chain_is_firing);
             }
 
             uint64_t ncam = 0;
@@ -1845,6 +2036,10 @@ static void ReaderThreadMain() {
                         if (std::isfinite(hlen) && hlen > 0.05f) {
                             ws.cam_fwd_x = ws.vp[3] / hlen;
                             ws.cam_fwd_z = ws.vp[11] / hlen;
+                        }
+                        const float flen3 = std::sqrt(ws.vp[3] * ws.vp[3] + ws.vp[7] * ws.vp[7] + ws.vp[11] * ws.vp[11]);
+                        if (std::isfinite(flen3) && flen3 > 0.05f) {
+                            ws.cam_fwd_y = ws.vp[7] / flen3;
                         }
                         ws.has_cam_pos = SolveCameraWorldPosFromVP(ws.vp, ws.cam_pos);
                     }
@@ -1921,10 +2116,10 @@ static void ReaderThreadMain() {
                                     if (cli.Read<uint64_t>(pawn + codm::kPawnPlayerInfo, pinfo)) {
                                         pinfo = byte_mem::Client::UntagUserPtr(pinfo);
                                         if (byte_mem::Client::IsLikelyUserPtr(pinfo)) {
-                                            ps.chip_skill_id     = ReadSkillChainVal(cli, pinfo, g_eng.chain_chip_skill);
-                                            ps.ult_skill_id      = ReadSkillChainVal(cli, pinfo, g_eng.chain_ult_skill);
-                                            ps.wildcard_skill_id = ReadSkillChainVal(cli, pinfo, g_eng.chain_wild_skill);
-                                            ps.small_skill_id    = ReadSkillChainVal(cli, pinfo, g_eng.chain_small_skill);
+                                            ps.chip_skill_id     = ReadIntChain(cli, pinfo, g_eng.chain_chip_skill);
+                                            ps.ult_skill_id      = ReadIntChain(cli, pinfo, g_eng.chain_ult_skill);
+                                            ps.wildcard_skill_id = ReadIntChain(cli, pinfo, g_eng.chain_wild_skill);
+                                            ps.small_skill_id    = ReadIntChain(cli, pinfo, g_eng.chain_small_skill);
                                         }
                                     }
                                 }
@@ -1947,7 +2142,7 @@ static void ReaderThreadMain() {
                                     continue;
                                 }
 
-                                if (ps.has_pos && (cfg.esp_closest_lock || cfg.touch_aim_enabled)) {
+                                if (ps.has_pos && (cfg.esp_closest_lock || cfg.soft_aim_enabled)) {
                                     ps.has_neck_pos = ReadPawnFieldTransform(cli, pawn, codm::kPawnNeckBone, ps.neck)
                                                       && Vec3Dist(ps.neck, ps.head) < 0.70f;
                                     ps.has_chest_pos = ReadPawnFieldTransform(cli, pawn, codm::kPawnSpineBone, ps.chest)
@@ -1989,6 +2184,120 @@ static void ReaderThreadMain() {
 
             if (!cfg.hitbox_enabled || g_eng.force_restore_hitboxes.exchange(false)) {
                 RestoreAllHitboxes(cli);
+            }
+
+            // Stage 2.10 External Soft Aimlock: verify/scan aim field & apply smooth angular pull (100 Hz)
+            if (ws.has_vp && ws.has_cam_pos && byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
+                const float flen3 = std::sqrt(ws.vp[3] * ws.vp[3] + ws.vp[7] * ws.vp[7] + ws.vp[11] * ws.vp[11]);
+                const float cfx = (flen3 > 0.05f) ? (ws.vp[3] / flen3) : ws.cam_fwd_x;
+                const float cfy = (flen3 > 0.05f) ? (ws.vp[7] / flen3) : ws.cam_fwd_y;
+                const float cfz = (flen3 > 0.05f) ? (ws.vp[11] / flen3) : ws.cam_fwd_z;
+                float cam_p = 0.0f, cam_y = 0.0f;
+                DirToUnityPitchYaw(cfx, cfy, cfz, cam_p, cam_y);
+
+                if (g_eng.aim_field.valid && !g_eng.aim_field.verified) {
+                    const uint64_t addr = ResolveAimFieldAddress(cli, g_eng.aim_field, ws.local_pawn, ws.local_ctrl);
+                    float rp = 0.0f, ry = 0.0f;
+                    if (ReadAimFieldPitchYaw(cli, g_eng.aim_field, addr, rp, ry) &&
+                        std::fabs(rp - cam_p) < 12.0f && std::fabs(WrapAngle180(ry - cam_y)) < 12.0f) {
+                        g_eng.aim_field.verified = true;
+                        char abuf[96];
+                        std::snprintf(abuf, sizeof(abuf), "LOCKED [%s 0x%X]",
+                                      g_eng.aim_field.kind == EngineState::AIM_KIND_QUAT ? "QUAT" : "EULER",
+                                      g_eng.aim_field.off1);
+                        g_eng.aim_decode_status = abuf;
+                    } else {
+                        g_eng.aim_field.valid = false;
+                        g_eng.aim_decode_status = "Auto-scanning - turn camera >8 deg";
+                    }
+                }
+
+                if (!g_eng.aim_field.verified && (cfg.soft_aim_enabled || (cfg.menu_open && cfg.active_page == 2))) {
+                    if ((g_eng.reader_tick % 10u) == 0u) {
+                        StepLiveAimScanner(cli, ws.local_pawn, ws.local_ctrl, cam_p, cam_y, cfx, cfy, cfz);
+                    }
+                }
+
+                if (cfg.soft_aim_enabled && g_eng.aim_field.verified && !cfg.menu_open) {
+                    bool trigger_ok = false;
+                    const bool have_fire_dec = g_eng.chain_is_firing.valid;
+                    const bool have_ads_dec  = g_eng.chain_is_aiming.valid;
+                    if (cfg.soft_aim_trigger == 3) {
+                        trigger_ok = true;
+                    } else if (cfg.soft_aim_trigger == 1) {
+                        trigger_ok = have_fire_dec ? ws.local_is_firing : true;
+                    } else if (cfg.soft_aim_trigger == 2) {
+                        trigger_ok = have_ads_dec ? ws.local_is_aiming : true;
+                    } else {
+                        trigger_ok = (have_fire_dec || have_ads_dec) ? (ws.local_is_firing || ws.local_is_aiming) : true;
+                    }
+
+                    if (trigger_ok && !ws.enemies.empty()) {
+                        const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
+                        const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
+                        float best_d2d = FLT_MAX;
+                        byte_mem::Vec3 best_pt{};
+                        bool has_best = false;
+
+                        for (const auto& e : ws.enemies) {
+                            if (!e.alive || !e.has_pos) continue;
+                            if (cfg.hide_bots && e.is_bot) continue;
+                            if (cfg.soft_aim_skip_bots && e.is_bot) continue;
+                            if (e.dist > cfg.soft_aim_max_dist) continue;
+
+                            byte_mem::Vec3 pt = e.head;
+                            if (cfg.soft_aim_bone == 1) {
+                                pt = e.has_neck_pos ? e.neck : byte_mem::Vec3{ e.head.x, e.head.y - 0.16f, e.head.z };
+                            } else if (cfg.soft_aim_bone == 2) {
+                                pt = e.has_chest_pos ? e.chest : byte_mem::Vec3{ e.head.x, e.head.y - 0.36f, e.head.z };
+                            }
+                            float sx = 0, sy = 0, wv = 0;
+                            if (ProjectColMajor(ws.vp, pt, sw, sh, sx, sy, wv)) {
+                                const float d2d = std::hypot(sx - sw * 0.5f, sy - sh * 0.5f);
+                                if (d2d <= cfg.soft_aim_fov && d2d < best_d2d) {
+                                    best_d2d = d2d;
+                                    best_pt = pt;
+                                    has_best = true;
+                                }
+                            }
+                        }
+
+                        if (has_best) {
+                            const uint64_t addr = ResolveAimFieldAddress(cli, g_eng.aim_field, ws.local_pawn, ws.local_ctrl);
+                            float cur_p = 0.0f, cur_y = 0.0f;
+                            if (ReadAimFieldPitchYaw(cli, g_eng.aim_field, addr, cur_p, cur_y) &&
+                                std::fabs(cur_p - cam_p) < 35.0f && std::fabs(WrapAngle180(cur_y - cam_y)) < 35.0f) {
+                                float tgt_p = 0.0f, tgt_y = 0.0f;
+                                DirToUnityPitchYaw(best_pt.x - ws.cam_pos.x,
+                                                   best_pt.y - ws.cam_pos.y,
+                                                   best_pt.z - ws.cam_pos.z,
+                                                   tgt_p, tgt_y);
+                                const float dp = tgt_p - cur_p;
+                                const float dy = WrapAngle180(tgt_y - cur_y);
+                                const float ang_err = std::hypot(dp, dy);
+                                const float dz = cfg.soft_aim_humanize ? 0.30f : 0.08f;
+                                if (ang_err > dz && ang_err < 45.0f) {
+                                    const float sm = std::clamp(cfg.soft_aim_smooth, 2.0f, 20.0f);
+                                    const float mx = std::clamp(cfg.soft_aim_max_step, 0.5f, 8.0f);
+                                    float step_p = dp / sm;
+                                    float step_y = dy / sm;
+                                    const float step_len = std::hypot(step_p, step_y);
+                                    if (step_len > mx && step_len > 1e-4f) {
+                                        const float k = mx / step_len;
+                                        step_p *= k;
+                                        step_y *= k;
+                                    }
+                                    WriteAimFieldPitchYaw(cli, g_eng.aim_field, addr, cur_p + step_p, cur_y + step_y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ws.aim_lock_status = g_eng.aim_decode_status;
+            if (g_eng.dump_probe_req.exchange(false)) {
+                DumpLiveProbeFile(cli, ws);
             }
 
             if (cfg.server_hud && (++net_tick % 40) == 0) {
@@ -2369,10 +2678,10 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
     const float boxThick  = 1.4f * uiScale;
     const bool useGhibliStyle = (cfg.esp_style == 1);
 
-    // Draw Touch-Aim FOV circle when Touch Aim is active (even if separate crosshair FOV is off)
-    if (cfg.touch_aim_enabled && cfg.touch_aim_fov > 10.0f) {
+    // Draw Soft Aimlock FOV circle when Soft Aim is active
+    if (cfg.soft_aim_enabled && cfg.soft_aim_fov > 10.0f) {
         const ImVec2 center(sw * 0.5f, sh * 0.5f);
-        draw->AddCircle(center, cfg.touch_aim_fov, WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.52f), 44, 1.5f);
+        draw->AddCircle(center, cfg.soft_aim_fov, WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.52f), 44, 1.5f);
     }
     if (cfg.esp_enabled && cfg.crosshair_fov && cfg.fov_radius > 1.0f) {
         const ImVec2 center(sw * 0.5f, sh * 0.5f);
@@ -2398,7 +2707,7 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
     // Stage 2.8 Closest Enemy Lock & Directional Threat Warning trackers
     EngineState::LockedTarget bestLock{};
     float bestLockDist2D = FLT_MAX;
-    const float lockFov = cfg.touch_aim_enabled ? cfg.touch_aim_fov
+    const float lockFov = cfg.soft_aim_enabled ? cfg.soft_aim_fov
                         : (cfg.crosshair_fov ? cfg.fov_radius : std::min(sw, sh) * 0.32f);
 
     bool hasThreat = false;
@@ -2407,7 +2716,7 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
     const char* threatDir = "NEAR";
     int threatCount = 0;
 
-    if ((cfg.esp_enabled || cfg.touch_aim_enabled || cfg.esp_closest_lock || cfg.esp_threat_warn) && ws.has_vp) {
+    if ((cfg.esp_enabled || cfg.soft_aim_enabled || cfg.esp_closest_lock || cfg.esp_threat_warn) && ws.has_vp) {
         for (const auto& e : ws.enemies) {
             if (!e.alive || !e.has_pos) continue;
             if (cfg.hide_bots && e.is_bot) continue;
@@ -2463,12 +2772,12 @@ static void RenderOriginalEsp(const WorldSnapshot& ws, const OverlayConfig& cfg,
             if (!inFront) continue;
 
             // Closest Enemy Lock / Touch-Aim target selection (strictly inside FOV)
-            if ((cfg.esp_closest_lock || cfg.touch_aim_enabled) &&
-                (!cfg.touch_aim_skip_bots || !e.is_bot)) {
+            if ((cfg.esp_closest_lock || cfg.soft_aim_enabled) &&
+                (!cfg.soft_aim_skip_bots || !e.is_bot)) {
                 byte_mem::Vec3 aimPt = e.head;
-                if (cfg.touch_aim_bone == 1) {
+                if (cfg.soft_aim_bone == 1) {
                     aimPt = e.has_neck_pos ? e.neck : byte_mem::Vec3{ e.head.x, e.head.y - 0.16f, e.head.z };
-                } else if (cfg.touch_aim_bone == 2) {
+                } else if (cfg.soft_aim_bone == 2) {
                     aimPt = e.has_chest_pos ? e.chest : byte_mem::Vec3{ e.head.x, e.head.y - 0.36f, e.head.z };
                 }
                 float ax = hx, ay = hy, aw = hw;
@@ -3377,13 +3686,13 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
         const float topMidY = topY + topH * 0.5f;
 
         {
-            const char* modeLbl = cfg.hitbox_enabled ? "READ+WRITE" : (cfg.touch_aim_enabled ? "RO + TOUCH AIM" : "READ-ONLY SAFE");
+            const char* modeLbl = (cfg.hitbox_enabled || cfg.soft_aim_enabled) ? "READ+WRITE" : "READ-ONLY SAFE";
             const ImVec2 msz = CalcFontSz(modeLbl, 12.2f * S, true);
             const float pw = msz.x + 30.0f * S;
             const ImVec2 p0(pos.x + 18.0f * S, topY);
             const ImVec2 p1(p0.x + pw, topY + topH);
             DrawStudioRect(d, p0, p1, topH * 0.5f, cardBg, border, 1.0f, dark, op, false);
-            const ImU32 dot = cfg.hitbox_enabled ? IM_COL32(242, 164, 56, 255) : IM_COL32(74, 214, 136, 255);
+            const ImU32 dot = (cfg.hitbox_enabled || cfg.soft_aim_enabled) ? IM_COL32(242, 164, 56, 255) : IM_COL32(74, 214, 136, 255);
             d->AddCircleFilled(ImVec2(p0.x + 13.0f * S, topMidY), 3.8f * S, WithAlphaU32(dot, op), 14);
             DrawUiText(d, ImVec2(p0.x + 22.0f * S, p0.y + (topH - msz.y) * 0.5f), 12.2f * S, ink, modeLbl, true);
         }
@@ -3476,7 +3785,7 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
         const float bodyTopY = topY + topH + 14.0f * S;
         const float bodyBotY = end.y - 16.0f * S;
 
-        static const char* kNavNames[6] = { "Home", "Visuals", "Touch Aim", "Radar", "Hitbox", "Settings" };
+        static const char* kNavNames[6] = { "Home", "Visuals", "Soft Aim", "Radar", "Hitbox", "Settings" };
         const float btnD = 38.0f * S;
         const float btnGap = 8.0f * S;
         for (int i = 0; i < 6; ++i) {
@@ -3547,13 +3856,13 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(accent, 0.45f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "Stage 2.9 — Pure External Engine", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 12.0f * S), 16.5f * S, ink, "Stage 2.10 - Pure External Engine", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "CODM PID: %d  |  PLY: %d  BOT: %d  |  VP: %s",
                               ws.codm_pid, ws.total_real, ws.total_bots, ws.has_vp ? "LOCKED" : "WAIT");
-                std::snprintf(st2, sizeof(st2), "Driver: %s  |  Skills: %s",
-                              g_eng.dev_path.c_str(),
-                              ws.skill_decode_status.empty() ? "waiting..." : ws.skill_decode_status.c_str());
+                const int32_t my_sk = (ws.local_chip_skill > 0) ? ws.local_chip_skill : ws.local_ult_skill;
+                std::snprintf(st2, sizeof(st2), "Skills: %s  |  MySkill: %d",
+                              ws.skill_decode_status.empty() ? "wait" : ws.skill_decode_status.c_str(), my_sk);
                 DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 38.0f * S), 13.0f * S, WithAlphaU32(accent, op), st1, true);
                 DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 58.0f * S), 12.2f * S, muted, st2, false);
                 ImGui::SetCursorScreenPos(ImVec2(hp0.x, hp1.y + 10.0f * S));
@@ -3621,42 +3930,83 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                     DrawStudioSliderCard("##esp_fr", "FOV Radius", &cfg.fov_radius, 40.0f, 420.0f, "%.0f px", availW, S, cfg);
                 }
                 DrawStudioSliderCard("##esp_st", "Skeleton Thickness", &cfg.skel_thick, 1.0f, 3.5f, "%.1f px", availW, S, cfg);
-                ImGui::Dummy(ImVec2(1.0f, 16.0f * S));
+                {
+                    ImDrawList* cd = ImGui::GetWindowDrawList();
+                    const ImVec2 skRow = ImGui::GetCursorScreenPos();
+                    const float shb = 40.0f * S;
+                    ImGui::SetCursorScreenPos(skRow);
+                    ImGui::InvisibleButton("##v_rld_sk", ImVec2(halfW, shb));
+                    if (IsScrollSafeTap()) LoadCustomSkillMap(true);
+                    DrawStudioRect(cd, skRow, ImVec2(skRow.x + halfW, skRow.y + shb), 12.0f * S, cardBg, border, 1.0f, dark, op, false);
+                    const char* rlt = "Reload byte_skills.ini";
+                    const ImVec2 rls = CalcFontSz(rlt, 12.8f * S, true);
+                    DrawUiText(cd, ImVec2(skRow.x + (halfW - rls.x) * 0.5f, skRow.y + (shb - rls.y) * 0.5f), 12.8f * S, ink, rlt, true);
+
+                    const ImVec2 pr0(skRow.x + halfW + colGap, skRow.y);
+                    ImGui::SetCursorScreenPos(pr0);
+                    ImGui::InvisibleButton("##v_dmp_sk", ImVec2(halfW, shb));
+                    if (IsScrollSafeTap()) g_eng.dump_probe_req.store(true);
+                    DrawStudioRect(cd, pr0, ImVec2(pr0.x + halfW, pr0.y + shb), 12.0f * S, cardBg, WithAlphaU32(accent, 0.55f * op), 1.0f, dark, op, false);
+                    const char* dmt = "Log Live Skill IDs";
+                    const ImVec2 dms = CalcFontSz(dmt, 12.8f * S, true);
+                    DrawUiText(cd, ImVec2(pr0.x + (halfW - dms.x) * 0.5f, pr0.y + (shb - dms.y) * 0.5f), 12.8f * S, ink, dmt, true);
+                    ImGui::SetCursorScreenPos(ImVec2(skRow.x, skRow.y + shb + 16.0f * S));
+                }
             } else if (cfg.active_page == 2) {
                 const ImVec2 ab0 = ImGui::GetCursorScreenPos();
                 const ImVec2 ab1(ab0.x + availW, ab0.y + 58.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
-                bool can_wr = false;
-                int slot_idx = 9;
-                {
-                    std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-                    can_wr = g_eng.phys_can_write;
-                    slot_idx = g_eng.aim_slot;
-                }
                 char astat[128];
-                std::snprintf(astat, sizeof(astat), "Single-Device Physical Slot #%d: %s (Zero Game Writes)",
-                              slot_idx, can_wr ? "READY" : "NO WRITE PERM");
-                DrawStudioRect(cd, ab0, ab1, 13.0f * S, cardBg,
-                               WithAlphaU32(can_wr ? accent : IM_COL32(236, 76, 86, 255), 0.55f * op), 1.1f, dark, op, false);
+                std::snprintf(astat, sizeof(astat), "External Soft Aimlock: %s",
+                              ws.aim_lock_status.empty() ? "waiting..." : ws.aim_lock_status.c_str());
+                DrawStudioRect(cd, ab0, ab1, 13.0f * S, cardBg, WithAlphaU32(accent, 0.55f * op), 1.1f, dark, op, false);
                 DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 9.0f * S), 13.5f * S, ink, astat, true);
-                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 31.0f * S), 11.6f * S, muted, "No uinput! Drag FIRE ZONE over shoot button & LOOK PAD over empty right camera space.", false);
+                char asub[128];
+                std::snprintf(asub, sizeof(asub), "Zero touch bugs & zero .text hooks | Fire:%s ADS:%s",
+                              ws.local_is_firing ? "YES" : "no", ws.local_is_aiming ? "YES" : "no");
+                DrawUiText(cd, ImVec2(ab0.x + 14.0f * S, ab0.y + 31.0f * S), 11.6f * S, muted, asub, false);
                 ImGui::SetCursorScreenPos(ImVec2(ab0.x, ab1.y + 10.0f * S));
 
-                two_col_toggles("##am_en", "Enable Touch Aim", "Physical slot inject", &cfg.touch_aim_enabled,
-                                "##am_fz", "Fire Zone Only", "Drag over shoot btn", &cfg.touch_aim_fire_zone_only);
-                two_col_toggles("##am_hm", "Humanize Curve", "Taper + micro-jitter", &cfg.touch_aim_humanize,
-                                "##am_sb", "Skip Bots", "Real players only", &cfg.touch_aim_skip_bots);
+                two_col_toggles("##am_en", "Enable Soft Aimlock", "Smooth angle pull", &cfg.soft_aim_enabled,
+                                "##am_hm", "Humanize Deadzone", "No crosshair jitter", &cfg.soft_aim_humanize);
+                two_col_toggles("##am_sb", "Skip Bots", "Real players only", &cfg.soft_aim_skip_bots,
+                                "##am_lk", "Show Lock Reticle", "FOV diamond + HUD", &cfg.esp_closest_lock);
+
+                static const char* kTrigs[4] = { "Fire/ADS", "Fire Only", "ADS Only", "Always" };
+                DrawStudioSegmentRow("##am_tg", "Aim Trigger Mode", &cfg.soft_aim_trigger, kTrigs, 4, availW, S, cfg);
 
                 static const char* kBones[3] = { "Head", "Neck", "Chest" };
-                DrawStudioSegmentRow("##am_bn", "Target Aim Bone", &cfg.touch_aim_bone, kBones, 3, availW, S, cfg);
-                DrawStudioSliderCard("##am_sn", "Touch Sensitivity Scale", &cfg.touch_aim_sens, 0.20f, 3.00f, "%.2fx", availW, S, cfg);
-                DrawStudioSliderCard("##am_sm", "Smoothness (Higher = Legit)", &cfg.touch_aim_smooth, 2.0f, 16.0f, "%.1f", availW, S, cfg);
-                DrawStudioSliderCard("##am_fv", "Aim FOV Radius", &cfg.touch_aim_fov, 40.0f, 360.0f, "%.0f px", availW, S, cfg);
-                DrawStudioSliderCard("##am_md", "Max Aim Distance", &cfg.touch_aim_max_dist, 20.0f, 220.0f, "%.0f m", availW, S, cfg);
-                if (cfg.touch_aim_fire_zone_only) {
-                    DrawStudioSliderCard("##am_fr", "Fire Zone Circle Size", &cfg.fire_zone_r, 45.0f, 160.0f, "%.0f px", availW, S, cfg);
+                DrawStudioSegmentRow("##am_bn", "Target Aim Bone", &cfg.soft_aim_bone, kBones, 3, availW, S, cfg);
+
+                DrawStudioSliderCard("##am_sm", "Smoothness (Higher = Softer)", &cfg.soft_aim_smooth, 2.0f, 20.0f, "%.1f", availW, S, cfg);
+                DrawStudioSliderCard("##am_ms", "Max Pull Speed (deg/tick)", &cfg.soft_aim_max_step, 0.5f, 8.0f, "%.1f deg", availW, S, cfg);
+                DrawStudioSliderCard("##am_fv", "Aim FOV Radius", &cfg.soft_aim_fov, 40.0f, 360.0f, "%.0f px", availW, S, cfg);
+                DrawStudioSliderCard("##am_md", "Max Aim Distance", &cfg.soft_aim_max_dist, 20.0f, 260.0f, "%.0f m", availW, S, cfg);
+
+                const ImVec2 btnRow = ImGui::GetCursorScreenPos();
+                const float bh = 42.0f * S;
+                ImGui::SetCursorScreenPos(btnRow);
+                ImGui::InvisibleButton("##am_rescan", ImVec2(halfW, bh));
+                if (IsScrollSafeTap()) {
+                    g_eng.rescan_aim_req.store(true);
+                    SetToast("Turn camera in-match to lock");
                 }
-                ImGui::Dummy(ImVec2(1.0f, 14.0f * S));
+                DrawStudioRect(cd, btnRow, ImVec2(btnRow.x + halfW, btnRow.y + bh), 12.0f * S, cardBg, border, 1.0f, dark, op, false);
+                const char* rsTxt = "Re-Scan Aim Field";
+                const ImVec2 rsSz = CalcFontSz(rsTxt, 13.0f * S, true);
+                DrawUiText(cd, ImVec2(btnRow.x + (halfW - rsSz.x) * 0.5f, btnRow.y + (bh - rsSz.y) * 0.5f), 13.0f * S, ink, rsTxt, true);
+
+                const ImVec2 dp0(btnRow.x + halfW + colGap, btnRow.y);
+                ImGui::SetCursorScreenPos(dp0);
+                ImGui::InvisibleButton("##am_probe", ImVec2(halfW, bh));
+                if (IsScrollSafeTap()) {
+                    g_eng.dump_probe_req.store(true);
+                }
+                DrawStudioRect(cd, dp0, ImVec2(dp0.x + halfW, dp0.y + bh), 12.0f * S, WithAlphaU32(accent, 0.85f * op), border, 1.0f, dark, op, false);
+                const char* dpTxt = "Dump Probe & Skill IDs";
+                const ImVec2 dpSz = CalcFontSz(dpTxt, 13.0f * S, true);
+                DrawUiText(cd, ImVec2(dp0.x + (halfW - dpSz.x) * 0.5f, dp0.y + (bh - dpSz.y) * 0.5f), 13.0f * S, IM_COL32(255, 255, 255, 255), dpTxt, true);
+                ImGui::SetCursorScreenPos(ImVec2(btnRow.x, btnRow.y + bh + 14.0f * S));
             } else if (cfg.active_page == 3) {
                 two_col_toggles("##r_en", "Circular 2D Radar", "Drag to move", &cfg.radar_enabled,
                                 "##r_rot", "Rotate With View", "Compass & FOV cone", &cfg.radar_rotate);
@@ -3747,7 +4097,7 @@ static void RenderStudioControlCenter(const WorldSnapshot& ws, OverlayConfig& cf
                     if (cfg.stretch_enabled) ApplyStretchScreenState(true, cfg.stretch_preset);
                 }
 
-                static const char* kRots[5] = { "Auto", "0°", "90°", "180°", "270°" };
+                static const char* kRots[5] = { "Auto", "0 deg", "90 deg", "180 deg", "270 deg" };
                 int ridx = cfg.touch_rot_override + 1;
                 if (DrawStudioSegmentRow("##st_rot", "Touch Rotation Override", &ridx, kRots, 5, availW, S, cfg)) {
                     cfg.touch_rot_override = ridx - 1;
@@ -3819,68 +4169,6 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
     }
 
     const float S = std::clamp(std::min(sw, sh) / 700.0f, 0.72f, 1.42f);
-
-    // Draggable Fire-Button Trigger Zone for Touch Aim
-    if (cfg.touch_aim_enabled && cfg.touch_aim_fire_zone_only) {
-        const float r = std::clamp(cfg.fire_zone_r, 45.0f, 160.0f);
-        const float cx = std::clamp(cfg.fire_zone_x * sw, r + 4.0f, std::max(r + 4.0f, sw - r - 4.0f));
-        const float cy = std::clamp(cfg.fire_zone_y * sh, r + 4.0f, std::max(r + 4.0f, sh - r - 4.0f));
-        if (cfg.menu_open) {
-            ImGui::SetNextWindowPos(ImVec2(cx - r, cy - r), ImGuiCond_Always);
-            ImGui::SetNextWindowSize(ImVec2(r * 2.0f, r * 2.0f), ImGuiCond_Always);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-            if (ImGui::Begin("##aim_fire_zone_drag", nullptr,
-                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground)) {
-                ImGui::SetCursorScreenPos(ImVec2(cx - r, cy - r));
-                ImGui::InvisibleButton("##fire_zone_hit", ImVec2(r * 2.0f, r * 2.0f));
-                if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 3.0f)) {
-                    cfg.fire_zone_x = std::clamp((cx + ImGui::GetIO().MouseDelta.x) / std::max(1.0f, sw), 0.05f, 0.95f);
-                    cfg.fire_zone_y = std::clamp((cy + ImGui::GetIO().MouseDelta.y) / std::max(1.0f, sh), 0.05f, 0.95f);
-                }
-                ImDrawList* fdl = ImGui::GetWindowDrawList();
-                const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-                fdl->AddCircleFilled(ImVec2(cx, cy), r, WithAlphaU32(acc, 0.16f), 32);
-                fdl->AddCircle(ImVec2(cx, cy), r, WithAlphaU32(acc, 0.90f), 32, 2.0f);
-                const ImVec2 tsz = CalcFontSz("FIRE ZONE", 13.0f * S, true);
-                DrawUiText(fdl, ImVec2(cx - tsz.x * 0.5f, cy - tsz.y * 0.5f), 13.0f * S, IM_COL32(255, 255, 255, 240), "FIRE ZONE", true);
-            }
-            ImGui::End();
-            ImGui::PopStyleVar(2);
-        } else {
-            ImGui::GetBackgroundDrawList()->AddCircle(ImVec2(cx, cy), r, WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.28f), 28, 1.2f);
-        }
-    }
-
-    // Draggable Virtual Camera LOOK PAD (only visible while menu is open so you can place it in empty right-side space!)
-    if (cfg.touch_aim_enabled && cfg.menu_open) {
-        const float pr = 46.0f * S;
-        const float lx = std::clamp(cfg.look_pad_x * sw, sw * 0.38f, sw * 0.88f);
-        const float ly = std::clamp(cfg.look_pad_y * sh, sh * 0.16f, sh * 0.84f);
-        ImGui::SetNextWindowPos(ImVec2(lx - pr, ly - pr), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(pr * 2.0f, pr * 2.0f), ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        if (ImGui::Begin("##aim_look_pad_drag", nullptr,
-                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground)) {
-            ImGui::SetCursorScreenPos(ImVec2(lx - pr, ly - pr));
-            ImGui::InvisibleButton("##look_pad_hit", ImVec2(pr * 2.0f, pr * 2.0f));
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 3.0f)) {
-                cfg.look_pad_x = std::clamp((lx + ImGui::GetIO().MouseDelta.x) / std::max(1.0f, sw), 0.38f, 0.88f);
-                cfg.look_pad_y = std::clamp((ly + ImGui::GetIO().MouseDelta.y) / std::max(1.0f, sh), 0.16f, 0.84f);
-            }
-            ImDrawList* ldl = ImGui::GetWindowDrawList();
-            const ImU32 cyanCol = IM_COL32(72, 204, 238, 255);
-            ldl->AddCircleFilled(ImVec2(lx, ly), pr, WithAlphaU32(cyanCol, 0.16f), 28);
-            ldl->AddCircle(ImVec2(lx, ly), pr, WithAlphaU32(cyanCol, 0.90f), 28, 1.8f);
-            const ImVec2 lsz = CalcFontSz("LOOK PAD", 11.5f * S, true);
-            DrawUiText(ldl, ImVec2(lx - lsz.x * 0.5f, ly - lsz.y * 0.5f), 11.5f * S, IM_COL32(255, 255, 255, 240), "LOOK PAD", true);
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
-    }
 
     RenderOriginalRadar2D(ws, cfg, sw, sh);
     RenderStudioControlCenter(ws, cfg, sw, sh, S);
@@ -4109,6 +4397,7 @@ JNIEXPORT jint JNICALL Java_ByteOverlayHost_nativeStart(
         std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
         LoadConfigFromFile(g_eng.cfg);
     }
+    LoadCustomSkillMap(false);
 
     ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
     if (!win) return -1;
@@ -4127,7 +4416,6 @@ JNIEXPORT jint JNICALL Java_ByteOverlayHost_nativeStart(
     g_eng.running.store(true);
     g_eng.touch_thread = std::thread(TouchThreadMain);
     g_eng.reader_thread = std::thread(ReaderThreadMain);
-    g_eng.aim_thread = std::thread(AimThreadMain);
     g_eng.render_thread = std::thread(RenderThreadMain);
     return 0;
 }
@@ -4147,7 +4435,6 @@ JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeSwapSurface(
 
 JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeStop(JNIEnv*, jclass) {
     g_eng.running.store(false);
-    if (g_eng.aim_thread.joinable()) g_eng.aim_thread.join();
     if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
     if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
     if (g_eng.touch_thread.joinable()) g_eng.touch_thread.join();

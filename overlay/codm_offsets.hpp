@@ -51,11 +51,17 @@ inline constexpr uint64_t kInfoUltSkillId           = 0x230ULL;
 inline constexpr uint64_t kInfoWildCardSkillId      = 0x234ULL;
 inline constexpr uint64_t kInfoSmallSkillId         = 0x280ULL;
 
-// Verified PlayerInfo skill getter RVAs (decoded read-only at runtime for BR ChipUltSkillID!)
+// Verified PlayerInfo skill getter RVAs (decoded read-only at runtime for BR ChipUltSkillID)
 inline constexpr uint64_t kRvaGetUltSkillId         = 0xA0B712CULL;
 inline constexpr uint64_t kRvaGetChipUltSkillId     = 0xA0B72D4ULL;
 inline constexpr uint64_t kRvaGetWildCardSkillId    = 0xA0B72DCULL;
 inline constexpr uint64_t kRvaGetSmallUltSkillId    = 0xA0B9A18ULL;
+
+// Verified Pawn aim/state RVAs (decoded read-only at runtime for External Soft Aimlock)
+inline constexpr uint64_t kRvaPawnSetAimRotation    = 0x5386048ULL;
+inline constexpr uint64_t kRvaPawnIsAiming          = 0x536BAE0ULL;
+inline constexpr uint64_t kRvaPawnGetIsFiring       = 0x5379778ULL;
+inline constexpr uint64_t kRvaGetAssitAimSpeed      = 0x66BD7F0ULL;
 
 inline constexpr uint64_t kColliderBoxX             = 0x14ULL;
 inline constexpr uint64_t kColliderBoxY             = 0x18ULL;
