@@ -57,12 +57,20 @@ inline constexpr uint64_t kRvaGetChipUltSkillId     = 0xA0B72D4ULL;
 inline constexpr uint64_t kRvaGetWildCardSkillId    = 0xA0B72DCULL;
 inline constexpr uint64_t kRvaGetSmallUltSkillId    = 0xA0B9A18ULL;
 
-// Verified Pawn aim/weapon/state RVAs (decoded read-only at runtime for External Soft Aimlock)
+// Verified Pawn aim rotation quaternions extracted directly from set_AimRotation (0x5386048) dump!
+inline constexpr uint32_t kPawnAimRot0              = 0x388U; // set_AimRotation primary store (x,y,z,w)
+inline constexpr uint32_t kPawnAimRot1              = 0x398U; // neighbor quaternion #1
+inline constexpr uint32_t kPawnAimRot2              = 0x3A8U; // neighbor quaternion #2
+inline constexpr uint32_t kPawnAimRot3              = 0x3B8U; // neighbor quaternion #3
+
+// Verified Pawn aim/weapon/assist RVAs (for runtime decode + native Aim Assist data probe)
 inline constexpr uint64_t kRvaPawnGetCurrentWeapon  = 0x535BE4CULL;
 inline constexpr uint64_t kRvaPawnSetAimRotation    = 0x5386048ULL;
 inline constexpr uint64_t kRvaPawnIsAiming          = 0x536BAE0ULL;
 inline constexpr uint64_t kRvaPawnGetIsFiring       = 0x5379778ULL;
 inline constexpr uint64_t kRvaGetAssitAimSpeed      = 0x66BD7F0ULL;
+inline constexpr uint64_t kRvaGetAssitAimSpeedImpl  = 0x49E7528ULL; // Tail-call target of GetAssitAimSpeed!
+inline constexpr uint64_t kRvaWeaponIsFiringImpl    = 0x5473DC8ULL; // Tail-call target of get_IsFiring
 
 inline constexpr uint64_t kColliderBoxX             = 0x14ULL;
 inline constexpr uint64_t kColliderBoxY             = 0x18ULL;

@@ -1,4 +1,4 @@
-name: GKI 6.1 Module & Overlay Pipeline (v4.4)
+name: GKI 6.1 Module & Overlay Pipeline (v4.5)
 
 on:
   workflow_dispatch:

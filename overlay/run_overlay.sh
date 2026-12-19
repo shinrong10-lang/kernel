@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Stage 2.11 — Hardened External Launcher (SELinux Enforcing Restore + Neutral Process Name + Auto wm Reset)
+# Stage 2.12 — Hardened External Launcher (SELinux Enforcing Restore + Neutral Process Name + Auto wm Reset)
 set -e
 
 DEV_NAME="${1:-diag_ipc0}"
@@ -39,7 +39,7 @@ else
 fi
 
 echo "[*] SELinux mode: $(getenforce 2>/dev/null || echo unknown)"
-echo "[*] Launching Stage 2.11 overlay host as system_helper..."
+echo "[*] Launching Stage 2.12 overlay host as system_helper..."
 
 # 3. Launch under a neutral process nice-name (blends into ps -A)
 CLASSPATH="${TMP_DIR}/byte_overlay.dex" app_process "${TMP_DIR}" --nice-name=system_helper ByteOverlayHost "/dev/${DEV_NAME}" "${TMP_DIR}/libbyte_overlay.so"
