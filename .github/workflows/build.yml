@@ -1,0 +1,105 @@
+name: Build BYTE GKI 6.1 Kernel Mod + Stage 2 External Luveun Overlay
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      ddk_image:
+        description: 'GKI android14-6.1 DDK image tag'
+        required: false
+        default: 'ghcr.io/ylarod/ddk-min:android14-6.1-20260313'
+      hide_module:
+        description: 'Hide module from lsmod/sysfs (0=test/rmmod ok, 1=stealth)'
+        required: false
+        default: '0'
+      silent_log:
+        description: 'Strip dmesg kernel logs (0=verbose test, 1=silent stealth)'
+        required: false
+        default: '0'
+
+jobs:
+  build_ko:
+    name: Build byte_mem.ko (GKI android14-6.1)
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ github.event.inputs.ddk_image || 'ghcr.io/ylarod/ddk-min:android14-6.1-20260313' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile byte_mem.ko
+        env:
+          BYTE_HIDE_MODULE: ${{ github.event.inputs.hide_module || '0' }}
+          BYTE_SILENT_LOG: ${{ github.event.inputs.silent_log || '0' }}
+        run: |
+          cd driver
+          make BYTE_HIDE_MODULE="$BYTE_HIDE_MODULE" BYTE_SILENT_LOG="$BYTE_SILENT_LOG"
+          ls -lh byte_mem.ko
+
+      - name: Upload byte_mem.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: byte_mem_ko-android14-6.1-v3.2
+          path: driver/byte_mem.ko
+
+  build_overlay:
+    name: Build Stage 2 External Luveun Overlay (ARM64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch Dear ImGui v1.91.5
+        run: |
+          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+
+      - name: Build libbyte_overlay.so (Android NDK ARM64)
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk-bundle}}"
+          if [ ! -d "$NDK_ROOT" ]; then
+            NDK_ROOT=$(ls -d "${ANDROID_HOME}/ndk/"* | sort -V | tail -n 1)
+          fi
+          CXX="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          echo "Using NDK C++: $CXX"
+
+          mkdir -p out_stage2
+                    "$CXX" -shared -fPIC -static-libstdc++ \
+            -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 \
+            -std=c++17 -O2 -Wall -Wextra -Werror \
+            -DIMGUI_IMPL_OPENGL_ES3 \
+            -Iinclude -Iclient -Ioverlay \
+            -Ithird_party/imgui -Ithird_party/imgui/backends \
+            overlay/byte_overlay.cpp \
+            third_party/imgui/imgui.cpp \
+            third_party/imgui/imgui_draw.cpp \
+            third_party/imgui/imgui_tables.cpp \
+            third_party/imgui/imgui_widgets.cpp \
+            third_party/imgui/backends/imgui_impl_opengl3.cpp \
+            -lEGL -lGLESv3 -landroid -llog \
+            -o out_stage2/libbyte_overlay.so
+          ls -lh out_stage2/libbyte_overlay.so
+
+      - name: Build byte_overlay.dex (Zero-APK app_process Host)
+        run: |
+          PLATFORM_JAR=$(ls "${ANDROID_HOME}/platforms/"android-*/android.jar | sort -V | tail -n 1)
+          D8_BIN=$(ls "${ANDROID_HOME}/build-tools/"*/d8 | sort -V | tail -n 1)
+          echo "Using android.jar: $PLATFORM_JAR"
+          echo "Using d8: $D8_BIN"
+
+          mkdir -p build_java
+          javac --release 11 -cp "$PLATFORM_JAR" -d build_java overlay/ByteOverlayHost.java
+          "$D8_BIN" --min-api 29 --output out_stage2 build_java/*.class
+          mv out_stage2/classes.dex out_stage2/byte_overlay.dex
+          cp overlay/run_overlay.sh out_stage2/run_overlay.sh
+          chmod 755 out_stage2/run_overlay.sh
+          ls -lh out_stage2/
+
+      - name: Upload Stage 2 Overlay Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: byte_overlay-arm64-stage2
+          path: |
+            out_stage2/libbyte_overlay.so
+            out_stage2/byte_overlay.dex
+            out_stage2/run_overlay.sh
