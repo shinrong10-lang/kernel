@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.10 Pure-External Visuals Overlay v3.10 (Fixed Lobby CharMove Latch +0x378, Live Pawn+0x084 RepMove Behind Walls)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.11 Pure-External Visuals Overlay v3.11 (True +0x378 CharMove, Live RepMove+0x0C Velocity Integration, Zero Dead-Husk Ghosts)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 131;
+static constexpr int kConfigVersion = 132;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -1064,8 +1064,7 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
                 else if (pnm == "ReplicatedMovement" && ptp == "StructProperty") { gr.actor_rep_move_off = off; }
             } else if (cls_nm == "Character" && pnm == "Mesh") {
                 gr.char_mesh_off = off;
-            } else if (gr.char_move_comp_off == 0 && ptp == "ObjectProperty" &&
-                       (pnm == "CharacterMovement" || ToLowerStr(pnm).find("movement") != std::string::npos)) {
+            } else if (cls_nm == "Character" && pnm == "CharacterMovement" && ptp == "ObjectProperty" && off < 0x480U) {
                 gr.char_move_comp_off = off;
             } else if ((cls_nm == "Pawn" || gr.pawn_player_state_off == 0) && pnm == "PlayerState" && ptp == "ObjectProperty") {
                 gr.pawn_player_state_off = off;
@@ -1150,8 +1149,9 @@ static void CalibrateCharMoveLiveOffsets(const byte_mem::Client& cli, CachedFNam
                                          GlobalReflectionCache& gr) {
     if (gr.cmov_calibrated || !IsValidPtr(local_pawn)) return;
 
-    // 1. Discover CharacterMovement pointer (+0x378 first -> proven SGCharacterMovementComponent in ab_live_debug_24.txt!)
-    if (gr.char_move_comp_off == 0) {
+    // 1. Discover CharacterMovement pointer (+0x378 first -> proven SGCharacterMovementComponent in ab_live_debug_25.txt!)
+    if (gr.char_move_comp_off == 0 || gr.char_move_comp_off >= 0x480U) {
+        gr.char_move_comp_off = 0;
         auto check_cm_slot = [&](uint32_t off) -> bool {
             uint64_t ptr = 0;
             if (!cli.Read<uint64_t>(local_pawn + off, ptr) || !IsValidPtr(ptr)) return false;
@@ -2598,6 +2598,15 @@ static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, 
                             }
                         }
                     }
+                    if (gr.actor_rep_move_off != 0 && out_vel && out_has_vel && !(*out_has_vel)) {
+                        byte_mem::Vec3 rv{};
+                        if (cli.Read(pawn + gr.actor_rep_move_off + 0x0CULL, rv) &&
+                            std::isfinite(rv.x) && std::isfinite(rv.y) && std::isfinite(rv.z) &&
+                            (rv.x*rv.x + rv.y*rv.y + rv.z*rv.z) < (1600.0f * 1600.0f)) {
+                            *out_vel = rv;
+                            *out_has_vel = true;
+                        }
+                    }
                     return true;
                 }
             }
@@ -2640,35 +2649,36 @@ static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, 
         }
     }
 
-    // 1c. AActor::ReplicatedMovement (AB Global custom FRepMovement: Location @ +0x00 [Pawn+0x084] proven live in ab_live_debug_24.txt!)
-    //     Also checks standard UE4 Location @ +0x18 as fallback. Updated by network layer EVEN BEHIND WALLS!
+    // 1c. AActor::ReplicatedMovement (+0x84):
+    //     Proven live in ab_live_debug_25.txt:
+    //       +0x00 (v0)  = Decoyed Location (~265m) -> only use if it diverges >5m from Root+0x154!
+    //       +0x0C (vC)  = LIVE LinearVelocity (cm/s, e.g. (-412, -263, 0) / (-247, -71, 0)) EVEN WHILE R320 IS SCRUBBED!
+    //       +0x24 (v24) = LIVE Rotation (Pitch, Yaw, Roll deg)!
     if (gr.actor_rep_move_off != 0) {
         uint8_t rbuf[0x34] = {};
         if (cli.ReadRaw(pawn + gr.actor_rep_move_off, rbuf, sizeof(rbuf))) {
-            byte_mem::Vec3 loc0{}, loc18{};
+            byte_mem::Vec3 loc0{}, velC{}, rot24{};
             std::memcpy(&loc0,  rbuf + 0x00, sizeof(loc0));
-            std::memcpy(&loc18, rbuf + 0x18, sizeof(loc18));
-            if (valid_world_vec(loc0) && diverges_from_root(loc0)) {
-                out_pos = loc0;
-                // Check if +0x0C or +0x18 holds velocity (reasonable speed < 2500 cm/s)
-                if (out_vel && out_has_vel && !(*out_has_vel)) {
-                    byte_mem::Vec3 v18{};
-                    std::memcpy(&v18, rbuf + 0x18, sizeof(v18));
-                    if (std::isfinite(v18.x) && std::isfinite(v18.y) && std::isfinite(v18.z)) {
-                        const float vm = std::fabs(v18.x) + std::fabs(v18.y) + std::fabs(v18.z);
-                        if (vm > 1.0f && vm < 1800.0f) { *out_vel = v18; *out_has_vel = true; }
-                    }
-                }
-                return true;
+            std::memcpy(&velC,  rbuf + 0x0C, sizeof(velC));
+            std::memcpy(&rot24, rbuf + 0x24, sizeof(rot24));
+            if (out_vel && out_has_vel && !(*out_has_vel) &&
+                std::isfinite(velC.x) && std::isfinite(velC.y) && std::isfinite(velC.z)) {
+                const float spd = std::sqrt(velC.x*velC.x + velC.y*velC.y + velC.z*velC.z);
+                if (spd < 1600.0f) { *out_vel = velC; *out_has_vel = true; }
             }
-            if (valid_world_vec(loc18) && diverges_from_root(loc18)) {
-                out_pos = loc18;
-                if (out_vel && out_has_vel && !(*out_has_vel)) {
-                    if (std::isfinite(loc0.x) && std::isfinite(loc0.y) && std::isfinite(loc0.z)) {
-                        const float vm = std::fabs(loc0.x) + std::fabs(loc0.y) + std::fabs(loc0.z);
-                        if (vm > 1.0f && vm < 1800.0f) { *out_vel = loc0; *out_has_vel = true; }
-                    }
-                }
+            if (out_quat && out_has_quat && !(*out_has_quat) &&
+                std::isfinite(rot24.x) && std::isfinite(rot24.y) && std::isfinite(rot24.z) &&
+                std::fabs(rot24.x) <= 90.0f && std::fabs(rot24.y) <= 360.5f && std::fabs(rot24.z) <= 90.0f &&
+                (std::fabs(rot24.y) > 0.01f || std::fabs(rot24.x) > 0.01f)) {
+                Ue4RotatorToQuat(rot24.x, rot24.y, rot24.z, out_quat[0], out_quat[1], out_quat[2], out_quat[3]);
+                *out_has_quat = true;
+            }
+            // Only accept loc0 as a live position if it diverges > 5.0m from decoyed root_pos
+            const float d0 = std::sqrt((loc0.x - root_pos.x)*(loc0.x - root_pos.x) +
+                                       (loc0.y - root_pos.y)*(loc0.y - root_pos.y) +
+                                       (loc0.z - root_pos.z)*(loc0.z - root_pos.z));
+            if (valid_world_vec(loc0) && d0 >= 500.0f) {
+                out_pos = loc0;
                 return true;
             }
         }
@@ -2712,12 +2722,14 @@ static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, 
 // Per-actor persistence cache that bridges Arena Breakout's transient Root+0x310 (ComponentToWorld) scrub ticks!
 // Eliminates remote human PMC blinking AND stray 253m/335m decoy-box flashes.
 struct RemotePlayerHold {
-    byte_mem::Vec3 pos{};
-    byte_mem::Vec3 vel{}; // smoothed cm/s
+    byte_mem::Vec3 pos{};      // last verified live anchor pos
+    byte_mem::Vec3 held_pos{}; // live velocity-integrated pos during scrub ticks
+    byte_mem::Vec3 vel{};      // live / smoothed cm/s
     float quat[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     bool has_quat = false;
     bool ever_r320 = false;
     std::chrono::steady_clock::time_point last_live_tp{};
+    std::chrono::steady_clock::time_point last_step_tp{};
 
     // Cached 3D skeleton shifted smoothly during brief scrub windows
     int bone_seg_count = 0;
@@ -2779,36 +2791,68 @@ static void UpdateRemoteHoldOnLive(std::unordered_map<uint64_t, RemotePlayerHold
         }
     }
     h.pos = live_pos;
+    h.held_pos = live_pos;
     if (has_q && live_q) {
         for (int k = 0; k < 4; ++k) h.quat[k] = live_q[k];
         h.has_quat = true;
     }
     h.ever_r320 = true;
     h.last_live_tp = now;
+    h.last_step_tp = now;
 }
 
-static bool TryHoldRemotePlayer(const std::unordered_map<uint64_t, RemotePlayerHold>& cache,
+// Tick-by-tick dead-reckoning bridge powered by live Pawn+0x090 (RepMove+0x0C) velocity & Pawn+0x0A8 yaw!
+// Even while Root+0x310 is scrubbed for 0.3s-1.8s, enemies keep moving smoothly at their EXACT real-time velocity!
+static bool TryHoldRemotePlayer(std::unordered_map<uint64_t, RemotePlayerHold>& cache,
                                 uint64_t ap, const std::chrono::steady_clock::time_point& now,
+                                const byte_mem::Vec3* live_vel, bool has_live_vel,
+                                const float* live_q, bool has_live_q,
                                 byte_mem::Vec3& out_pos, const float*& out_q,
                                 const RemotePlayerHold*& out_entry) {
     out_q = nullptr;
     out_entry = nullptr;
     auto it = cache.find(ap);
     if (it == cache.end() || !it->second.ever_r320) return false;
-    const auto& h = it->second;
+    auto& h = it->second;
     const float age_s = std::chrono::duration<float>(now - h.last_live_tp).count();
     if (age_s < 0.0f || age_s > 2.00f) return false;
 
-    const float pred_dt = std::min(age_s, 0.45f);
-    float dx = h.vel.x * pred_dt;
-    float dy = h.vel.y * pred_dt;
-    float dz = h.vel.z * pred_dt;
-    const float dlen = std::sqrt(dx*dx + dy*dy + dz*dz);
-    if (dlen > 140.0f) {
-        const float sc = 140.0f / dlen;
-        dx *= sc; dy *= sc; dz *= sc;
+    if (has_live_vel && live_vel) {
+        h.vel = *live_vel;
     }
-    out_pos = { h.pos.x + dx, h.pos.y + dy, h.pos.z + dz };
+    if (has_live_q && live_q) {
+        for (int k = 0; k < 4; ++k) h.quat[k] = live_q[k];
+        h.has_quat = true;
+    }
+
+    const float step_dt = std::clamp(std::chrono::duration<float>(now - h.last_step_tp).count(), 0.0f, 0.08f);
+    h.last_step_tp = now;
+
+    if (has_live_vel) {
+        // Real-time velocity integration from Pawn+0x090 (clamped to <= 5.5m total drift from anchor)
+        byte_mem::Vec3 cand{ h.held_pos.x + h.vel.x * step_dt,
+                             h.held_pos.y + h.vel.y * step_dt,
+                             h.held_pos.z + h.vel.z * step_dt };
+        const float ddx = cand.x - h.pos.x, ddy = cand.y - h.pos.y, ddz = cand.z - h.pos.z;
+        const float dlen = std::sqrt(ddx*ddx + ddy*ddy + ddz*ddz);
+        if (dlen > 550.0f) {
+            const float sc = 550.0f / dlen;
+            cand = { h.pos.x + ddx * sc, h.pos.y + ddy * sc, h.pos.z + ddz * sc };
+        }
+        h.held_pos = cand;
+    } else {
+        // No live velocity available -> gentle capped extrapolation (<= 0.35s, <= 1.4m)
+        const float pred_dt = std::min(age_s, 0.35f);
+        float dx = h.vel.x * pred_dt, dy = h.vel.y * pred_dt, dz = h.vel.z * pred_dt;
+        const float dlen = std::sqrt(dx*dx + dy*dy + dz*dz);
+        if (dlen > 140.0f) {
+            const float sc = 140.0f / dlen;
+            dx *= sc; dy *= sc; dz *= sc;
+        }
+        h.held_pos = { h.pos.x + dx, h.pos.y + dy, h.pos.z + dz };
+    }
+
+    out_pos = h.held_pos;
     if (h.has_quat) out_q = h.quat;
     out_entry = &h;
     return true;
@@ -3207,7 +3251,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.10 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.11 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -4733,7 +4777,7 @@ static void ReaderThreadMain() {
                                             got_live_r320 = true;
                                             const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                             dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
-                                        } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, live_mp, hold_quat, hold_entry)) {
+                                        } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry)) {
                                             pos = live_mp;
                                             used_hold = true;
                                             const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
@@ -4825,6 +4869,11 @@ static void ReaderThreadMain() {
                                             role = ROLE_SCAV;
                                             label = "RangeBot";
                                         } else {
+                                            // In Deathmatch (BP_PersonalBattleCharacter_C), PS==0x0 is ALWAYS an old unpossessed dead husk!
+                                            if (is_personal_battle || is_ffa_mode) {
+                                                remote_hold_cache.erase(ap);
+                                                continue;
+                                            }
                                             // Require valid SkeletalMeshComponent so dead/uninitialized pool husks stay out
                                             uint64_t pmesh = 0;
                                             const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
@@ -4954,7 +5003,7 @@ static void ReaderThreadMain() {
                                         UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, nullptr, false, nullptr, false, tick_now);
                                         pos = gp;
                                         got_live_r320 = true;
-                                    } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, live_mp, hold_quat, hold_entry)) {
+                                    } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry)) {
                                         pos = live_mp;
                                         used_hold = true;
                                     } else if (remote_hold_cache.count(ap) != 0 || decoy_zone.IsNear(raw_r154)) {
@@ -6213,9 +6262,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.10")
+        // Right: Brand Signature ("BYTE UE4 · v3.11")
         {
-            const char* brand = "BYTE UE4 · v3.10";
+            const char* brand = "BYTE UE4 · v3.11";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
