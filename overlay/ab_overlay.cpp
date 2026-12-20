@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.5 Pure-External Visuals Overlay v2.1 (100Hz Batched Zero-Lag, Clean Dedup Loot, Tight Skel-Box)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.7 Pure-External Visuals Overlay v2.3 (ParentIndex 3D Skeleton, Rarity & Container Picker, DummyNet Desk Loot, Zero-Stutter)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 111;
+static constexpr int kConfigVersion = 113;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -82,6 +82,22 @@ enum ActorRole : uint8_t {
     ROLE_SCAV   = 3  // Scav / Guard (Cyan)
 };
 
+enum LootRarity : uint8_t {
+    RARITY_WHITE  = 0, // Common / Junk (Food, Paper, Fridge, Low Loot)
+    RARITY_BLUE   = 1, // Uncommon / Utility (Sport Bags, Tool Boxes, Jackets, Trunks, Scav Box, Corpse)
+    RARITY_PURPLE = 2, // Rare / Tactical (Weapon Cases, Med Crates, Briefcases, PCs, Cash Reg, Armor, Portable Jack)
+    RARITY_GOLD   = 3  // Mythic / High Value (Safes, Airdrops, Contraband, Special Drops, Keys, PMC Box, Red/Gold)
+};
+
+enum LootCategory : uint8_t {
+    LCAT_SAFE_HIGH  = 0, // Safes, Airdrops, Keys, Contraband, Special Drops
+    LCAT_WEAPON_TAC = 1, // Weapon Cases, Med Crates, Grenade Boxes, Ammo/Med Boxes
+    LCAT_PC_CASH    = 2, // PCs, Briefcases, Cash Registers
+    LCAT_BAGS_TOOLS = 3, // Sport Bags, Jackets, Tool Boxes, Trunks, Drawers
+    LCAT_CORPSES    = 4, // Corpses, PMC Boxes, Scav Boxes
+    LCAT_GROUND     = 5  // Loose Ground / Desk Items (SGInventory + SyncDummyNetItems)
+};
+
 // Runtime offset table initialized from ab_offsets.hpp and optionally overridden by /data/local/tmp/ab_offsets.ini
 struct RuntimeOffsets {
     uint64_t rva_fname_cur_block   = ab::kRvaFNamePoolCurBlock;
@@ -110,6 +126,8 @@ struct RuntimeOffsets {
     uint64_t scene_rel_rot         = ab::kSceneRelRotation;
     uint64_t char_mesh             = ab::kCharacterMesh;
     uint64_t mesh_skel_asset       = ab::kMeshSkeletalMesh;
+    uint64_t mesh_comp_to_world    = ab::kMeshComponentToWorld;
+    uint64_t mesh_bone_array       = ab::kMeshBoneArray;
     uint64_t gs_player_array       = ab::kGameStatePlayerArray;
     uint64_t ps_bot_flags          = ab::kPlayerStateBotFlags;
     uint8_t  ps_bot_mask           = ab::kPlayerStateBotMask;
@@ -182,6 +200,8 @@ static RuntimeOffsets LoadRuntimeOffsets() {
         else if (k == "kSceneRelRotation" && uv) { o.scene_rel_rot = uv; }
         else if (k == "kCharacterMesh" && uv) { o.char_mesh = uv; }
         else if (k == "kMeshSkeletalMesh" && uv) { o.mesh_skel_asset = uv; }
+        else if (k == "kMeshComponentToWorld" && uv) { o.mesh_comp_to_world = uv; }
+        else if (k == "kMeshBoneArray" && uv) { o.mesh_bone_array = uv; }
         else if (k == "kGameStatePlayerArray" && uv) { o.gs_player_array = uv; }
         else if (k == "kPlayerStateBotFlags" && uv) { o.ps_bot_flags = uv; }
         else if (k == "kPlayerStateBotMask" && uv) { o.ps_bot_mask = static_cast<uint8_t>(uv); }
@@ -241,14 +261,24 @@ struct OverlayConfig {
     int crosshair_type = 0; // 0=Circle, 1=Plus, 2=Ekis
     float fov_radius = 150.0f;
 
-    // Loot / Container / Throwable ESP (100% Read-Only, Anti-Clutter Defaults)
+    // Loot / Container / Throwable ESP (100% Read-Only, Rarity & Category Picker)
     bool loot_containers = false;
-    bool loot_corpses = true;       // Show lootable dead bodies as gold 'Corpse' tag (never red hostile!)
-    bool loot_items = false;
+    bool loot_corpses = true;        // Show lootable dead bodies as Corpse tag (never red hostile!)
+    bool loot_items = false;         // Loose Ground & Desk Loot (including SyncDummyNetItems!)
     bool loot_throwables = true;
-    bool loot_hide_ads = true;      // Auto-hide loot when ADS / fade near crosshair so fights stay crystal clear!
-    float loot_max_dist = 35.0f;    // Clean 35m default (adjustable 10m..120m)
-    float loot_max_shown = 16.0f;   // Cap screen loot labels to closest N (4..40) -> zero wall-of-text!
+    // Rarity filter ("what rarity to show")
+    bool loot_rarity_gold   = true;  // Red / Gold (Safes, Airdrops, Contraband, Keys, High Loot)
+    bool loot_rarity_purple = true;  // Purple (Weapon Cases, PCs, Briefcases, Cash Reg, Rare Desk Items)
+    bool loot_rarity_blue   = true;  // Blue (Sport Bags, Tool Boxes, Jackets, Trunks, Corpses)
+    bool loot_rarity_white  = false; // White / Gray (Food, Paper, Fridge, Low Loot — OFF by default!)
+    // Container category picker ("what to open")
+    bool loot_cat_safes     = true;  // Safes, Airdrops, Special Drops
+    bool loot_cat_crates    = true;  // Weapon Cases, Med Crates, Grenade / Ammo Boxes
+    bool loot_cat_pc_cash   = true;  // PCs, Briefcases, Cash Registers
+    bool loot_cat_bags      = true;  // Sport Bags, Jackets, Tool Boxes, Trunks, Drawers
+    bool loot_hide_ads      = true;  // Auto-hide loot in ADS + fade near crosshair
+    float loot_max_dist     = 40.0f; // Clean 40m default (adjustable 10m..120m)
+    float loot_max_shown    = 18.0f; // Cap screen loot labels to closest N (4..40)
 
     // Draggable 2D Circular Mini-Radar
     bool radar_enabled = false;
@@ -272,6 +302,8 @@ struct ActorSnap {
     uint64_t actor = 0;
     ActorKind kind = ACTOR_CHARACTER;
     ActorRole role = ROLE_SCAV;
+    LootRarity rarity = RARITY_BLUE;
+    LootCategory category = LCAT_GROUND;
     std::string label;
     byte_mem::Vec3 pos{}; // UE4 world cm (X, Y, Z)
     float dist_m = 0.0f;
@@ -447,6 +479,14 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "loot_corpses=%d\n", c.loot_corpses ? 1 : 0);
     std::fprintf(f, "loot_items=%d\n", c.loot_items ? 1 : 0);
     std::fprintf(f, "loot_throwables=%d\n", c.loot_throwables ? 1 : 0);
+    std::fprintf(f, "loot_rarity_gold=%d\n", c.loot_rarity_gold ? 1 : 0);
+    std::fprintf(f, "loot_rarity_purple=%d\n", c.loot_rarity_purple ? 1 : 0);
+    std::fprintf(f, "loot_rarity_blue=%d\n", c.loot_rarity_blue ? 1 : 0);
+    std::fprintf(f, "loot_rarity_white=%d\n", c.loot_rarity_white ? 1 : 0);
+    std::fprintf(f, "loot_cat_safes=%d\n", c.loot_cat_safes ? 1 : 0);
+    std::fprintf(f, "loot_cat_crates=%d\n", c.loot_cat_crates ? 1 : 0);
+    std::fprintf(f, "loot_cat_pc_cash=%d\n", c.loot_cat_pc_cash ? 1 : 0);
+    std::fprintf(f, "loot_cat_bags=%d\n", c.loot_cat_bags ? 1 : 0);
     std::fprintf(f, "loot_hide_ads=%d\n", c.loot_hide_ads ? 1 : 0);
     std::fprintf(f, "loot_max_dist=%.1f\n", c.loot_max_dist);
     std::fprintf(f, "loot_max_shown=%.0f\n", c.loot_max_shown);
@@ -507,6 +547,14 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "loot_corpses") c.loot_corpses = (iv != 0);
         else if (k == "loot_items") c.loot_items = (iv != 0);
         else if (k == "loot_throwables") c.loot_throwables = (iv != 0);
+        else if (k == "loot_rarity_gold") c.loot_rarity_gold = (iv != 0);
+        else if (k == "loot_rarity_purple") c.loot_rarity_purple = (iv != 0);
+        else if (k == "loot_rarity_blue") c.loot_rarity_blue = (iv != 0);
+        else if (k == "loot_rarity_white") c.loot_rarity_white = (iv != 0);
+        else if (k == "loot_cat_safes") c.loot_cat_safes = (iv != 0);
+        else if (k == "loot_cat_crates") c.loot_cat_crates = (iv != 0);
+        else if (k == "loot_cat_pc_cash") c.loot_cat_pc_cash = (iv != 0);
+        else if (k == "loot_cat_bags") c.loot_cat_bags = (iv != 0);
         else if (k == "loot_hide_ads") c.loot_hide_ads = (iv != 0);
         else if (k == "loot_max_dist") c.loot_max_dist = std::clamp(fv, 10.0f, 120.0f);
         else if (k == "loot_max_shown") c.loot_max_shown = std::clamp(fv, 4.0f, 40.0f);
@@ -882,6 +930,8 @@ struct CachedClassMeta {
     bool is_pickup      = false;
     bool is_container   = false;
     bool is_throwable   = false;
+    LootRarity rarity   = RARITY_BLUE;
+    LootCategory category = LCAT_GROUND;
     bool rejected       = false;
     std::string clean_label;
 
@@ -1147,15 +1197,20 @@ static inline bool FTransformScaleOk(const FTransform48& t, float& out_sx, float
     return false;
 }
 
+struct BonePair { int child = -1; int parent = -1; };
+
 struct BoneIndexMap {
     bool valid = false;
     int32_t bone_count = 0;
-    // Standard 15 humanoid bone indices (-1 = unmapped)
     int head = -1, neck = -1, spine = -1, pelvis = -1;
     int l_sh = -1, l_el = -1, l_ha = -1;
     int r_sh = -1, r_el = -1, r_ha = -1;
     int l_hi = -1, l_kn = -1, l_fo = -1;
     int r_hi = -1, r_kn = -1, r_fo = -1;
+    // Exact anatomically verified parent-child links derived directly from FMeshBoneInfo::ParentIndex!
+    int pair_count = 0;
+    BonePair pairs[kMaxSkelSegs]{};
+    int max_bone_idx = 0;
 };
 
 struct SkeletonCalib {
@@ -1322,6 +1377,17 @@ static bool TryCalibrateMeshOffsets(const byte_mem::Client& cli, uint64_t mesh,
     return sc.offsets_locked;
 }
 
+static bool IsHelperBoneName(const std::string& nm) {
+    static const char* kBad[] = {
+        "twist", "ik_", "_ik", "vb_", "weapon", "gun", "prop", "finger", "thumb",
+        "index", "middle", "ring", "pinky", "toe", "ball", "eye", "jaw", "face",
+        "hair", "cloth", "bag", "pouch", "holster", "socket", "camera", "attach",
+        "aim", "look", "vest", "helmet", "end", "nub", "dummy", "clavicle"
+    };
+    for (const char* b : kBad) if (nm.find(b) != std::string::npos) return true;
+    return false;
+}
+
 static bool ScanObjectForRefBoneInfo(const byte_mem::Client& cli, CachedFNamePool& fn,
                                      uint64_t obj_ptr, uint32_t scan_end, int32_t bone_count,
                                      uint32_t& io_ref_off, BoneIndexMap& out_bm) {
@@ -1341,64 +1407,95 @@ static bool ScanObjectForRefBoneInfo(const byte_mem::Client& cli, CachedFNamePoo
         if (std::abs(cnt - bone_count) > 80) return false;
         data = byte_mem::Client::UntagUserPtr(data);
 
-        // Test BOTH 12-byte (shipping UE4: FName 8B + ParentIndex 4B) and 16-byte FMeshBoneInfo strides!
         for (uint32_t elem_sz : {12U, 16U}) {
             const int32_t read_cnt = std::min<int32_t>(cnt, 256);
             std::vector<uint8_t> raw(static_cast<size_t>(read_cnt) * elem_sz, 0U);
             if (!cli.ReadRaw(data, raw.data(), static_cast<uint32_t>(raw.size()))) continue;
 
-            int32_t p0 = 0;
-            uint32_t f0 = 0;
+            int32_t p0 = 0; uint32_t f0 = 0;
             std::memcpy(&f0, raw.data(), 4);
             std::memcpy(&p0, raw.data() + 8, 4);
             if (p0 != -1) continue;
             const std::string n0 = ToLowerStr(fn.Get(cli, f0));
             if (n0.empty() || n0 == "none") continue;
 
+            std::vector<int32_t> parents(static_cast<size_t>(read_cnt), -1);
             BoneIndexMap bm{};
             bm.bone_count = cnt;
             int mapped = 0;
+
             for (int32_t i = 0; i < read_cnt; ++i) {
-                uint32_t fi = 0;
-                std::memcpy(&fi, raw.data() + static_cast<size_t>(i) * elem_sz, 4);
+                uint32_t fi = 0; int32_t par = -1;
+                std::memcpy(&fi,  raw.data() + static_cast<size_t>(i) * elem_sz, 4);
+                std::memcpy(&par, raw.data() + static_cast<size_t>(i) * elem_sz + 8, 4);
+                parents[static_cast<size_t>(i)] = par;
+
                 const std::string nm = ToLowerStr(fn.Get(cli, fi));
-                if (nm.empty()) continue;
+                if (nm.empty() || IsHelperBoneName(nm)) continue;
 
-                auto is_l = [&]() {
-                    return nm.find("_l") != std::string::npos || nm.find("left") != std::string::npos ||
-                           nm.find("l_") == 0 || nm.find(" l ") != std::string::npos || nm.find("_l_") != std::string::npos;
-                };
-                auto is_r = [&]() {
-                    return nm.find("_r") != std::string::npos || nm.find("right") != std::string::npos ||
-                           nm.find("r_") == 0 || nm.find(" r ") != std::string::npos || nm.find("_r_") != std::string::npos;
-                };
+                const bool is_l = (nm.find("_l") != std::string::npos || nm.find("left") != std::string::npos ||
+                                   nm.find("l_") == 0 || nm.find(" l ") != std::string::npos);
+                const bool is_r = (nm.find("_r") != std::string::npos || nm.find("right") != std::string::npos ||
+                                   nm.find("r_") == 0 || nm.find(" r ") != std::string::npos);
 
-                if (bm.head < 0 && (nm == "head" || nm == "b_head" || nm.find("head") != std::string::npos) &&
-                    nm.find("socket") == std::string::npos && nm.find("end") == std::string::npos) { bm.head = i; mapped++; }
-                else if (bm.neck < 0 && nm.find("neck") != std::string::npos) { bm.neck = i; mapped++; }
-                else if (bm.pelvis < 0 && (nm.find("pelvis") != std::string::npos || nm.find("hips") != std::string::npos)) { bm.pelvis = i; mapped++; }
-                else if (nm == "spine_03" || nm == "spine_02" || nm == "spine2" || (bm.spine < 0 && nm.find("spine") != std::string::npos)) { bm.spine = i; mapped++; }
-                else if (is_l()) {
-                    if (bm.l_sh < 0 && (nm.find("upperarm") != std::string::npos || nm.find("shoulder") != std::string::npos || nm.find("arm") != std::string::npos)) { bm.l_sh = i; mapped++; }
+                if (bm.head < 0 && (nm == "head" || nm == "b_head" || nm == "bip001_head" || nm == "bip01_head" ||
+                                    (nm.rfind("head", 0) == 0 && nm.size() <= 7))) { bm.head = i; mapped++; }
+                else if (bm.neck < 0 && (nm.rfind("neck", 0) == 0 || nm.find("_neck") != std::string::npos)) { bm.neck = i; mapped++; }
+                else if (bm.pelvis < 0 && (nm == "pelvis" || nm == "hips" || nm.find("pelvis") != std::string::npos)) { bm.pelvis = i; mapped++; }
+                else if (nm == "spine_03" || nm == "spine_02" || nm == "spine2" || nm == "ribcage" ||
+                         nm == "bip001_spine2" || (bm.spine < 0 && nm.find("spine") != std::string::npos)) {
+                    if (bm.spine < 0) mapped++;
+                    bm.spine = i;
+                } else if (is_l && !is_r) {
+                    if (bm.l_sh < 0 && (nm.find("upperarm") != std::string::npos || nm.find("shoulder") != std::string::npos)) { bm.l_sh = i; mapped++; }
                     else if (bm.l_el < 0 && (nm.find("lowerarm") != std::string::npos || nm.find("forearm") != std::string::npos || nm.find("elbow") != std::string::npos)) { bm.l_el = i; mapped++; }
-                    else if (bm.l_ha < 0 && nm.find("hand") != std::string::npos && nm.find("thumb") == std::string::npos && nm.find("index") == std::string::npos) { bm.l_ha = i; mapped++; }
+                    else if (bm.l_ha < 0 && (nm.find("hand") != std::string::npos || nm.find("wrist") != std::string::npos)) { bm.l_ha = i; mapped++; }
                     else if (bm.l_hi < 0 && (nm.find("thigh") != std::string::npos || nm.find("upleg") != std::string::npos)) { bm.l_hi = i; mapped++; }
                     else if (bm.l_kn < 0 && (nm.find("calf") != std::string::npos || nm.find("shin") != std::string::npos || nm.find("knee") != std::string::npos)) { bm.l_kn = i; mapped++; }
                     else if (bm.l_fo < 0 && (nm.find("foot") != std::string::npos || nm.find("ankle") != std::string::npos)) { bm.l_fo = i; mapped++; }
-                } else if (is_r()) {
-                    if (bm.r_sh < 0 && (nm.find("upperarm") != std::string::npos || nm.find("shoulder") != std::string::npos || nm.find("arm") != std::string::npos)) { bm.r_sh = i; mapped++; }
+                } else if (is_r && !is_l) {
+                    if (bm.r_sh < 0 && (nm.find("upperarm") != std::string::npos || nm.find("shoulder") != std::string::npos)) { bm.r_sh = i; mapped++; }
                     else if (bm.r_el < 0 && (nm.find("lowerarm") != std::string::npos || nm.find("forearm") != std::string::npos || nm.find("elbow") != std::string::npos)) { bm.r_el = i; mapped++; }
-                    else if (bm.r_ha < 0 && nm.find("hand") != std::string::npos && nm.find("thumb") == std::string::npos && nm.find("index") == std::string::npos) { bm.r_ha = i; mapped++; }
+                    else if (bm.r_ha < 0 && (nm.find("hand") != std::string::npos || nm.find("wrist") != std::string::npos)) { bm.r_ha = i; mapped++; }
                     else if (bm.r_hi < 0 && (nm.find("thigh") != std::string::npos || nm.find("upleg") != std::string::npos)) { bm.r_hi = i; mapped++; }
                     else if (bm.r_kn < 0 && (nm.find("calf") != std::string::npos || nm.find("shin") != std::string::npos || nm.find("knee") != std::string::npos)) { bm.r_kn = i; mapped++; }
                     else if (bm.r_fo < 0 && (nm.find("foot") != std::string::npos || nm.find("ankle") != std::string::npos)) { bm.r_fo = i; mapped++; }
                 }
             }
+
             if (bm.head >= 0 && bm.pelvis >= 0 && mapped >= 6) {
-                bm.valid = true;
-                io_ref_off = off;
-                out_bm = bm;
-                return true;
+                const int core[16] = {
+                    bm.head, bm.neck, bm.spine, bm.pelvis,
+                    bm.l_sh, bm.l_el, bm.l_ha,
+                    bm.r_sh, bm.r_el, bm.r_ha,
+                    bm.l_hi, bm.l_kn, bm.l_fo,
+                    bm.r_hi, bm.r_kn, bm.r_fo
+                };
+                std::unordered_set<int> core_set;
+                for (int id : core) {
+                    if (id >= 0) {
+                        core_set.insert(id);
+                        if (id > bm.max_bone_idx) bm.max_bone_idx = id;
+                    }
+                }
+                // Build TRUE anatomical edges by walking each core bone up FMeshBoneInfo::ParentIndex!
+                for (int id : core) {
+                    if (id < 0 || id == bm.pelvis || bm.pair_count >= kMaxSkelSegs) continue;
+                    int cur = parents[static_cast<size_t>(id)];
+                    for (int hop = 0; hop < 8 && cur >= 0 && cur < read_cnt; ++hop) {
+                        if (core_set.count(cur)) {
+                            bm.pairs[bm.pair_count++] = BonePair{ id, cur };
+                            break;
+                        }
+                        cur = parents[static_cast<size_t>(cur)];
+                    }
+                }
+                if (bm.pair_count >= 5) {
+                    bm.valid = true;
+                    io_ref_off = off;
+                    out_bm = bm;
+                    return true;
+                }
             }
         }
         return false;
@@ -1461,55 +1558,84 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
     if (!cli.Read<uint64_t>(pawn + cm.mesh_off, mesh) || !IsValidPtr(mesh)) return;
     mesh = byte_mem::Client::UntagUserPtr(mesh);
 
-    if (!sc.offsets_locked && !TryCalibrateMeshOffsets(cli, mesh, out.pos, sc)) return;
+    // Seed verified INI/header C2W (+0x310) & BoneArray (+0x700) before fallback scanning
+    if (!sc.offsets_locked) {
+        if (sc.c2w_off == 0 && ro.mesh_comp_to_world >= 0x80ULL && ro.mesh_comp_to_world <= 0x6F0ULL) {
+            FTransform48 probe_c2w{};
+            if (cli.Read(mesh + ro.mesh_comp_to_world, probe_c2w)) {
+                const float qn = probe_c2w.qx*probe_c2w.qx + probe_c2w.qy*probe_c2w.qy +
+                                 probe_c2w.qz*probe_c2w.qz + probe_c2w.qw*probe_c2w.qw;
+                float sx = 1, sy = 1, sz = 1; bool simd = false;
+                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.10f &&
+                    std::isfinite(probe_c2w.tx) && std::isfinite(probe_c2w.ty) && std::isfinite(probe_c2w.tz) &&
+                    std::hypot(probe_c2w.tx - out.pos.x, probe_c2w.ty - out.pos.y) < 260.0f &&
+                    std::fabs(probe_c2w.tz - out.pos.z) < 260.0f &&
+                    FTransformScaleOk(probe_c2w, sx, sy, sz, simd)) {
+                    sc.c2w_off = static_cast<uint32_t>(ro.mesh_comp_to_world);
+                    sc.c2w_is_simd = simd;
+                }
+            }
+        }
+        if (!TryCalibrateMeshOffsets(cli, mesh, out.pos, sc)) return;
+    }
 
     FTransform48 c2w{};
     bool use_simd = sc.c2w_is_simd;
+    bool c2w_valid = false;
     if (sc.c2w_off != 0) {
-        if (!cli.Read(mesh + sc.c2w_off, c2w) || !std::isfinite(c2w.tx)) return;
-    } else {
+        FTransform48 rd{};
+        if (cli.Read(mesh + sc.c2w_off, rd)) {
+            const float qn = rd.qx*rd.qx + rd.qy*rd.qy + rd.qz*rd.qz + rd.qw*rd.qw;
+            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
+                std::isfinite(rd.tx) && std::isfinite(rd.ty) && std::isfinite(rd.tz) &&
+                std::hypot(rd.tx - out.pos.x, rd.ty - out.pos.y) < 260.0f &&
+                std::fabs(rd.tz - out.pos.z) < 260.0f) {
+                c2w = rd;
+                c2w_valid = true;
+            }
+        }
+    }
+    if (!c2w_valid) {
         if (!BuildMeshWorldFromRoot(cli, root, mesh, loc_off, static_cast<uint32_t>(ro.scene_rel_rot), out.pos, c2w)) return;
         use_simd = false;
     }
 
-    struct { uint64_t data; int32_t cnt; int32_t mx; } barr{};
-    if (!cli.Read(mesh + sc.bone_arr_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) return;
+    // Read UE4 double-buffered ComponentSpaceTransformsArray ([0] at +0x700, [1] at +0x710)
+    struct BoneArr { uint64_t data; int32_t cnt; int32_t mx; };
+    BoneArr barr{};
+    if (!cli.Read(mesh + sc.bone_arr_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) {
+        if (!cli.Read(mesh + sc.bone_arr_off + 0x10U, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) return;
+    }
     barr.data = byte_mem::Client::UntagUserPtr(barr.data);
 
     const BoneIndexMap* bm = ResolveBoneMapForMesh(cli, fn, mesh, barr.cnt, gr, sc);
-    if (!bm || !bm->valid) return;
+    if (!bm || !bm->valid || bm->max_bone_idx >= barr.cnt || bm->max_bone_idx > 400) return;
 
-    int max_idx = 0;
-    const int idx_list[16] = {
-        bm->head, bm->neck, bm->spine, bm->pelvis,
-        bm->l_sh, bm->l_el, bm->l_ha,
-        bm->r_sh, bm->r_el, bm->r_ha,
-        bm->l_hi, bm->l_kn, bm->l_fo,
-        bm->r_hi, bm->r_kn, bm->r_fo
-    };
-    for (int id : idx_list) if (id > max_idx) max_idx = id;
-    if (max_idx >= barr.cnt || max_idx > 400) return;
-
-    std::vector<FTransform48> bones(static_cast<size_t>(max_idx + 1));
+    std::vector<FTransform48> bones(static_cast<size_t>(bm->max_bone_idx + 1));
     if (!cli.ReadRaw(barr.data, bones.data(), static_cast<uint32_t>(bones.size() * sizeof(FTransform48)))) return;
 
+    // If buffer [0] has collapsed/stale head-pelvis distance, try sibling double-buffer [1] (+0x10)!
+    if (bm->head >= 0 && bm->pelvis >= 0) {
+        const auto& hb = bones[static_cast<size_t>(bm->head)];
+        const auto& pb = bones[static_cast<size_t>(bm->pelvis)];
+        const float hp_d = std::sqrt((hb.tx - pb.tx)*(hb.tx - pb.tx) + (hb.ty - pb.ty)*(hb.ty - pb.ty) + (hb.tz - pb.tz)*(hb.tz - pb.tz));
+        if (!std::isfinite(hp_d) || hp_d < 15.0f || hp_d > 140.0f) {
+            BoneArr alt{};
+            if (cli.Read(mesh + sc.bone_arr_off + 0x10U, alt) && IsValidPtr(alt.data) && alt.cnt > bm->max_bone_idx) {
+                cli.ReadRaw(byte_mem::Client::UntagUserPtr(alt.data), bones.data(),
+                            static_cast<uint32_t>(bones.size() * sizeof(FTransform48)));
+            }
+        }
+    }
+
     auto bone_w = [&](int idx, byte_mem::Vec3& wout) -> bool {
-        if (idx < 0 || idx > max_idx) return false;
+        if (idx < 0 || idx > bm->max_bone_idx) return false;
         const auto& b = bones[static_cast<size_t>(idx)];
         if (!std::isfinite(b.tx) || !std::isfinite(b.ty) || !std::isfinite(b.tz)) return false;
         wout = TransformBoneToWorld(c2w, use_simd, b);
         if (!std::isfinite(wout.x) || !std::isfinite(wout.y) || !std::isfinite(wout.z)) return false;
         const float dx = wout.x - out.pos.x, dy = wout.y - out.pos.y, dz = wout.z - out.pos.z;
         return (dx*dx + dy*dy + dz*dz) <= (240.0f * 240.0f);
-    };
-
-    auto add_seg = [&](int i1, int i2) {
-        if (out.bone_seg_count >= kMaxSkelSegs) return;
-        byte_mem::Vec3 p1{}, p2{};
-        if (!bone_w(i1, p1) || !bone_w(i2, p2)) return;
-        const float d = std::sqrt((p1.x - p2.x)*(p1.x - p2.x) + (p1.y - p2.y)*(p1.y - p2.y) + (p1.z - p2.z)*(p1.z - p2.z));
-        if (d < 3.0f || d > 85.0f) return;
-        out.bone_segs[out.bone_seg_count++] = BoneSeg3D{ p1, p2 };
     };
 
     byte_mem::Vec3 hp{}, lfp{}, rfp{};
@@ -1522,15 +1648,14 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
     } else if (lf_ok) { out.foot_pos = lfp; out.has_foot_bone = true; }
     else if (rf_ok)   { out.foot_pos = rfp; out.has_foot_bone = true; }
 
-    const int torso_top = (bm->neck >= 0) ? bm->neck : bm->spine;
-    add_seg(bm->head, torso_top);
-    if (bm->neck >= 0 && bm->spine >= 0) add_seg(bm->neck, bm->spine);
-    add_seg(bm->spine >= 0 ? bm->spine : bm->neck, bm->pelvis);
-
-    add_seg(torso_top, bm->l_sh); add_seg(bm->l_sh, bm->l_el); add_seg(bm->l_el, bm->l_ha);
-    add_seg(torso_top, bm->r_sh); add_seg(bm->r_sh, bm->r_el); add_seg(bm->r_el, bm->r_ha);
-    add_seg(bm->pelvis, bm->l_hi); add_seg(bm->l_hi, bm->l_kn); add_seg(bm->l_kn, bm->l_fo);
-    add_seg(bm->pelvis, bm->r_hi); add_seg(bm->r_hi, bm->r_kn); add_seg(bm->r_kn, bm->r_fo);
+    // Draw ONLY anatomically verified ParentIndex pairs (zero crossed limbs / zero spaghetti!)
+    for (int pi = 0; pi < bm->pair_count && out.bone_seg_count < kMaxSkelSegs; ++pi) {
+        byte_mem::Vec3 p1{}, p2{};
+        if (!bone_w(bm->pairs[pi].child, p1) || !bone_w(bm->pairs[pi].parent, p2)) continue;
+        const float d = std::sqrt((p1.x - p2.x)*(p1.x - p2.x) + (p1.y - p2.y)*(p1.y - p2.y) + (p1.z - p2.z)*(p1.z - p2.z));
+        if (d < 3.0f || d > 82.0f) continue;
+        out.bone_segs[out.bone_seg_count++] = BoneSeg3D{ p1, p2 };
+    }
 }
 
 static inline void BuildUe4CameraAxes(Ue4Camera& cam) {
@@ -1670,7 +1795,15 @@ static std::string FormatCleanLootName(const std::string& raw) {
     if (sl.find("suitcase") != std::string::npos || sl.find("briefcase") != std::string::npos) return "Briefcase";
     if (sl.find("register") != std::string::npos) return "Cash Reg";
     if (sl.find("drawer") != std::string::npos || sl.find("cabinet") != std::string::npos) return "Drawer";
-    if (sl.find("jacket") != std::string::npos || sl.find("coat") != std::string::npos) return "Jacket";
+    if (sl.find("jacket") != std::string::npos || sl.find("coat") != std::string::npos || sl.find("normalcloth") != std::string::npos) return "Jacket";
+    if (sl.find("oldpc") != std::string::npos || sl.find("lowpc") != std::string::npos || sl == "pc") return "PC";
+    if (sl.find("trunk") != std::string::npos) return "Trunk";
+    if (sl.find("highvalue") != std::string::npos) return "HIGH LOOT";
+    if (sl.find("mediumvalue") != std::string::npos) return "Med Loot";
+    if (sl.find("lowvalue") != std::string::npos || sl.find("commonitem") != std::string::npos) return "Low Loot";
+    if (sl.find("food") != std::string::npos) return "Food";
+    if (sl.find("paper") != std::string::npos) return "Paper";
+    if (sl.find("fridge") != std::string::npos) return "Fridge";
     if (sl.find("safe") != std::string::npos) return "SAFE";
     if (sl.find("airdrop") != std::string::npos) return "AIRDROP";
 
@@ -1746,7 +1879,14 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         cls.find("Volume") != std::string::npos ||
         cls.find("NavData") != std::string::npos ||
         cls.find("EmptyHand") != std::string::npos ||
-        cls.find("Trajectory") != std::string::npos) {
+        cls.find("Trajectory") != std::string::npos ||
+        cls.find("Mgr") != std::string::npos ||
+        cls.find("Manager") != std::string::npos ||
+        cls.find("Subsystem") != std::string::npos ||
+        cls.find("Spawner") != std::string::npos ||
+        cls.find("Factory") != std::string::npos ||
+        cls.find("DummyInventory") != std::string::npos ||
+        cls.find("DummyCorpse") != std::string::npos) {
         m.rejected = true;
         return m;
     }
@@ -1773,7 +1913,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
     if (cls.find("Throwable") != std::string::npos || cls.find("Grenade") != std::string::npos ||
         cls.find("SGSmokeActor") != std::string::npos) {
         m.is_throwable = true; m.clean_label = CleanClassLabel(cls);
-    } else if (m.is_character || cls.find("Character") != std::string::npos || cls.find("Dummy") != std::string::npos) {
+    } else if (m.is_character || cls.find("Character") != std::string::npos || cls.find("TargetDummy") != std::string::npos || cls.find("RangeDummy") != std::string::npos) {
         m.is_character = true;
         if (cls.find("AI") != std::string::npos || cls.find("Bot") != std::string::npos || cls.find("Scav") != std::string::npos) {
             m.is_ai_char = true;
@@ -1781,34 +1921,70 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         m.clean_label = CleanClassLabel(cls);
     } else {
         const std::string clsl = ToLowerStr(cls);
-        // Reject static `Loot_###_*` map shells (duplicated 1:1 by `Inventory_###*` containers in ab_live_debug_6.txt!)
-        if (cls.rfind("Loot_", 0) == 0 && cls.size() > 6 && std::isdigit(static_cast<unsigned char>(cls[5]))) {
-            m.rejected = true;
-            return m;
-        }
-        // `Inventory_###*` are real map loot containers (SportBag, ToolBox, MediumBox, GrenadeBox, ContrabandBox, etc.)
-        const bool is_map_inv_container = (cls.rfind("Inventory_", 0) == 0 && cls.size() > 11 &&
-                                           std::isdigit(static_cast<unsigned char>(cls[10])));
-        if (m.is_container || is_map_inv_container ||
+        // Real map containers use `Inventory_###*` OR `Loot_###_*` (spatial 1.5m dedup merges any twins cleanly!)
+        const bool is_map_inv_container  = (cls.rfind("Inventory_", 0) == 0 && cls.size() > 11 &&
+                                            std::isdigit(static_cast<unsigned char>(cls[10])));
+        const bool is_map_loot_container = (cls.rfind("Loot_", 0) == 0 && cls.size() > 6 &&
+                                            std::isdigit(static_cast<unsigned char>(cls[5])));
+        if (m.is_container || is_map_inv_container || is_map_loot_container ||
             clsl.find("safe") != std::string::npos || clsl.find("crate") != std::string::npos ||
             clsl.find("cabinet") != std::string::npos || clsl.find("suitcase") != std::string::npos ||
             clsl.find("briefcase") != std::string::npos || clsl.find("drawer") != std::string::npos ||
             clsl.find("register") != std::string::npos || clsl.find("jacket") != std::string::npos ||
-            clsl.find("toolbox") != std::string::npos || clsl.find("weaponcase") != std::string::npos ||
-            clsl.find("deadbody") != std::string::npos || clsl.find("corpse") != std::string::npos ||
-            clsl.find("airdrop") != std::string::npos) {
+            clsl.find("normalcloth") != std::string::npos || clsl.find("oldpc") != std::string::npos ||
+            clsl.find("trunk") != std::string::npos || clsl.find("toolbox") != std::string::npos ||
+            clsl.find("weaponcase") != std::string::npos || clsl.find("deadbody") != std::string::npos ||
+            clsl.find("corpse") != std::string::npos || clsl.find("airdrop") != std::string::npos) {
             m.is_container = true;
-            if (clsl.find("deathboxpmc") != std::string::npos) m.clean_label = "PMC Box";
-            else if (clsl.find("deathboxscav") != std::string::npos) m.clean_label = "Scav Box";
-            else if (clsl.find("lockloot") != std::string::npos || clsl.find("safe") != std::string::npos) m.clean_label = "LOCKED SAFE";
-            else if (clsl.find("deadbody") != std::string::npos || clsl.find("corpse") != std::string::npos) m.clean_label = "Corpse";
-            else m.clean_label = FormatCleanLootName(cls);
+            if (clsl.find("deathboxpmc") != std::string::npos) {
+                m.clean_label = "PMC Box"; m.rarity = RARITY_GOLD; m.category = LCAT_CORPSES;
+            } else if (clsl.find("deathboxscav") != std::string::npos) {
+                m.clean_label = "Scav Box"; m.rarity = RARITY_BLUE; m.category = LCAT_CORPSES;
+            } else if (clsl.find("lockloot") != std::string::npos || clsl.find("safe") != std::string::npos) {
+                m.clean_label = "SAFE"; m.rarity = RARITY_GOLD; m.category = LCAT_SAFE_HIGH;
+            } else if (clsl.find("airdrop") != std::string::npos) {
+                m.clean_label = "AIRDROP"; m.rarity = RARITY_GOLD; m.category = LCAT_SAFE_HIGH;
+            } else if (clsl.find("contraband") != std::string::npos) {
+                m.clean_label = "Contraband"; m.rarity = RARITY_GOLD; m.category = LCAT_SAFE_HIGH;
+            } else if (clsl.find("deadbody") != std::string::npos || clsl.find("corpse") != std::string::npos) {
+                m.clean_label = "Corpse"; m.rarity = RARITY_BLUE; m.category = LCAT_CORPSES;
+            } else {
+                m.clean_label = FormatCleanLootName(cls);
+                if (clsl.find("largebox") != std::string::npos || clsl.find("longbox") != std::string::npos ||
+                    clsl.find("weaponcase") != std::string::npos || clsl.find("mediumbox") != std::string::npos ||
+                    clsl.find("grenadebox") != std::string::npos || clsl.find("ammobox") != std::string::npos ||
+                    clsl.find("medbox") != std::string::npos) {
+                    m.rarity = RARITY_PURPLE; m.category = LCAT_WEAPON_TAC;
+                } else if (clsl.find("oldpc") != std::string::npos || clsl.find("lowpc") != std::string::npos ||
+                           clsl.find("briefcase") != std::string::npos || clsl.find("suitcase") != std::string::npos ||
+                           clsl.find("register") != std::string::npos) {
+                    m.rarity = RARITY_PURPLE; m.category = LCAT_PC_CASH;
+                } else {
+                    m.rarity = RARITY_BLUE; m.category = LCAT_BAGS_TOOLS;
+                }
+            }
         } else if (m.is_inventory || m.is_pickup || clsl.find("lootloose") != std::string::npos ||
                    clsl.find("pickup") != std::string::npos || clsl.find("itembase") != std::string::npos ||
                    clsl.find("key_") != std::string::npos || clsl.find("bp_key") != std::string::npos ||
                    clsl.find("bp_med") != std::string::npos || clsl.find("bp_ammo") != std::string::npos) {
             m.is_inventory = true;
+            m.category = LCAT_GROUND;
             m.clean_label = FormatCleanLootName(cls);
+            if (clsl.find("highvalue") != std::string::npos || clsl.find("specialdrop") != std::string::npos ||
+                clsl.find("bp_key") != std::string::npos || clsl.find("key_") != std::string::npos ||
+                clsl.find("gold") != std::string::npos || clsl.find("red") != std::string::npos) {
+                m.rarity = RARITY_GOLD;
+            } else if (clsl.find("mediumvalue") != std::string::npos || clsl.find("armor") != std::string::npos ||
+                       clsl.find("helmet") != std::string::npos || clsl.find("vest") != std::string::npos ||
+                       clsl.find("weapon") != std::string::npos || clsl.find("scope") != std::string::npos) {
+                m.rarity = RARITY_PURPLE;
+            } else if (clsl.find("lowvalue") != std::string::npos || clsl.find("food") != std::string::npos ||
+                       clsl.find("paper") != std::string::npos || clsl.find("fridge") != std::string::npos ||
+                       clsl.find("commonitem") != std::string::npos) {
+                m.rarity = RARITY_WHITE;
+            } else {
+                m.rarity = RARITY_BLUE;
+            }
         } else {
             m.rejected = true;
         }
@@ -1853,7 +2029,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<uint64_t>& aptrs) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v2.1 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v2.3 Live Raid Debug ===\n");
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cam.aspect_constraint, ws.root_loc_off);
     std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X\n",
@@ -1867,8 +2043,37 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         struct { uint64_t d; int32_t c; int32_t m; } di{}, dc{};
         cli.Read(local_ps + ro.sgps_dummy_items + 0x110ULL, di);
         cli.Read(local_ps + ro.sgps_dummy_corpses + 0x110ULL, dc);
-        std::fprintf(f, "DummyNet  : SyncDummyNetItems=%d (max=%d) | SyncDummyNetCorpses=%d (max=%d)\n",
-                     di.c, di.m, dc.c, dc.m);
+        std::fprintf(f, "DummyNet  : SyncDummyNetItems=%d (max=%d, data=0x%llx) | SyncDummyNetCorpses=%d (max=%d)\n",
+                     di.c, di.m, static_cast<unsigned long long>(di.d), dc.c, dc.m);
+        if (di.c > 0 && IsValidPtr(di.d)) {
+            uint8_t d0[0xC0] = {};
+            if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(di.d), d0, sizeof(d0))) {
+                std::fprintf(f, "  SyncDummyNetItems[0] raw (+0x00..+0xB8):\n");
+                for (size_t o = 0; o < sizeof(d0); o += 16) {
+                    float fl[4] = {}; uint64_t q[2] = {};
+                    std::memcpy(fl, d0 + o, 16); std::memcpy(q, d0 + o, 16);
+                    std::fprintf(f, "    +0x%02zX: %016llx %016llx | f=(%.1f, %.1f, %.1f, %.1f)\n",
+                                 o, static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]),
+                                 std::isfinite(fl[0]) ? fl[0] : 0.0f, std::isfinite(fl[1]) ? fl[1] : 0.0f,
+                                 std::isfinite(fl[2]) ? fl[2] : 0.0f, std::isfinite(fl[3]) ? fl[3] : 0.0f);
+                }
+            }
+        }
+        uint64_t dmgr = 0;
+        if (cli.Read<uint64_t>(local_ps + 0x0E98ULL, dmgr) && IsValidPtr(dmgr)) {
+            uint64_t dcls = 0;
+            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(dmgr) + ab::kUObjectClassPrivate, dcls) && IsValidPtr(dcls)) {
+                std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx fields:\n", static_cast<unsigned long long>(dmgr));
+                int cnt_f = 0;
+                ScanClassFFields(cli, fn, dcls, 4,
+                    [&](const std::string& cn, const std::string& pn, const std::string& pt, uint32_t po, uint8_t) {
+                        if (cnt_f < 20) {
+                            std::fprintf(f, "    %s::%-28s %-18s +0x%04X\n", cn.c_str(), pn.c_str(), pt.c_str(), po);
+                            cnt_f++;
+                        }
+                    });
+            }
+        }
     }
 
     // Per-Class Character Reflection Table
@@ -2062,6 +2267,86 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
     SetToast("Saved /sdcard/Download/ab_live_debug.txt");
 }
 
+static bool PassesLootFilters(const OverlayConfig& cfg, ActorKind kind, LootRarity r, LootCategory cat) {
+    if (kind == ACTOR_THROWABLE) return cfg.loot_throwables;
+    // Rarity filter
+    if (r == RARITY_GOLD   && !cfg.loot_rarity_gold)   return false;
+    if (r == RARITY_PURPLE && !cfg.loot_rarity_purple) return false;
+    if (r == RARITY_BLUE   && !cfg.loot_rarity_blue)   return false;
+    if (r == RARITY_WHITE  && !cfg.loot_rarity_white)  return false;
+    // Category ("What to Open") filter
+    if (kind == ACTOR_CONTAINER) {
+        if (cat == LCAT_CORPSES)    return cfg.loot_corpses && (cfg.loot_containers || cfg.radar_show_loot);
+        if (!cfg.loot_containers && !cfg.radar_show_loot) return false;
+        if (cat == LCAT_SAFE_HIGH)  return cfg.loot_cat_safes;
+        if (cat == LCAT_WEAPON_TAC) return cfg.loot_cat_crates;
+        if (cat == LCAT_PC_CASH)    return cfg.loot_cat_pc_cash;
+        if (cat == LCAT_BAGS_TOOLS) return cfg.loot_cat_bags;
+        return true;
+    }
+    return cfg.loot_items || cfg.radar_show_loot;
+}
+
+// Live reader for SGPlayerState::SyncDummyNetItems (+0xD70 -> Items TArray at +0x110) — catches desk/table items like Portable Jack!
+static void ReadDummyNetGroundLoot(const byte_mem::Client& cli, uint64_t local_ps,
+                                   const RuntimeOffsets& ro, const byte_mem::Vec3& local_pos,
+                                   float max_dist_m, std::vector<ActorSnap>& out_items) {
+    if (!IsValidPtr(local_ps) || ro.sgps_dummy_items == 0) return;
+    struct { uint64_t data; int32_t cnt; int32_t mx; } arr{};
+    if (!cli.Read(local_ps + ro.sgps_dummy_items + 0x110ULL, arr)) return;
+    if (!IsValidPtr(arr.data) || arr.cnt <= 0 || arr.cnt > 512) return;
+    arr.data = byte_mem::Client::UntagUserPtr(arr.data);
+
+    // Scan the FastArraySerializer buffer for live item entries carrying valid world FVectors near the player
+    const int32_t read_bytes = std::min<int32_t>(arr.cnt * 128, 32768);
+    std::vector<uint8_t> raw(static_cast<size_t>(read_bytes), 0U);
+    if (!cli.ReadRaw(arr.data, raw.data(), static_cast<uint32_t>(raw.size()))) return;
+
+    // FastArraySerializerItem begins with int32 ReplicationID (+0x00), int32 ReplicationKey (+0x04), int32 MostRecentArrayReplicationKey (+0x08)
+    // followed by the payload struct at +0x10 (containing Location FVector, optional FString name / ItemID).
+    for (size_t off = 0x10; off + 12 <= raw.size(); off += 4) {
+        float v[3] = {};
+        std::memcpy(v, raw.data() + off, 12);
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) continue;
+        const float mag = std::fabs(v[0]) + std::fabs(v[1]) + std::fabs(v[2]);
+        if (mag < 50.0f || mag > 2000000.0f) continue;
+        const float dx = v[0] - local_pos.x, dy = v[1] - local_pos.y, dz = v[2] - local_pos.z;
+        const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+        if (dm < 0.3f || dm > max_dist_m) continue;
+
+        // Avoid matching the same item twice within 12 bytes
+        bool dup = false;
+        for (const auto& ex : out_items) {
+            const float exdx = v[0] - ex.pos.x, exdy = v[1] - ex.pos.y, exdz = v[2] - ex.pos.z;
+            if ((exdx*exdx + exdy*exdy + exdz*exdz) < (40.0f * 40.0f)) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        // Try reading an FString name nearby (within -0x38..+0x38 of Location) if present
+        std::string lbl = "Desk Loot";
+        for (int delta = -0x30; delta <= 0x30; delta += 8) {
+            const int64_t pos_cand = static_cast<int64_t>(off) + delta;
+            if (pos_cand < 0 || static_cast<size_t>(pos_cand) + 16 > raw.size()) continue;
+            std::string nm = ReadUe4FString(cli, arr.data + static_cast<uint64_t>(pos_cand), 20);
+            if (nm.size() >= 3 && nm.size() <= 20 && std::isalpha(static_cast<unsigned char>(nm[0]))) {
+                lbl = FormatCleanLootName(nm);
+                break;
+            }
+        }
+
+        ActorSnap s{};
+        s.actor = arr.data + off;
+        s.kind = ACTOR_LOOT_ITEM;
+        s.rarity = RARITY_PURPLE;
+        s.category = LCAT_GROUND;
+        s.label = std::move(lbl);
+        s.pos = byte_mem::Vec3{ v[0], v[1], v[2] };
+        s.dist_m = dm;
+        out_items.push_back(std::move(s));
+        off += 0x20;
+    }
+}
+
 static void BatchReadClassPtrs(const byte_mem::Client& cli,
                                const std::vector<uint64_t>& aptrs,
                                std::vector<uint64_t>& out_cls) {
@@ -2090,6 +2375,8 @@ static void BatchReadClassPtrs(const byte_mem::Client& cli,
 struct CachedStaticLoot {
     uint64_t actor = 0;
     ActorKind kind = ACTOR_CONTAINER;
+    LootRarity rarity = RARITY_BLUE;
+    LootCategory category = LCAT_GROUND;
     std::string label;
     byte_mem::Vec3 pos{};
 };
@@ -2120,8 +2407,12 @@ static void ReaderThreadMain() {
     SkeletonCalib skel{};
     std::unordered_map<uint64_t, CachedClassMeta> class_meta_cache;
 
-    // Cold cache of static map containers & loose drops across Levels[1..95] (refreshed every ~1.5s -> ZERO frame lag!)
+    // Time-sliced non-blocking Sub-Level Scanner (3 levels per tick -> ZERO 1.5s hitching!)
     std::vector<CachedStaticLoot> static_loot_cache;
+    std::vector<CachedStaticLoot> static_loot_building;
+    std::vector<uint64_t> sub_levels_list;
+    size_t sub_level_cursor = 0;
+    int building_sub_actors = 0;
     int cached_level_count = 1;
     int cached_total_actors = 0;
     uint32_t last_static_scan_tick = 0;
@@ -2151,6 +2442,10 @@ static void ReaderThreadMain() {
                 fnames.Reset(0, ro);
                 class_meta_cache.clear();
                 static_loot_cache.clear();
+                static_loot_building.clear();
+                sub_levels_list.clear();
+                sub_level_cursor = 0;
+                building_sub_actors = 0;
                 cached_level_count = 1;
                 cached_total_actors = 0;
                 last_static_scan_tick = 0;
@@ -2356,51 +2651,55 @@ static void ReaderThreadMain() {
                         verified_levels_off = ResolveWorldLevelsOffset(cli, gworld, persistent_level, ro.world_levels);
                     }
 
-                    // 3a. Cold Refresh of Static Sub-Level Map Loot (Levels[1..95]) once every 150 ticks (~1.5s)
+                    // 3a. Time-Sliced Non-Blocking Sub-Level Loot Refresh (3 levels per tick -> ZERO frame lag!)
                     const bool want_static_loot = cfg.loot_containers || cfg.loot_items || cfg.radar_show_loot;
-                    const bool need_debug = g_eng.dump_debug_req.load(std::memory_order_relaxed);
-                    if ((want_static_loot || need_debug) && verified_levels_off != 0 &&
-                        (last_static_scan_tick == 0 || (tick_cnt - last_static_scan_tick) >= 150U || need_debug)) {
-                        last_static_scan_tick = tick_cnt;
-                        static_loot_cache.clear();
-                        int tot_a = 0;
-                        struct { uint64_t data; int32_t cnt; int32_t max; } larr{};
-                        if (cli.Read(gworld + verified_levels_off, larr) && IsValidPtr(larr.data) && larr.cnt >= 1 && larr.cnt <= 512) {
-                            const int32_t ln = std::min<int32_t>(larr.cnt, 96);
-                            cached_level_count = ln;
-                            std::vector<uint64_t> lptrs(static_cast<size_t>(ln), 0ULL);
-                            if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(larr.data), lptrs.data(),
-                                            static_cast<uint32_t>(lptrs.size() * 8U))) {
-                                std::vector<uint64_t> sub_aptrs;
-                                sub_aptrs.reserve(4096);
-                                std::unordered_set<uint64_t> sub_seen;
-                                sub_seen.reserve(4096);
-                                for (uint64_t lv : lptrs) {
-                                    lv = byte_mem::Client::UntagUserPtr(lv);
-                                    if (!IsValidPtr(lv) || lv == persistent_level) continue;
-                                    struct { uint64_t data; int32_t cnt; int32_t max; } ta{};
-                                    if (!cli.Read(lv + ro.level_actors, ta) || !IsValidPtr(ta.data) ||
-                                        ta.cnt <= 0 || ta.cnt > 16384) continue;
-                                    tot_a += ta.cnt;
-                                    const int32_t rn = std::min<int32_t>(ta.cnt, 2048);
-                                    std::vector<uint64_t> ch(static_cast<size_t>(rn), 0ULL);
-                                    if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(ta.data), ch.data(),
-                                                     static_cast<uint32_t>(ch.size() * 8U))) continue;
-                                    for (uint64_t ra : ch) {
-                                        const uint64_t ua = byte_mem::Client::UntagUserPtr(ra);
-                                        if (IsValidPtr(ua) && sub_seen.insert(ua).second) {
-                                            sub_aptrs.push_back(ua);
-                                            if (sub_aptrs.size() >= 10000U) break;
-                                        }
+                    if (want_static_loot && verified_levels_off != 0) {
+                        // Kick off a fresh level list every ~3s when idle
+                        if (sub_levels_list.empty() && (last_static_scan_tick == 0 || (tick_cnt - last_static_scan_tick) >= 350U)) {
+                            struct { uint64_t data; int32_t cnt; int32_t max; } larr{};
+                            if (cli.Read(gworld + verified_levels_off, larr) && IsValidPtr(larr.data) && larr.cnt >= 1 && larr.cnt <= 512) {
+                                const int32_t ln = std::min<int32_t>(larr.cnt, 96);
+                                cached_level_count = ln;
+                                std::vector<uint64_t> lptrs(static_cast<size_t>(ln), 0ULL);
+                                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(larr.data), lptrs.data(),
+                                                static_cast<uint32_t>(lptrs.size() * 8U))) {
+                                    sub_levels_list.clear();
+                                    static_loot_building.clear();
+                                    sub_level_cursor = 0;
+                                    building_sub_actors = 0;
+                                    for (uint64_t lv : lptrs) {
+                                        lv = byte_mem::Client::UntagUserPtr(lv);
+                                        if (IsValidPtr(lv) && lv != persistent_level) sub_levels_list.push_back(lv);
                                     }
-                                    if (sub_aptrs.size() >= 10000U) break;
                                 }
-                                cached_total_actors = tot_a;
+                            }
+                        }
 
-                                std::vector<uint64_t> sub_cls;
-                                BatchReadClassPtrs(cli, sub_aptrs, sub_cls);
-                                for (size_t i = 0; i < sub_aptrs.size(); ++i) {
-                                    const uint64_t cp = sub_cls[i];
+                        // Process at most 3 sub-levels per tick (<0.5ms!)
+                        if (sub_level_cursor < sub_levels_list.size()) {
+                            const size_t end_i = std::min<size_t>(sub_level_cursor + 3U, sub_levels_list.size());
+                            std::vector<uint64_t> slice_aptrs;
+                            slice_aptrs.reserve(512);
+                            for (; sub_level_cursor < end_i; ++sub_level_cursor) {
+                                const uint64_t lv = sub_levels_list[sub_level_cursor];
+                                struct { uint64_t data; int32_t cnt; int32_t max; } ta{};
+                                if (!cli.Read(lv + ro.level_actors, ta) || !IsValidPtr(ta.data) ||
+                                    ta.cnt <= 0 || ta.cnt > 16384) continue;
+                                building_sub_actors += ta.cnt;
+                                const int32_t rn = std::min<int32_t>(ta.cnt, 1024);
+                                std::vector<uint64_t> ch(static_cast<size_t>(rn), 0ULL);
+                                if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(ta.data), ch.data(),
+                                                 static_cast<uint32_t>(ch.size() * 8U))) continue;
+                                for (uint64_t ra : ch) {
+                                    const uint64_t ua = byte_mem::Client::UntagUserPtr(ra);
+                                    if (IsValidPtr(ua)) slice_aptrs.push_back(ua);
+                                }
+                            }
+                            if (!slice_aptrs.empty()) {
+                                std::vector<uint64_t> slice_cls;
+                                BatchReadClassPtrs(cli, slice_aptrs, slice_cls);
+                                for (size_t i = 0; i < slice_aptrs.size(); ++i) {
+                                    const uint64_t cp = slice_cls[i];
                                     if (!IsValidPtr(cp)) continue;
                                     auto cit = class_meta_cache.find(cp);
                                     if (cit == class_meta_cache.end()) {
@@ -2411,7 +2710,7 @@ static void ReaderThreadMain() {
                                     const CachedClassMeta& cm = cit->second;
                                     if (cm.rejected || (!cm.is_container && !cm.is_inventory && !cm.is_pickup)) continue;
 
-                                    const uint64_t ap = sub_aptrs[i];
+                                    const uint64_t ap = slice_aptrs[i];
                                     uint64_t root = 0;
                                     if (!cli.Read<uint64_t>(ap + ro.actor_root_comp, root) || !IsValidPtr(root)) continue;
                                     root = byte_mem::Client::UntagUserPtr(root);
@@ -2425,18 +2724,25 @@ static void ReaderThreadMain() {
                                         if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) continue;
                                     }
 
-                                    // Spatial deduplication within 1.5m (eliminates duplicate Loot_### / Inventory_### stacks!)
                                     bool dup = false;
-                                    for (const auto& ex : static_loot_cache) {
+                                    for (const auto& ex : static_loot_building) {
                                         const float dx = pos.x - ex.pos.x, dy = pos.y - ex.pos.y, dz = pos.z - ex.pos.z;
                                         if ((dx*dx + dy*dy + dz*dz) < (150.0f * 150.0f)) { dup = true; break; }
                                     }
                                     if (dup) continue;
 
                                     const ActorKind k = cm.is_container ? ACTOR_CONTAINER : ACTOR_LOOT_ITEM;
-                                    static_loot_cache.push_back(CachedStaticLoot{ ap, k, cm.clean_label, pos });
-                                    if (static_loot_cache.size() >= 600U) break;
+                                    static_loot_building.push_back(CachedStaticLoot{ ap, k, cm.rarity, cm.category, cm.clean_label, pos });
+                                    if (static_loot_building.size() >= 700U) break;
                                 }
+                            }
+
+                            // Finished sweeping all sub-levels -> atomically swap into live cache!
+                            if (sub_level_cursor >= sub_levels_list.size()) {
+                                static_loot_cache.swap(static_loot_building);
+                                cached_total_actors = building_sub_actors;
+                                sub_levels_list.clear();
+                                last_static_scan_tick = tick_cnt;
                             }
                         }
                     }
@@ -2574,8 +2880,8 @@ static void ReaderThreadMain() {
 
                                     if (is_dead) {
                                         ws.count_dead_filtered++;
-                                        if ((cfg.loot_containers || cfg.radar_show_loot) && cfg.loot_corpses && dist_m <= cfg.loot_max_dist) {
-                                            ActorSnap cs{}; cs.actor = ap; cs.kind = ACTOR_CONTAINER; cs.label = "Corpse"; cs.pos = pos; cs.dist_m = dist_m;
+                                        if (PassesLootFilters(cfg, ACTOR_CONTAINER, RARITY_BLUE, LCAT_CORPSES) && dist_m <= cfg.loot_max_dist) {
+                                            ActorSnap cs{}; cs.actor = ap; cs.kind = ACTOR_CONTAINER; cs.rarity = RARITY_BLUE; cs.category = LCAT_CORPSES; cs.label = "Corpse"; cs.pos = pos; cs.dist_m = dist_m;
                                             pending_loot.push_back(PendingLootItem{ std::move(cs), 0ULL });
                                         }
                                         continue;
@@ -2600,7 +2906,7 @@ static void ReaderThreadMain() {
 
                                 // --- 3. Dynamic Containers / Death Boxes ---
                                 if (cm.is_container) {
-                                    if (!cfg.loot_containers && !cfg.radar_show_loot) continue;
+                                    if (!PassesLootFilters(cfg, ACTOR_CONTAINER, cm.rarity, cm.category)) continue;
                                     if (dist_m > cfg.loot_max_dist) continue;
                                     if (gr.has_attach) {
                                         uint64_t att = 0;
@@ -2631,14 +2937,14 @@ static void ReaderThreadMain() {
                                             if (!inst.empty() && inst != "Container") clbl = inst;
                                         }
                                     }
-                                    ActorSnap cs{}; cs.actor = ap; cs.kind = ACTOR_CONTAINER; cs.label = std::move(clbl); cs.pos = pos; cs.dist_m = dist_m;
+                                    ActorSnap cs{}; cs.actor = ap; cs.kind = ACTOR_CONTAINER; cs.rarity = cm.rarity; cs.category = cm.category; cs.label = std::move(clbl); cs.pos = pos; cs.dist_m = dist_m;
                                     pending_loot.push_back(PendingLootItem{ std::move(cs), own });
                                     continue;
                                 }
 
                                 // --- 4. Dynamic Loose Ground Loot ---
                                 if (cm.is_inventory || cm.is_pickup) {
-                                    if (!cfg.loot_items && !cfg.radar_show_loot) continue;
+                                    if (!PassesLootFilters(cfg, ACTOR_LOOT_ITEM, cm.rarity, LCAT_GROUND)) continue;
                                     if (dist_m > cfg.loot_max_dist) continue;
                                     if (gr.has_attach) {
                                         uint64_t att = 0;
@@ -2661,7 +2967,7 @@ static void ReaderThreadMain() {
                                             if (!inst.empty() && inst != "None") llbl = inst;
                                         }
                                     }
-                                    ActorSnap ls{}; ls.actor = ap; ls.kind = ACTOR_LOOT_ITEM; ls.label = std::move(llbl); ls.pos = pos; ls.dist_m = dist_m;
+                                    ActorSnap ls{}; ls.actor = ap; ls.kind = ACTOR_LOOT_ITEM; ls.rarity = cm.rarity; ls.category = LCAT_GROUND; ls.label = std::move(llbl); ls.pos = pos; ls.dist_m = dist_m;
                                     pending_loot.push_back(PendingLootItem{ std::move(ls), own });
                                 }
                             }
@@ -2669,15 +2975,25 @@ static void ReaderThreadMain() {
                             // 3c. Merge Cold Static Sub-Level Loot (pure RAM — zero syscalls!)
                             if (want_static_loot && ws.has_local_pos) {
                                 for (const auto& sl : static_loot_cache) {
-                                    if (sl.kind == ACTOR_CONTAINER && !cfg.loot_containers && !cfg.radar_show_loot) continue;
-                                    if (sl.kind == ACTOR_LOOT_ITEM && !cfg.loot_items && !cfg.radar_show_loot) continue;
+                                    if (!PassesLootFilters(cfg, sl.kind, sl.rarity, sl.category)) continue;
                                     const float dx = sl.pos.x - ws.local_pos.x;
                                     const float dy = sl.pos.y - ws.local_pos.y;
                                     const float dz = sl.pos.z - ws.local_pos.z;
                                     const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                     if (dm < 0.75f || dm > cfg.loot_max_dist) continue;
-                                    ActorSnap as{}; as.actor = sl.actor; as.kind = sl.kind; as.label = sl.label; as.pos = sl.pos; as.dist_m = dm;
+                                    ActorSnap as{}; as.actor = sl.actor; as.kind = sl.kind; as.rarity = sl.rarity; as.category = sl.category; as.label = sl.label; as.pos = sl.pos; as.dist_m = dm;
                                     pending_loot.push_back(PendingLootItem{ std::move(as), 0ULL });
+                                }
+                            }
+
+                            // 3d. Read Live SyncDummyNetItems (Desk/Table Loose Items like Portable Jack!)
+                            if ((cfg.loot_items || cfg.radar_show_loot) && ws.has_local_pos && IsValidPtr(local_ps)) {
+                                std::vector<ActorSnap> dummy_items;
+                                ReadDummyNetGroundLoot(cli, local_ps, ro, ws.local_pos, cfg.loot_max_dist, dummy_items);
+                                for (auto& di : dummy_items) {
+                                    if (PassesLootFilters(cfg, di.kind, di.rarity, di.category)) {
+                                        pending_loot.push_back(PendingLootItem{ std::move(di), 0ULL });
+                                    }
                                 }
                             }
 
@@ -2856,7 +3172,6 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
     int threatCount = 0;
 
     if (ws.cam.valid) {
-        const ImU32 colContainer = IM_COL32(246, 184, 58, 255);
         const ImU32 colItem      = IM_COL32(66, 224, 178, 255);
         const ImU32 colThrow     = IM_COL32(255, 52, 68, 255);
         auto role_col = [](ActorRole r) -> ImU32 {
@@ -3032,12 +3347,19 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                     else if (d_cross < 210.0f * uiScale) alpha = 0.55f;
                 }
 
-                const ImU32 baseCol = (e.kind == ACTOR_THROWABLE) ? colThrow
-                                    : ((e.kind == ACTOR_CONTAINER) ? colContainer : colItem);
+                ImU32 baseCol = colItem;
+                if (e.kind == ACTOR_THROWABLE) {
+                    baseCol = colThrow;
+                } else {
+                    switch (e.rarity) {
+                        case RARITY_GOLD:   baseCol = IM_COL32(255, 196, 56, 255); break;  // Gold / High-Value
+                        case RARITY_PURPLE: baseCol = IM_COL32(198, 124, 255, 255); break; // Purple / Rare
+                        case RARITY_BLUE:   baseCol = IM_COL32(82, 206, 255, 255); break;  // Blue / Utility
+                        default:            baseCol = IM_COL32(188, 196, 210, 255); break; // White / Common
+                    }
+                }
                 const ImU32 col = WithAlphaU32(baseCol, alpha);
-                const bool highPrio = (e.kind == ACTOR_THROWABLE) ||
-                                      (e.label == "LOCKED SAFE") || (e.label == "SAFE") ||
-                                      (e.label == "AIRDROP") || (e.label == "PMC Box") || (e.label == "Corpse");
+                const bool highPrio = (e.kind == ACTOR_THROWABLE) || (e.rarity == RARITY_GOLD);
 
                 char lbuf[48];
                 if (e.kind == ACTOR_THROWABLE) std::snprintf(lbuf, sizeof(lbuf), "! %s %.0fm !", e.label.c_str(), e.dist_m);
@@ -3224,7 +3546,10 @@ static void RenderRadar2D(const WorldSnapshot& ws, const OverlayConfig& cfg, flo
                     rdl->AddCircleFilled(ImVec2(bx, by), 4.2f, IM_COL32(255, 36, 48, 255), 10);
                 } else {
                     ++plotted_loot;
-                    const ImU32 lc = (e.kind == ACTOR_CONTAINER) ? IM_COL32(246, 184, 58, 235) : IM_COL32(66, 224, 178, 220);
+                    const ImU32 lc = (e.rarity == RARITY_GOLD) ? IM_COL32(255, 196, 56, 245)
+                                   : ((e.rarity == RARITY_PURPLE) ? IM_COL32(198, 124, 255, 235)
+                                   : ((e.rarity == RARITY_BLUE) ? IM_COL32(82, 206, 255, 215)
+                                                                : IM_COL32(184, 192, 206, 185)));
                     rdl->AddCircleFilled(ImVec2(bx, by), 3.0f, lc, 8);
                 }
             }
@@ -3643,7 +3968,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.1", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.3", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "PID:%d | %s | Lvls:%d | Cam:%s",
                               ws.pid, ws.map_name.c_str(), ws.level_count, ws.cam.valid ? "OK" : "WAIT");
@@ -3709,12 +4034,32 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 }
                 ImGui::Dummy(ImVec2(1.0f, 12.0f * S));
             } else if (cfg.active_page == 2) {
-                two_col("##l_ct", "Containers / Safes", "Crates, safes, boxes", &cfg.loot_containers,
-                        "##l_cp", "Show Dead Corpses", "Gold tag (never red)", &cfg.loot_corpses);
-                two_col("##l_it", "True Ground Loot", "Skips worn guard gear", &cfg.loot_items,
+                two_col("##l_ct", "Containers / Safes", "Master box switch", &cfg.loot_containers,
+                        "##l_it", "Ground & Desk Loot", "Loose + DummyNet items", &cfg.loot_items);
+                two_col("##l_cp", "Corpses / DeathBox", "Lootable bodies", &cfg.loot_corpses,
                         "##l_th", "Grenade / Smoke", "Red danger alert", &cfg.loot_throwables);
-                two_col("##l_ads", "Hide Loot in ADS", "Auto-fade near crosshair", &cfg.loot_hide_ads,
-                        "##l_rd",  "Show Loot on Radar", "Closest blips only", &cfg.radar_show_loot);
+                // Rarity Filter Section
+                {
+                    const ImVec2 sp = ImGui::GetCursorScreenPos();
+                    DrawUiText(ImGui::GetWindowDrawList(), ImVec2(sp.x + 2.0f * S, sp.y + 2.0f * S), 13.5f * S, WithAlphaU32(acc, op), "RARITY FILTER", true);
+                    ImGui::SetCursorScreenPos(ImVec2(sp.x, sp.y + 22.0f * S));
+                }
+                two_col("##lr_g", "Red / Gold Tier", "Safes, Keys, High Loot", &cfg.loot_rarity_gold,
+                        "##lr_p", "Purple Tier", "Cases, PCs, Rare Loot", &cfg.loot_rarity_purple);
+                two_col("##lr_b", "Blue Tier", "Bags, Tools, Corpses", &cfg.loot_rarity_blue,
+                        "##lr_w", "White / Junk Tier", "Food, Paper, Low Loot", &cfg.loot_rarity_white);
+                // Container Category Picker ("What to Open")
+                {
+                    const ImVec2 sp = ImGui::GetCursorScreenPos();
+                    DrawUiText(ImGui::GetWindowDrawList(), ImVec2(sp.x + 2.0f * S, sp.y + 2.0f * S), 13.5f * S, WithAlphaU32(acc, op), "WHAT TO OPEN (CONTAINERS)", true);
+                    ImGui::SetCursorScreenPos(ImVec2(sp.x, sp.y + 22.0f * S));
+                }
+                two_col("##lc_sf", "Safes & Airdrops", "Safes, Contraband", &cfg.loot_cat_safes,
+                        "##lc_cr", "Weapon & Tac Boxes", "Weapon/Med/Grenade", &cfg.loot_cat_crates);
+                two_col("##lc_pc", "PC / Briefcase / Cash", "Office & Register loot", &cfg.loot_cat_pc_cash,
+                        "##lc_bg", "Bags / Jackets / Tools", "SportBag, Trunk, Drawer", &cfg.loot_cat_bags);
+                two_col("##l_ads", "Hide Loot in ADS", "Fade near crosshair", &cfg.loot_hide_ads,
+                        "##l_rd",  "Show Loot on Radar", "Rarity-colored blips", &cfg.radar_show_loot);
                 DrawSliderCard("##l_md", "Max Loot ESP Distance", &cfg.loot_max_dist, 10.0f, 120.0f, "%.0f m", availW, S, cfg);
                 DrawSliderCard("##l_mc", "Max Loot Labels Shown", &cfg.loot_max_shown, 4.0f, 40.0f, "%.0f items", availW, S, cfg);
                 ImGui::Dummy(ImVec2(1.0f, 12.0f * S));

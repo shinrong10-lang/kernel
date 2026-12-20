@@ -143,7 +143,7 @@ struct DiscoveredOffsets {
 
     // Live Skeleton Offsets
     FieldVal mesh_skel_asset       { 0x06D0ULL, false, "USkinnedMeshComponent::SkeletalMesh" };
-    FieldVal mesh_comp_to_world    { 0x0000ULL, false, "USceneComponent::ComponentToWorld (FTransform)" };
+    FieldVal mesh_comp_to_world    { 0x0310ULL, false, "USceneComponent::ComponentToWorld (FTransform)" };
     FieldVal mesh_bone_array       { 0x0700ULL, false, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
 
     // Reflection layout
