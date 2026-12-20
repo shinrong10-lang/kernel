@@ -6,7 +6,7 @@
 // Package      : com.proximabeta.mf.uamo (libUE4.so)
 // Game Version : 1.0.516.516 (versionCode=516)
 // Map Verified : SelfTest_v1.1
-// Generated At : 2026-12-20 04:06:30 UTC (100% Read-Only Auto-Updater v1.4)
+// Generated At : 2026-12-20 04:21:34 UTC (100% Read-Only Auto-Updater v1.5)
 // Drop directly into: overlay/ab_offsets.hpp
 // =========================================================================
 
@@ -78,12 +78,12 @@ inline constexpr uint64_t kSGAIActive              = 0x000021D0ULL; // [FALLBACK
 inline constexpr uint64_t kSGAISafeKeeper          = 0x000021E8ULL; // [FALLBACK] SGAICharacter::IsSafeKeeper
 inline constexpr uint64_t kSGAIName                = 0x00002250ULL; // [FALLBACK] SGAICharacter::AIName
 inline constexpr uint64_t kCorpseReadyForLoot      = 0x00000140ULL; // [FALLBACK] SGCharacterBeUsedCorpseComponent::bIsReadyForLoot
-inline constexpr uint64_t kSGCharCorpseComp        = 0x00000000ULL; // [FALLBACK] SGCharacter::BeUsedCorpseComponent (auto-reflected)
+inline constexpr uint64_t kSGCharCorpseComp        = 0x000025F8ULL; // [FALLBACK] BP_UamAICharacter_C::BeUsedCorpseComponent
 inline constexpr uint64_t kSGCharIsDead            = 0x00000000ULL; // [FALLBACK] SGCharacter::bIsDead / bDead (auto-reflected)
 inline constexpr uint8_t  kSGCharIsDeadMask        = 0xFFU;
 
 // Live Skeleton Offsets (USkeletalMeshComponent)
 inline constexpr uint64_t kMeshComponentToWorld    = 0x00000000ULL; // [FALLBACK] USceneComponent::ComponentToWorld (FTransform)
-inline constexpr uint64_t kMeshBoneArray           = 0x00000000ULL; // [FALLBACK] USkinnedMeshComponent::BoneArray (TArray<FTransform>)
+inline constexpr uint64_t kMeshBoneArray           = 0x00000700ULL; // [FALLBACK] USkinnedMeshComponent::BoneArray (TArray<FTransform>)
 
 } // namespace ab

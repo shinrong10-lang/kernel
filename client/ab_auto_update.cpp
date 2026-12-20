@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.4
+// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.5
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only — zero writes).
 // Fixes v1.0 chunk-stride alignment (4096 % 24) and resolves ALL struct fields via UE4 FField + SuperStruct
 // reflection so future game updates produce 100% [VERIFIED LIVE] .hpp / .cpp / .ini files.
@@ -136,13 +136,13 @@ struct DiscoveredOffsets {
     FieldVal sgai_safe_keeper      { 0x21E8ULL, false, "SGAICharacter::IsSafeKeeper" };
     FieldVal sgai_name             { 0x2250ULL, false, "SGAICharacter::AIName" };
     FieldVal corpse_ready_loot     { 0x0140ULL, false, "SGCharacterBeUsedCorpseComponent::bIsReadyForLoot" };
-    FieldVal sgchar_corpse_comp    { 0x0000ULL, false, "SGCharacter::BeUsedCorpseComponent (auto-reflected)" };
+    FieldVal sgchar_corpse_comp    { 0x25F8ULL, false, "BP_UamAICharacter_C::BeUsedCorpseComponent" };
     FieldVal sgchar_is_dead        { 0x0000ULL, false, "SGCharacter::bIsDead / bDead (auto-reflected)" };
     uint8_t  sgchar_is_dead_mask   = 0xFFU;
 
     // Live Skeleton Offsets
     FieldVal mesh_comp_to_world    { 0x0000ULL, false, "USceneComponent::ComponentToWorld (FTransform)" };
-    FieldVal mesh_bone_array       { 0x0000ULL, false, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
+    FieldVal mesh_bone_array       { 0x0700ULL, false, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
 
     // Reflection layout
     uint32_t ref_super_off         = 0x40U;
@@ -177,7 +177,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.4)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.5)\n", o.timestamp.c_str());
     std::fprintf(f, "// Drop directly into: overlay/ab_offsets.hpp\n");
     std::fprintf(f, "// =========================================================================\n\n");
 
@@ -275,7 +275,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.4)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.5)\n", o.timestamp.c_str());
     std::fprintf(f, "// =========================================================================\n\n");
     std::fprintf(f, "#include <cstdint>\n\n");
     std::fprintf(f, "namespace ab_offsets {\n\n");
@@ -359,7 +359,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     auto kv = [&](const char* k, uint64_t v) {
         std::fprintf(f, "%s=0x%llX\n", k, static_cast<unsigned long long>(v));
     };
-    std::fprintf(f, "updater_ver=14\n");
+    std::fprintf(f, "updater_ver=15\n");
     std::fprintf(f, "game_version=%s\n", o.game_version.c_str());
     kv("kRvaFNamePoolCurBlock", o.rva_fname_cur_block.val);
     kv("kRvaFNamePoolBlocks",   o.rva_fname_blocks.val);
@@ -747,8 +747,14 @@ public:
         if (bit != blocks_.end()) {
             bptr = bit->second;
         } else {
-            if (!cli.Read<uint64_t>(blocks_va_ + static_cast<uint64_t>(blk) * 8ULL, bptr)) return "";
-            bptr = byte_mem::Client::UntagUserPtr(bptr);
+            for (int tries = 0; tries < 5; ++tries) {
+                uint64_t raw_b = 0;
+                if (cli.Read<uint64_t>(blocks_va_ + static_cast<uint64_t>(blk) * 8ULL, raw_b) && IsValidPtr(raw_b)) {
+                    bptr = byte_mem::Client::UntagUserPtr(raw_b);
+                    break;
+                }
+                usleep(1000);
+            }
             if (!IsValidPtr(bptr)) return "";
             blocks_[blk] = bptr;
         }
@@ -913,7 +919,9 @@ static uint64_t DiscoverGWorldAndLivePointers(const byte_mem::Client& cli,
             uint64_t val = 0; std::memcpy(&val, reg.data.data() + off, 8);
             if (!IsHeapPtr(val, ue4_base, ue4_total_end)) continue;
             const uint64_t u = byte_mem::Client::UntagUserPtr(val);
-            if (ptr_to_slot.find(u) == ptr_to_slot.end()) ptr_to_slot[u] = reg.start + off;
+            const uint64_t cur_slot = reg.start + off;
+            auto it = ptr_to_slot.find(u);
+            if (it == ptr_to_slot.end() || cur_slot < it->second) ptr_to_slot[u] = cur_slot;
         }
     }
 
@@ -1161,7 +1169,7 @@ static void ResolveAllReflectionOffsets(const byte_mem::Client& cli,
     if (!IsValidPtr(gobj.objs_ptr) || gobj.num_ch <= 0 || gobj.num_ch > 64) return;
 
     static const std::set<std::string> kWantClasses = {
-        "Actor", "Pawn", "Character", "SGCharacter", "SGAICharacter",
+        "Actor", "Pawn", "Character", "SGCharacter", "SGAICharacter", "BP_UamAICharacter_C",
         "SceneComponent", "PlayerController", "PlayerCameraManager", "CameraCacheEntry",
         "GameStateBase", "PlayerState", "SGPlayerState", "SGCharacterBeUsedCorpseComponent",
         "World", "Level", "GameInstance", "LocalPlayer"
@@ -1206,6 +1214,7 @@ static void ResolveAllReflectionOffsets(const byte_mem::Client& cli,
                     const std::string cnm = ObjName(cli, fn, cls);
                     if (cnm == "Class")        { class_uclass  = cls; ok_meta = true; }
                     else if (cnm == "ScriptStruct") { struct_uclass = cls; ok_meta = true; }
+                    else if (cnm == "BlueprintGeneratedClass") { ok_meta = true; }
                 }
                 if (!ok_meta) continue;
                 const std::string nm = fn.Get(cli, hdrs[k].nidx);
@@ -1380,7 +1389,14 @@ static void ResolveAllReflectionOffsets(const byte_mem::Client& cli,
     apply(p_sgai, "AIName",                  out.sgai_name);
     apply(p_corpse, "bIsReadyForLoot",       out.corpse_ready_loot);
 
-    // Auto-discover SGCharacter corpse component & dead bool via reflection!
+    // Auto-discover BP_UamAICharacter_C & SGCharacter corpse component / dead bool via reflection!
+    const auto p_bpai = get_p("BP_UamAICharacter_C");
+    for (const auto& kv : p_bpai) {
+        if (!out.sgchar_corpse_comp.verified && kv.second.type == "ObjectProperty" &&
+            (kv.first.find("BeUsedCorpse") != std::string::npos || kv.first.find("CorpseComp") != std::string::npos)) {
+            out.sgchar_corpse_comp = { kv.second.offset, true, "BP_UamAICharacter_C::" + kv.first };
+        }
+    }
     for (const auto& kv : p_sgchar) {
         const std::string& nm = kv.first;
         const auto& rp = kv.second;
@@ -1528,7 +1544,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.4 (100%% RO)\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.5 (100%% RO)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -1642,7 +1658,7 @@ int main(int argc, char** argv) {
     if (!out_ini.empty() && WriteOffsetsIni(out_ini, out)) { log.Printf("[EMITTED INI] %s\n", out_ini.c_str()); emitted++; }
 
     log.Printf("========================================================================\n");
-    log.Printf("  Auto-Update v1.4 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
+    log.Printf("  Auto-Update v1.5 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
     log.Printf("========================================================================\n");
     return (emitted > 0) ? 0 : 1;
 }
