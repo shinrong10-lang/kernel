@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.3 Pure-External Visuals Overlay v1.9 (Root*MeshRel 3D Skeleton, Zero-Miss Dead Filter, Aspect W2S)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.4 Pure-External Visuals Overlay v2.0 (All-Levels Streamed Loot, Root*MeshRel 3D Skeleton, No-Drop Boxes)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 109;
+static constexpr int kConfigVersion = 110;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -93,6 +93,7 @@ struct RuntimeOffsets {
     uint32_t fname_stride          = ab::kFNameStride;
     uint8_t  fname_xor_key         = ab::kFNameXorKey;
     uint64_t world_persistent_lvl  = ab::kWorldPersistentLevel;
+    uint64_t world_levels          = ab::kWorldLevels;
     uint64_t world_game_state      = ab::kWorldGameState;
     uint64_t world_owning_gi       = ab::kWorldOwningGameInst;
     uint64_t level_actors          = ab::kLevelActorsArray;
@@ -108,6 +109,7 @@ struct RuntimeOffsets {
     uint64_t scene_rel_loc         = ab::kSceneRelLocation;
     uint64_t scene_rel_rot         = ab::kSceneRelRotation;
     uint64_t char_mesh             = ab::kCharacterMesh;
+    uint64_t mesh_skel_asset       = ab::kMeshSkeletalMesh;
     uint64_t gs_player_array       = ab::kGameStatePlayerArray;
     uint64_t ps_bot_flags          = ab::kPlayerStateBotFlags;
     uint8_t  ps_bot_mask           = ab::kPlayerStateBotMask;
@@ -163,6 +165,7 @@ static RuntimeOffsets LoadRuntimeOffsets() {
         else if (k == "kFNameStride" && uv) { o.fname_stride = static_cast<uint32_t>(uv); }
         else if (k == "kFNameXorKey") { o.fname_xor_key = static_cast<uint8_t>(uv); }
         else if (k == "kWorldPersistentLevel" && uv) { o.world_persistent_lvl = uv; }
+        else if (k == "kWorldLevels" && uv) { o.world_levels = uv; }
         else if (k == "kWorldGameState" && uv) { o.world_game_state = uv; }
         else if (k == "kWorldOwningGameInst" && uv) { o.world_owning_gi = uv; }
         else if (k == "kLevelActorsArray" && uv) { o.level_actors = uv; }
@@ -178,6 +181,7 @@ static RuntimeOffsets LoadRuntimeOffsets() {
         else if (k == "kSceneRelLocation" && uv) { o.scene_rel_loc = uv; }
         else if (k == "kSceneRelRotation" && uv) { o.scene_rel_rot = uv; }
         else if (k == "kCharacterMesh" && uv) { o.char_mesh = uv; }
+        else if (k == "kMeshSkeletalMesh" && uv) { o.mesh_skel_asset = uv; }
         else if (k == "kGameStatePlayerArray" && uv) { o.gs_player_array = uv; }
         else if (k == "kPlayerStateBotFlags" && uv) { o.ps_bot_flags = uv; }
         else if (k == "kPlayerStateBotMask" && uv) { o.ps_bot_mask = static_cast<uint8_t>(uv); }
@@ -303,6 +307,7 @@ struct WorldSnapshot {
     bool has_local_pos = false;
     byte_mem::Vec3 local_pos{};
     int total_actors = 0;
+    int level_count = 0;
     int count_chars = 0;
     int count_pmcs = 0;
     int count_dead_filtered = 0;
@@ -943,6 +948,9 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
     }
     if (gr.char_mesh_off == 0 && ro.char_mesh != 0) {
         gr.char_mesh_off = static_cast<uint32_t>(ro.char_mesh);
+    }
+    if (gr.skel_mesh_asset_off == 0 && ro.mesh_skel_asset != 0) {
+        gr.skel_mesh_asset_off = static_cast<uint32_t>(ro.mesh_skel_asset);
     }
 
     if (gr.calibrated || !IsValidPtr(local_pawn)) return;
@@ -1601,6 +1609,34 @@ static std::string CleanClassLabel(const std::string& cls) {
     return s;
 }
 
+static std::string CleanInstanceLabel(const std::string& inst) {
+    std::string s = inst;
+    // Strip trailing _0, _12, _C_0, _C_2147482100
+    while (!s.empty() && std::isdigit(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (!s.empty() && s.back() == '_') s.pop_back();
+    return CleanClassLabel(s);
+}
+
+// Helper: auto-verify UWorld::Levels (TArray<ULevel*>) by checking Levels[0] == PersistentLevel!
+static uint32_t ResolveWorldLevelsOffset(const byte_mem::Client& cli, uint64_t gworld,
+                                         uint64_t persistent_lvl, uint64_t hint_off) {
+    auto check_off = [&](uint32_t off) -> bool {
+        struct { uint64_t data; int32_t cnt; int32_t mx; } arr{};
+        if (!cli.Read(gworld + off, arr)) return false;
+        if (!IsValidPtr(arr.data) || arr.cnt < 1 || arr.cnt > 512 || arr.mx < arr.cnt || arr.mx > 1024) return false;
+        uint64_t lvl0 = 0;
+        if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(arr.data), lvl0)) return false;
+        return byte_mem::Client::UntagUserPtr(lvl0) == persistent_lvl;
+    };
+    if (hint_off >= 0x80ULL && hint_off <= 0x260ULL && check_off(static_cast<uint32_t>(hint_off))) {
+        return static_cast<uint32_t>(hint_off);
+    }
+    for (uint32_t off = 0x100U; off <= 0x220U; off += 8U) {
+        if (check_off(off)) return off;
+    }
+    return 0U;
+}
+
 // Heuristic: Scav guards in AB Global have FirstLast names (exactly 2 uppercase letters, pure alpha, e.g. PhilipWiggins),
 // whereas AI PMC bot players have gamer tags (single word like Tessergro/Jollydo, digits, underscores, etc.)
 static bool LooksLikeScavGuardName(const std::string& nm) {
@@ -1736,15 +1772,17 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const GlobalReflectionCache& gr, const SkeletonCalib& sc,
                               std::unordered_map<uint64_t, CachedClassMeta>& cm_cache,
                               uint64_t local_ps,
+                              uint32_t levels_off,
                               const std::vector<uint64_t>& aptrs) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v1.9 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v2.0 Live Raid Debug ===\n");
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cam.aspect_constraint, ws.root_loc_off);
     std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X\n",
                  gr.actor_owner_off, gr.has_owner ? 1 : 0, gr.actor_hidden_off, gr.actor_hidden_mask,
                  gr.scene_attach_off, gr.has_attach ? 1 : 0, gr.char_mesh_off, gr.skel_mesh_asset_off);
+    std::fprintf(f, "WorldLvls : LevelsOff=+0x%X LoadedLevels=%d TotalActors=%d\n", levels_off, ws.level_count, ws.total_actors);
     std::fprintf(f, "Skeleton  : locked=%d C2W=+0x%X BoneArr=+0x%X RefBones=+0x%X (%s)\n",
                  sc.offsets_locked ? 1 : 0, sc.c2w_off, sc.bone_arr_off, sc.ref_bones_off, sc.diag.c_str());
 
@@ -1834,7 +1872,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         }
     }
     // Dump raw Mesh diagnostic on the first alive BP_UamAICharacter_C if skeleton isn't locked yet
-    if (!sc.offsets_locked) {
+    if (!sc.offsets_locked || sc.ref_bones_off == 0) {
         for (uint64_t ap : aptrs) {
             if (!IsValidPtr(ap)) continue;
             ap = byte_mem::Client::UntagUserPtr(ap);
@@ -1879,6 +1917,33 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                                  off, static_cast<unsigned long long>(d), c, mx,
                                  b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[8], b0[9], b0[10]);
                     tc++;
+                }
+            }
+            if (gr.skel_mesh_asset_off != 0) {
+                uint64_t sa = 0;
+                if (cli.Read<uint64_t>(mesh + gr.skel_mesh_asset_off, sa) && IsValidPtr(sa)) {
+                    sa = byte_mem::Client::UntagUserPtr(sa);
+                    std::fprintf(f, "  USkeletalMesh=0x%llx TArrays (+0x040..+0x580, cnt 20..450):\n",
+                                 static_cast<unsigned long long>(sa));
+                    std::vector<uint8_t> smb(0x580, 0U);
+                    for (size_t o = 0; o < smb.size(); o += 0x400) {
+                        cli.ReadRaw(sa + o, smb.data() + o, static_cast<uint32_t>(std::min<size_t>(0x400, smb.size() - o)));
+                    }
+                    int scnt = 0;
+                    for (uint32_t o = 0x040U; o + 16U <= static_cast<uint32_t>(smb.size()) && scnt < 10; o += 8U) {
+                        uint64_t d = 0; int32_t c = 0, mx = 0;
+                        std::memcpy(&d, smb.data() + o, 8); std::memcpy(&c, smb.data() + o + 8, 4); std::memcpy(&mx, smb.data() + o + 12, 4);
+                        if (IsValidPtr(d) && c >= 20 && c <= 450 && mx >= c && mx <= 1024) {
+                            uint8_t rb[64] = {};
+                            cli.ReadRaw(byte_mem::Client::UntagUserPtr(d), rb, sizeof(rb));
+                            uint32_t f0 = 0, f1_12 = 0, f1_16 = 0; int32_t p0 = 0;
+                            std::memcpy(&f0, rb, 4); std::memcpy(&p0, rb + 8, 4);
+                            std::memcpy(&f1_12, rb + 12, 4); std::memcpy(&f1_16, rb + 16, 4);
+                            std::fprintf(f, "    SM+0x%03X: Cnt=%d Max=%d | p0=%d n0='%s' n1(12B)='%s' n1(16B)='%s'\n",
+                                         o, c, mx, p0, fn.Get(cli, f0).c_str(), fn.Get(cli, f1_12).c_str(), fn.Get(cli, f1_16).c_str());
+                            scnt++;
+                        }
+                    }
                 }
             }
             break;
@@ -1937,6 +2002,7 @@ static void ReaderThreadMain() {
     int gw_miss_ticks = 0;
     uint32_t pid_tick = 0;
     uint32_t verified_loc_off = static_cast<uint32_t>(ro.scene_rel_loc);
+    uint32_t verified_levels_off = 0;
     bool loc_off_calibrated = false;
     bool ai_bactive_seen_one = false;
 
@@ -1963,6 +2029,7 @@ static void ReaderThreadMain() {
                 loc_off_calibrated = false;
                 ai_bactive_seen_one = false;
                 verified_loc_off = static_cast<uint32_t>(ro.scene_rel_loc);
+                verified_levels_off = 0;
                 gr = GlobalReflectionCache{};
                 skel = SkeletonCalib{};
                 fnames.Reset(0, ro);
@@ -2145,18 +2212,62 @@ static void ReaderThreadMain() {
                 const bool need_actors = cfg.esp_enabled || cfg.loot_containers || cfg.loot_items ||
                                          cfg.loot_throwables || cfg.radar_enabled || cfg.esp_threat_warn ||
                                          g_eng.dump_debug_req.load(std::memory_order_relaxed);
-                uint64_t level = 0;
-                if (need_actors && cli.Read<uint64_t>(gworld + ro.world_persistent_lvl, level) && IsValidPtr(level)) {
-                    level = byte_mem::Client::UntagUserPtr(level);
-                    struct { uint64_t data; int32_t cnt; int32_t max; } tarr{};
-                    if (cli.Read(level + ro.level_actors, tarr) &&
-                        IsValidPtr(tarr.data) && tarr.cnt > 0 && tarr.cnt <= 8192) {
-                        tarr.data = byte_mem::Client::UntagUserPtr(tarr.data);
-                        ws.total_actors = tarr.cnt;
+                uint64_t persistent_level = 0;
+                if (need_actors && cli.Read<uint64_t>(gworld + ro.world_persistent_lvl, persistent_level) && IsValidPtr(persistent_level)) {
+                    persistent_level = byte_mem::Client::UntagUserPtr(persistent_level);
+                    if (verified_levels_off == 0) {
+                        verified_levels_off = ResolveWorldLevelsOffset(cli, gworld, persistent_level, ro.world_levels);
+                    }
 
-                        const int32_t read_n = std::min<int32_t>(tarr.cnt, 1536);
-                        std::vector<uint64_t> aptrs(static_cast<size_t>(read_n), 0ULL);
-                        if (cli.ReadRaw(tarr.data, aptrs.data(), static_cast<uint32_t>(aptrs.size() * 8U))) {
+                    // Gather PersistentLevel + ALL streamed sub-levels from UWorld::Levels!
+                    std::vector<uint64_t> levels_to_walk;
+                    levels_to_walk.reserve(48);
+                    levels_to_walk.push_back(persistent_level);
+                    if (verified_levels_off != 0) {
+                        struct { uint64_t data; int32_t cnt; int32_t max; } larr{};
+                        if (cli.Read(gworld + verified_levels_off, larr) &&
+                            IsValidPtr(larr.data) && larr.cnt >= 1 && larr.cnt <= 512) {
+                            const int32_t ln = std::min<int32_t>(larr.cnt, 96);
+                            std::vector<uint64_t> lptrs(static_cast<size_t>(ln), 0ULL);
+                            if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(larr.data), lptrs.data(),
+                                            static_cast<uint32_t>(lptrs.size() * 8U))) {
+                                for (uint64_t lv : lptrs) {
+                                    lv = byte_mem::Client::UntagUserPtr(lv);
+                                    if (!IsValidPtr(lv) || lv == persistent_level) continue;
+                                    levels_to_walk.push_back(lv);
+                                }
+                            }
+                        }
+                    }
+                    ws.level_count = static_cast<int>(levels_to_walk.size());
+
+                    // Read Actors TArray across all loaded levels (up to 4096 actors per level, 12000 total)
+                    std::vector<uint64_t> aptrs;
+                    aptrs.reserve(2048);
+                    std::unordered_set<uint64_t> seen_actors;
+                    seen_actors.reserve(2048);
+                    for (uint64_t lv : levels_to_walk) {
+                        struct { uint64_t data; int32_t cnt; int32_t max; } tarr{};
+                        if (!cli.Read(lv + ro.level_actors, tarr) || !IsValidPtr(tarr.data) ||
+                            tarr.cnt <= 0 || tarr.cnt > 16384) continue;
+                        ws.total_actors += tarr.cnt;
+                        const int32_t read_n = std::min<int32_t>(tarr.cnt, 4096);
+                        std::vector<uint64_t> chunk(static_cast<size_t>(read_n), 0ULL);
+                        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(tarr.data), chunk.data(),
+                                         static_cast<uint32_t>(chunk.size() * 8U))) continue;
+                        for (uint64_t raw_a : chunk) {
+                            const uint64_t ua = byte_mem::Client::UntagUserPtr(raw_a);
+                            if (!IsValidPtr(ua)) continue;
+                            if (seen_actors.insert(ua).second) {
+                                aptrs.push_back(ua);
+                                if (aptrs.size() >= 12000U) break;
+                            }
+                        }
+                        if (aptrs.size() >= 12000U) break;
+                    }
+
+                    if (!aptrs.empty()) {
+                        {
                             // Track ALL character pointers (alive, dead, AND LocalPawn) so equipped gear is cleanly filtered!
                             std::unordered_set<uint64_t> all_char_ptrs;
                             if (ws.local_pawn != 0) all_char_ptrs.insert(ws.local_pawn);
@@ -2342,7 +2453,7 @@ static void ReaderThreadMain() {
                                                  raw_inst.find("SafeBox") != std::string::npos)) {
                                                 continue;
                                             }
-                                            std::string inst = CleanClassLabel(raw_inst);
+                                            std::string inst = CleanInstanceLabel(raw_inst);
                                             if (!inst.empty() && inst != "Container") clbl = inst;
                                         }
                                     }
@@ -2368,7 +2479,15 @@ static void ReaderThreadMain() {
                                         cli.Read<uint64_t>(ap + gr.actor_owner_off, own);
                                         own = byte_mem::Client::UntagUserPtr(own);
                                     }
-                                    ActorSnap ls{}; ls.actor = ap; ls.kind = ACTOR_LOOT_ITEM; ls.label = cm.clean_label; ls.pos = pos; ls.dist_m = dist_m;
+                                    std::string llbl = cm.clean_label;
+                                    if (llbl == "Adapter" || llbl == "Item" || llbl == "PickUp" || llbl == "UAPickUp" || llbl == "LootBox") {
+                                        uint32_t af = 0;
+                                        if (cli.Read<uint32_t>(ap + ab::kUObjectNamePrivate, af)) {
+                                            std::string inst = CleanInstanceLabel(fnames.Get(cli, af));
+                                            if (!inst.empty() && inst != "None") llbl = inst;
+                                        }
+                                    }
+                                    ActorSnap ls{}; ls.actor = ap; ls.kind = ACTOR_LOOT_ITEM; ls.label = std::move(llbl); ls.pos = pos; ls.dist_m = dist_m;
                                     pending_loot.push_back(PendingLootItem{ std::move(ls), own });
                                 }
                             }
@@ -2388,7 +2507,7 @@ static void ReaderThreadMain() {
                             }
 
                             if (g_eng.dump_debug_req.exchange(false)) {
-                                DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, local_ps, aptrs);
+                                DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, local_ps, verified_levels_off, aptrs);
                             }
                         }
                     }
@@ -2562,11 +2681,31 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                 const byte_mem::Vec3 feetW = e.has_foot_bone
                     ? byte_mem::Vec3{ e.foot_pos.x, e.foot_pos.y, e.foot_pos.z - 6.0f }
                     : byte_mem::Vec3{ e.pos.x, e.pos.y, e.pos.z - 88.0f };
-                float hx = 0, hy = 0, hd = 0, fx = 0, fy = 0, fd = 0;
+                float hx = 0, hy = 0, hd = 0, fx = 0, fy = 0, fd = 0, cxp = 0, cyp = 0, cd = 0;
                 const bool h_ok = ProjectUE4(ws.cam, headW, sw, sh, hx, hy, hd, cfg.w2s_aspect_mode);
                 const bool f_ok = ProjectUE4(ws.cam, feetW, sw, sh, fx, fy, fd, cfg.w2s_aspect_mode);
-                const bool onScreen = h_ok && f_ok && hx >= 8.0f && hx <= sw - 8.0f && hy >= 8.0f && hy <= sh - 8.0f;
+                const bool c_ok = ProjectUE4(ws.cam, e.pos, sw, sh, cxp, cyp, cd, cfg.w2s_aspect_mode);
+                const bool any_ok = (h_ok && f_ok && hd >= 30.0f && fd >= 30.0f) || (c_ok && cd >= 30.0f);
 
+                float bH = 0.0f, bW = 0.0f, x = 0.0f, y = 0.0f;
+                if (h_ok && f_ok && hd >= 30.0f && fd >= 30.0f) {
+                    bH = std::clamp(std::fabs(fy - hy), 14.0f, sh * 0.92f);
+                    bW = std::clamp(bH * 0.50f, 8.0f, sw * 0.45f);
+                    x  = (hx + fx) * 0.5f - bW * 0.5f;
+                    y  = std::min(hy, fy);
+                } else if (c_ok && cd >= 30.0f) {
+                    const float tan_hf = std::tan(std::clamp(ws.cam.fov, 30.0f, 130.0f) * 0.5f * kDeg2Rad);
+                    const bool use_yfov = (cfg.w2s_aspect_mode == 2) ||
+                        (cfg.w2s_aspect_mode == 0 && ws.cam.aspect_constraint == 0U && (sw / std::max(1.0f, sh)) > 1.85f);
+                    const float focal = (use_yfov ? (sh * 0.5f * (16.0f / 9.0f)) : (sw * 0.5f)) / std::max(0.01f, tan_hf);
+                    bH = std::clamp((176.0f * focal) / cd, 14.0f, sh * 0.92f);
+                    bW = std::clamp(bH * 0.50f, 8.0f, sw * 0.45f);
+                    hx = cxp; hy = cyp - bH * 0.5f;
+                    x  = cxp - bW * 0.5f;
+                    y  = hy;
+                }
+
+                const bool onScreen = any_ok && (x + bW >= 4.0f) && (x <= sw - 4.0f) && (y + bH >= 4.0f) && (y <= sh - 4.0f);
                 if (cfg.esp_alert && !onScreen && e.dist_m <= 160.0f && offCount < 32) {
                     const float dx = e.pos.x - ws.cam.loc.x;
                     const float dy = e.pos.y - ws.cam.loc.y;
@@ -2575,14 +2714,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                     const float rz = dx * ws.cam.fwd.x   + dy * ws.cam.fwd.y   + dz * ws.cam.fwd.z;
                     offCands[offCount++] = { rx, -rz, e.dist_m, colChar };
                 }
-                if (!h_ok || !f_ok) continue;
-
-                if (hd < 35.0f || fd < 35.0f) continue; // Reject extreme near-clip explosion
-                const float bH = std::clamp(std::fabs(fy - hy), 14.0f, sh * 0.92f);
-                const float bW = std::clamp(bH * 0.50f, 8.0f, sw * 0.45f);
-                const float cx_box = (hx + fx) * 0.5f;
-                const float x = cx_box - bW * 0.5f;
-                const float y = std::min(hy, fy);
+                if (!any_ok || !onScreen) continue;
 
                 if (cfg.esp_line) {
                     ImVec2 start(sw * 0.5f, cfg.esp_line_target == 0 ? (74.0f * uiScale) : (cfg.esp_line_target == 1 ? (sh * 0.5f) : sh));
@@ -3250,10 +3382,10 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v1.9", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.0", true);
                 char st1[128], st2[128];
-                std::snprintf(st1, sizeof(st1), "PID: %d | Map: %s | Cam: %s | Root:+0x%X",
-                              ws.pid, ws.map_name.c_str(), ws.cam.valid ? "LOCKED" : "WAIT", ws.root_loc_off);
+                std::snprintf(st1, sizeof(st1), "PID:%d | %s | Lvls:%d | Cam:%s",
+                              ws.pid, ws.map_name.c_str(), ws.level_count, ws.cam.valid ? "OK" : "WAIT");
                 std::snprintf(st2, sizeof(st2), "GW:%s | Skel:%s | PMC:%d Scav:%d Dead:%d | C:%d I:%d",
                               ws.gw_diag.c_str(), ws.skel_diag.c_str(), ws.count_pmcs,
                               ws.count_chars - ws.count_pmcs, ws.count_dead_filtered, ws.count_containers, ws.count_items);

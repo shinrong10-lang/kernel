@@ -6,7 +6,7 @@
 // Package      : com.proximabeta.mf.uamo (libUE4.so)
 // Game Version : 1.0.516.516 (versionCode=516)
 // Map Verified : SelfTest_v1.1
-// Generated At : 2026-12-20 04:21:34 UTC (100% Read-Only Auto-Updater v1.5)
+// Generated At : 2026-12-20 04:41:49 UTC (100% Read-Only Auto-Updater v1.6)
 // Drop directly into: overlay/ab_offsets.hpp
 // =========================================================================
 
@@ -37,6 +37,7 @@ inline constexpr uint64_t kUObjectOuterPrivate     = 0x00000020ULL; // [VERIFIED
 
 // World / Level / GameInstance / Controller / Camera
 inline constexpr uint64_t kWorldPersistentLevel    = 0x00000030ULL; // [FALLBACK] UWorld::PersistentLevel
+inline constexpr uint64_t kWorldLevels             = 0x00000138ULL; // [FALLBACK] UWorld::Levels (TArray<ULevel*>)
 inline constexpr uint64_t kWorldGameState          = 0x00000120ULL; // [FALLBACK] UWorld::GameState
 inline constexpr uint64_t kWorldOwningGameInst     = 0x00000180ULL; // [FALLBACK] UWorld::OwningGameInstance
 inline constexpr uint64_t kLevelActorsArray        = 0x00000098ULL; // [FALLBACK] ULevel::Actors (TArray<AActor*>)
@@ -83,6 +84,7 @@ inline constexpr uint64_t kSGCharIsDead            = 0x00000000ULL; // [FALLBACK
 inline constexpr uint8_t  kSGCharIsDeadMask        = 0xFFU;
 
 // Live Skeleton Offsets (USkeletalMeshComponent)
+inline constexpr uint64_t kMeshSkeletalMesh        = 0x000006D0ULL; // [FALLBACK] USkinnedMeshComponent::SkeletalMesh
 inline constexpr uint64_t kMeshComponentToWorld    = 0x00000000ULL; // [FALLBACK] USceneComponent::ComponentToWorld (FTransform)
 inline constexpr uint64_t kMeshBoneArray           = 0x00000700ULL; // [FALLBACK] USkinnedMeshComponent::BoneArray (TArray<FTransform>)
 

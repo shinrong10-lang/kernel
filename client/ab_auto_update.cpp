@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.5
+// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.6
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only — zero writes).
 // Fixes v1.0 chunk-stride alignment (4096 % 24) and resolves ALL struct fields via UE4 FField + SuperStruct
 // reflection so future game updates produce 100% [VERIFIED LIVE] .hpp / .cpp / .ini files.
@@ -95,6 +95,7 @@ struct DiscoveredOffsets {
 
     // Core World / Level / GameInstance / Controller / Camera
     FieldVal world_persistent_lvl  { 0x030ULL, false, "UWorld::PersistentLevel" };
+    FieldVal world_levels          { 0x138ULL, false, "UWorld::Levels (TArray<ULevel*>)" };
     FieldVal world_game_state      { 0x120ULL, false, "UWorld::GameState" };
     FieldVal world_owning_gi       { 0x180ULL, false, "UWorld::OwningGameInstance" };
     FieldVal level_actors          { 0x098ULL, false, "ULevel::Actors (TArray<AActor*>)" };
@@ -141,6 +142,7 @@ struct DiscoveredOffsets {
     uint8_t  sgchar_is_dead_mask   = 0xFFU;
 
     // Live Skeleton Offsets
+    FieldVal mesh_skel_asset       { 0x06D0ULL, false, "USkinnedMeshComponent::SkeletalMesh" };
     FieldVal mesh_comp_to_world    { 0x0000ULL, false, "USceneComponent::ComponentToWorld (FTransform)" };
     FieldVal mesh_bone_array       { 0x0700ULL, false, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
 
@@ -177,7 +179,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.5)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.6)\n", o.timestamp.c_str());
     std::fprintf(f, "// Drop directly into: overlay/ab_offsets.hpp\n");
     std::fprintf(f, "// =========================================================================\n\n");
 
@@ -212,6 +214,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
 
     std::fprintf(f, "\n// World / Level / GameInstance / Controller / Camera\n");
     emit64("kWorldPersistentLevel",  o.world_persistent_lvl);
+    emit64("kWorldLevels",           o.world_levels);
     emit64("kWorldGameState",        o.world_game_state);
     emit64("kWorldOwningGameInst",   o.world_owning_gi);
     emit64("kLevelActorsArray",      o.level_actors);
@@ -258,6 +261,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "inline constexpr uint8_t  kSGCharIsDeadMask        = 0x%02XU;\n", o.sgchar_is_dead_mask);
 
     std::fprintf(f, "\n// Live Skeleton Offsets (USkeletalMeshComponent)\n");
+    emit64("kMeshSkeletalMesh",     o.mesh_skel_asset);
     emit64("kMeshComponentToWorld", o.mesh_comp_to_world);
     emit64("kMeshBoneArray",        o.mesh_bone_array);
 
@@ -275,7 +279,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.5)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.6)\n", o.timestamp.c_str());
     std::fprintf(f, "// =========================================================================\n\n");
     std::fprintf(f, "#include <cstdint>\n\n");
     std::fprintf(f, "namespace ab_offsets {\n\n");
@@ -303,6 +307,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     emit64("kUObjectNamePrivate",    o.uobj_name_private);
     emit64("kUObjectOuterPrivate",   o.uobj_outer_private);
     emit64("kWorldPersistentLevel",  o.world_persistent_lvl);
+    emit64("kWorldLevels",           o.world_levels);
     emit64("kWorldGameState",        o.world_game_state);
     emit64("kWorldOwningGameInst",   o.world_owning_gi);
     emit64("kLevelActorsArray",      o.level_actors);
@@ -343,6 +348,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     emit64("kSGCharCorpseComp",      o.sgchar_corpse_comp);
     emit64("kSGCharIsDead",          o.sgchar_is_dead);
     std::fprintf(f, "extern const uint8_t  kSGCharIsDeadMask        = 0x%02XU;\n", o.sgchar_is_dead_mask);
+    emit64("kMeshSkeletalMesh",      o.mesh_skel_asset);
     emit64("kMeshComponentToWorld",  o.mesh_comp_to_world);
     emit64("kMeshBoneArray",         o.mesh_bone_array);
 
@@ -359,7 +365,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     auto kv = [&](const char* k, uint64_t v) {
         std::fprintf(f, "%s=0x%llX\n", k, static_cast<unsigned long long>(v));
     };
-    std::fprintf(f, "updater_ver=15\n");
+    std::fprintf(f, "updater_ver=16\n");
     std::fprintf(f, "game_version=%s\n", o.game_version.c_str());
     kv("kRvaFNamePoolCurBlock", o.rva_fname_cur_block.val);
     kv("kRvaFNamePoolBlocks",   o.rva_fname_blocks.val);
@@ -372,6 +378,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     kv("kUObjectChunkSize",     o.uobject_chunk_size);
     kv("kUObjectItemStride",    o.uobject_item_stride);
     kv("kWorldPersistentLevel", o.world_persistent_lvl.val);
+    kv("kWorldLevels",          o.world_levels.val);
     kv("kWorldGameState",       o.world_game_state.val);
     kv("kWorldOwningGameInst",  o.world_owning_gi.val);
     kv("kLevelActorsArray",     o.level_actors.val);
@@ -409,6 +416,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     kv("kSGCharCorpseComp",     o.sgchar_corpse_comp.val);
     kv("kSGCharIsDead",         o.sgchar_is_dead.val);
     kv("kSGCharIsDeadMask",     o.sgchar_is_dead_mask);
+    kv("kMeshSkeletalMesh",     o.mesh_skel_asset.val);
     kv("kMeshComponentToWorld", o.mesh_comp_to_world.val);
     kv("kMeshBoneArray",        o.mesh_bone_array.val);
     std::fclose(f);
@@ -1172,7 +1180,7 @@ static void ResolveAllReflectionOffsets(const byte_mem::Client& cli,
         "Actor", "Pawn", "Character", "SGCharacter", "SGAICharacter", "BP_UamAICharacter_C",
         "SceneComponent", "PlayerController", "PlayerCameraManager", "CameraCacheEntry",
         "GameStateBase", "PlayerState", "SGPlayerState", "SGCharacterBeUsedCorpseComponent",
-        "World", "Level", "GameInstance", "LocalPlayer"
+        "World", "Level", "GameInstance", "LocalPlayer", "SkinnedMeshComponent"
     };
     std::unordered_map<std::string, uint64_t> cls_map;
 
@@ -1327,6 +1335,9 @@ static void ResolveAllReflectionOffsets(const byte_mem::Client& cli,
     const auto p_corpse = get_p("SGCharacterBeUsedCorpseComponent");
 
     apply(p_world, "PersistentLevel",     out.world_persistent_lvl);
+    apply(p_world, "Levels",              out.world_levels);
+    const auto p_skm = get_p("SkinnedMeshComponent");
+    apply(p_skm,   "SkeletalMesh",        out.mesh_skel_asset);
     apply(p_world, "GameState",           out.world_game_state);
     apply(p_world, "OwningGameInstance",  out.world_owning_gi);
     apply(p_gi,    "LocalPlayers",        out.gi_local_players);
@@ -1544,7 +1555,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.5 (100%% RO)\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.6 (100%% RO)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -1658,7 +1669,7 @@ int main(int argc, char** argv) {
     if (!out_ini.empty() && WriteOffsetsIni(out_ini, out)) { log.Printf("[EMITTED INI] %s\n", out_ini.c_str()); emitted++; }
 
     log.Printf("========================================================================\n");
-    log.Printf("  Auto-Update v1.5 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
+    log.Printf("  Auto-Update v1.6 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
     log.Printf("========================================================================\n");
     return (emitted > 0) ? 0 : 1;
 }
