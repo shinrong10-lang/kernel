@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.7 Pure-External Visuals Overlay v2.3 (ParentIndex 3D Skeleton, Rarity & Container Picker, DummyNet Desk Loot, Zero-Stutter)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.8 Pure-External Visuals Overlay v2.4 (YFOV 16:9 Default, Real-Only Desk Loot, Zero Fake Spawn-Point Spam)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 113;
+static constexpr int kConfigVersion = 114;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -256,7 +256,7 @@ struct OverlayConfig {
     bool esp_threat_warn = false;
     float threat_dist_m = 30.0f;
     float player_max_dist = 280.0f;
-    int w2s_aspect_mode = 0; // 0=Auto (LP+0x94), 1=MaintainXFOV, 2=YFOV 16:9
+    int w2s_aspect_mode = 2; // 0=Auto, 1=MaintainXFOV, 2=YFOV 16:9 (Verified pixel-perfect on AB Global!)
     bool crosshair_fov = false;
     int crosshair_type = 0; // 0=Circle, 1=Plus, 2=Ekis
     float fov_radius = 150.0f;
@@ -264,7 +264,8 @@ struct OverlayConfig {
     // Loot / Container / Throwable ESP (100% Read-Only, Rarity & Category Picker)
     bool loot_containers = false;
     bool loot_corpses = true;        // Show lootable dead bodies as Corpse tag (never red hostile!)
-    bool loot_items = false;         // Loose Ground & Desk Loot (including SyncDummyNetItems!)
+    bool loot_items = false;         // Real Ground & Desk Loot (PersistentLevel + SyncDummyNetItems)
+    bool loot_show_spawn_spots = false; // OFF by default: hides empty LootLoose_* map spawn markers!
     bool loot_throwables = true;
     // Rarity filter ("what rarity to show")
     bool loot_rarity_gold   = true;  // Red / Gold (Safes, Airdrops, Contraband, Keys, High Loot)
@@ -478,6 +479,7 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "loot_containers=%d\n", c.loot_containers ? 1 : 0);
     std::fprintf(f, "loot_corpses=%d\n", c.loot_corpses ? 1 : 0);
     std::fprintf(f, "loot_items=%d\n", c.loot_items ? 1 : 0);
+    std::fprintf(f, "loot_show_spawn_spots=%d\n", c.loot_show_spawn_spots ? 1 : 0);
     std::fprintf(f, "loot_throwables=%d\n", c.loot_throwables ? 1 : 0);
     std::fprintf(f, "loot_rarity_gold=%d\n", c.loot_rarity_gold ? 1 : 0);
     std::fprintf(f, "loot_rarity_purple=%d\n", c.loot_rarity_purple ? 1 : 0);
@@ -546,6 +548,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "loot_containers") c.loot_containers = (iv != 0);
         else if (k == "loot_corpses") c.loot_corpses = (iv != 0);
         else if (k == "loot_items") c.loot_items = (iv != 0);
+        else if (k == "loot_show_spawn_spots") c.loot_show_spawn_spots = (iv != 0);
         else if (k == "loot_throwables") c.loot_throwables = (iv != 0);
         else if (k == "loot_rarity_gold") c.loot_rarity_gold = (iv != 0);
         else if (k == "loot_rarity_purple") c.loot_rarity_purple = (iv != 0);
@@ -930,6 +933,7 @@ struct CachedClassMeta {
     bool is_pickup      = false;
     bool is_container   = false;
     bool is_throwable   = false;
+    bool is_spawn_point = false; // Static LootLoose_* map spawn-point placeholder
     LootRarity rarity   = RARITY_BLUE;
     LootCategory category = LCAT_GROUND;
     bool rejected       = false;
@@ -1692,7 +1696,7 @@ static inline bool ProjectUE4(const Ue4Camera& cam, const byte_mem::Vec3& world,
     if (tan_hf < 0.01f) return false;
 
     // On ultrawide Android displays (e.g. 2712x1220 = 2.223), UE4 MaintainYFOV uses a 16:9 horizontal reference
-    const bool use_yfov_169 = (aspect_mode == 2) || (aspect_mode == 0 && cam.aspect_constraint == 0U && (sw / std::max(1.0f, sh)) > 1.85f);
+    const bool use_yfov_169 = (aspect_mode == 2) || (aspect_mode == 0 && (sw / std::max(1.0f, sh)) > 1.85f);
     const float ref_half_w = use_yfov_169 ? (half_h * (16.0f / 9.0f)) : half_w;
     const float focal = ref_half_w / tan_hf;
 
@@ -1968,6 +1972,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
                    clsl.find("key_") != std::string::npos || clsl.find("bp_key") != std::string::npos ||
                    clsl.find("bp_med") != std::string::npos || clsl.find("bp_ammo") != std::string::npos) {
             m.is_inventory = true;
+            m.is_spawn_point = (clsl.find("lootloose") != std::string::npos);
             m.category = LCAT_GROUND;
             m.clean_label = FormatCleanLootName(cls);
             if (clsl.find("highvalue") != std::string::npos || clsl.find("specialdrop") != std::string::npos ||
@@ -2029,7 +2034,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<uint64_t>& aptrs) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v2.3 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v2.4 Live Raid Debug ===\n");
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cam.aspect_constraint, ws.root_loc_off);
     std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X\n",
@@ -2287,7 +2292,38 @@ static bool PassesLootFilters(const OverlayConfig& cfg, ActorKind kind, LootRari
     return cfg.loot_items || cfg.radar_show_loot;
 }
 
-// Live reader for SGPlayerState::SyncDummyNetItems (+0xD70 -> Items TArray at +0x110) — catches desk/table items like Portable Jack!
+// Exact verified DummyNetItem layout from ab_live_debug_9.txt (sizeof == 0x38 = 56 bytes):
+//   +0x00..+0x0F: FFastArraySerializerItem header (ReplicationID, ReplicationKey, MostRecentKey, pad)
+//   +0x10: uint32_t ItemID (e.g. 0x1814db6e = 404020078 -> Portable Jack)
+//   +0x14: uint32_t Flags / Count
+//   +0x18: FVector  Location (X, Y, Z cm)
+//   +0x24: FRotator Rotation (Pitch, Yaw, Roll deg)
+//   +0x30: uint64_t TailMeta
+struct DummyNetItem56 {
+    int32_t  rep_id;
+    int32_t  rep_key;
+    int32_t  most_recent_key;
+    int32_t  pad0;
+    uint32_t item_id;
+    uint32_t flags;
+    float    loc_x, loc_y, loc_z;
+    float    rot_p, rot_y, rot_r;
+    uint32_t tail0, tail1;
+};
+static_assert(sizeof(DummyNetItem56) == 0x38, "DummyNetItem56 size");
+
+static std::string LookupDummyItemLabel(uint32_t item_id, LootRarity& out_rarity) {
+    out_rarity = RARITY_PURPLE;
+    switch (item_id) {
+        case 404020078U: return "Portable Jack"; // Verified live in 192811.png + ab_live_debug_9.txt!
+        default: break;
+    }
+    char buf[32];
+    if (item_id != 0U) std::snprintf(buf, sizeof(buf), "Item #%u", item_id % 100000U);
+    else               std::snprintf(buf, sizeof(buf), "Desk Loot");
+    return std::string(buf);
+}
+
 static void ReadDummyNetGroundLoot(const byte_mem::Client& cli, uint64_t local_ps,
                                    const RuntimeOffsets& ro, const byte_mem::Vec3& local_pos,
                                    float max_dist_m, std::vector<ActorSnap>& out_items) {
@@ -2297,53 +2333,42 @@ static void ReadDummyNetGroundLoot(const byte_mem::Client& cli, uint64_t local_p
     if (!IsValidPtr(arr.data) || arr.cnt <= 0 || arr.cnt > 512) return;
     arr.data = byte_mem::Client::UntagUserPtr(arr.data);
 
-    // Scan the FastArraySerializer buffer for live item entries carrying valid world FVectors near the player
-    const int32_t read_bytes = std::min<int32_t>(arr.cnt * 128, 32768);
-    std::vector<uint8_t> raw(static_cast<size_t>(read_bytes), 0U);
-    if (!cli.ReadRaw(arr.data, raw.data(), static_cast<uint32_t>(raw.size()))) return;
-
-    // FastArraySerializerItem begins with int32 ReplicationID (+0x00), int32 ReplicationKey (+0x04), int32 MostRecentArrayReplicationKey (+0x08)
-    // followed by the payload struct at +0x10 (containing Location FVector, optional FString name / ItemID).
-    for (size_t off = 0x10; off + 12 <= raw.size(); off += 4) {
-        float v[3] = {};
-        std::memcpy(v, raw.data() + off, 12);
-        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) continue;
-        const float mag = std::fabs(v[0]) + std::fabs(v[1]) + std::fabs(v[2]);
+    const int32_t n = std::min<int32_t>(arr.cnt, 256);
+    std::vector<DummyNetItem56> items(static_cast<size_t>(n));
+    // Read element-by-element in safe slices (<= 2048B) so a single unmapped tail page never drops the whole list
+    const size_t total_b = items.size() * sizeof(DummyNetItem56);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(items.data());
+    size_t got = 0;
+    while (got < total_b) {
+        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(2048U, total_b - got));
+        if (!cli.ReadRaw(arr.data + got, dst + got, chunk)) break;
+        got += chunk;
+    }
+    const size_t valid_n = got / sizeof(DummyNetItem56);
+    for (size_t i = 0; i < valid_n; ++i) {
+        const auto& it = items[i];
+        if (!std::isfinite(it.loc_x) || !std::isfinite(it.loc_y) || !std::isfinite(it.loc_z)) continue;
+        const float mag = std::fabs(it.loc_x) + std::fabs(it.loc_y) + std::fabs(it.loc_z);
         if (mag < 50.0f || mag > 2000000.0f) continue;
-        const float dx = v[0] - local_pos.x, dy = v[1] - local_pos.y, dz = v[2] - local_pos.z;
+
+        const float dx = it.loc_x - local_pos.x;
+        const float dy = it.loc_y - local_pos.y;
+        const float dz = it.loc_z - local_pos.z;
         const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
-        if (dm < 0.3f || dm > max_dist_m) continue;
+        if (dm < 0.25f || dm > max_dist_m) continue;
 
-        // Avoid matching the same item twice within 12 bytes
-        bool dup = false;
-        for (const auto& ex : out_items) {
-            const float exdx = v[0] - ex.pos.x, exdy = v[1] - ex.pos.y, exdz = v[2] - ex.pos.z;
-            if ((exdx*exdx + exdy*exdy + exdz*exdz) < (40.0f * 40.0f)) { dup = true; break; }
-        }
-        if (dup) continue;
-
-        // Try reading an FString name nearby (within -0x38..+0x38 of Location) if present
-        std::string lbl = "Desk Loot";
-        for (int delta = -0x30; delta <= 0x30; delta += 8) {
-            const int64_t pos_cand = static_cast<int64_t>(off) + delta;
-            if (pos_cand < 0 || static_cast<size_t>(pos_cand) + 16 > raw.size()) continue;
-            std::string nm = ReadUe4FString(cli, arr.data + static_cast<uint64_t>(pos_cand), 20);
-            if (nm.size() >= 3 && nm.size() <= 20 && std::isalpha(static_cast<unsigned char>(nm[0]))) {
-                lbl = FormatCleanLootName(nm);
-                break;
-            }
-        }
+        LootRarity rar = RARITY_PURPLE;
+        std::string lbl = LookupDummyItemLabel(it.item_id, rar);
 
         ActorSnap s{};
-        s.actor = arr.data + off;
+        s.actor = arr.data + static_cast<uint64_t>(i) * sizeof(DummyNetItem56);
         s.kind = ACTOR_LOOT_ITEM;
-        s.rarity = RARITY_PURPLE;
+        s.rarity = rar;
         s.category = LCAT_GROUND;
         s.label = std::move(lbl);
-        s.pos = byte_mem::Vec3{ v[0], v[1], v[2] };
+        s.pos = byte_mem::Vec3{ it.loc_x, it.loc_y, it.loc_z };
         s.dist_m = dm;
         out_items.push_back(std::move(s));
-        off += 0x20;
     }
 }
 
@@ -2375,6 +2400,7 @@ static void BatchReadClassPtrs(const byte_mem::Client& cli,
 struct CachedStaticLoot {
     uint64_t actor = 0;
     ActorKind kind = ACTOR_CONTAINER;
+    bool is_spawn_point = false;
     LootRarity rarity = RARITY_BLUE;
     LootCategory category = LCAT_GROUND;
     std::string label;
@@ -2732,7 +2758,7 @@ static void ReaderThreadMain() {
                                     if (dup) continue;
 
                                     const ActorKind k = cm.is_container ? ACTOR_CONTAINER : ACTOR_LOOT_ITEM;
-                                    static_loot_building.push_back(CachedStaticLoot{ ap, k, cm.rarity, cm.category, cm.clean_label, pos });
+                                    static_loot_building.push_back(CachedStaticLoot{ ap, k, cm.is_spawn_point, cm.rarity, cm.category, cm.clean_label, pos });
                                     if (static_loot_building.size() >= 700U) break;
                                 }
                             }
@@ -2944,6 +2970,7 @@ static void ReaderThreadMain() {
 
                                 // --- 4. Dynamic Loose Ground Loot ---
                                 if (cm.is_inventory || cm.is_pickup) {
+                                    if (cm.is_spawn_point && !cfg.loot_show_spawn_spots) continue;
                                     if (!PassesLootFilters(cfg, ACTOR_LOOT_ITEM, cm.rarity, LCAT_GROUND)) continue;
                                     if (dist_m > cfg.loot_max_dist) continue;
                                     if (gr.has_attach) {
@@ -2975,6 +3002,7 @@ static void ReaderThreadMain() {
                             // 3c. Merge Cold Static Sub-Level Loot (pure RAM — zero syscalls!)
                             if (want_static_loot && ws.has_local_pos) {
                                 for (const auto& sl : static_loot_cache) {
+                                    if (sl.is_spawn_point && !cfg.loot_show_spawn_spots) continue;
                                     if (!PassesLootFilters(cfg, sl.kind, sl.rarity, sl.category)) continue;
                                     const float dx = sl.pos.x - ws.local_pos.x;
                                     const float dy = sl.pos.y - ws.local_pos.y;
@@ -3253,7 +3281,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                 } else if (c_ok && cd >= 30.0f) {
                     const float tan_hf = std::tan(std::clamp(ws.cam.fov, 30.0f, 130.0f) * 0.5f * kDeg2Rad);
                     const bool use_yfov = (cfg.w2s_aspect_mode == 2) ||
-                        (cfg.w2s_aspect_mode == 0 && ws.cam.aspect_constraint == 0U && (sw / std::max(1.0f, sh)) > 1.85f);
+                        (cfg.w2s_aspect_mode == 0 && (sw / std::max(1.0f, sh)) > 1.85f);
                     const float focal = (use_yfov ? (sh * 0.5f * (16.0f / 9.0f)) : (sw * 0.5f)) / std::max(0.01f, tan_hf);
                     bH = std::clamp((176.0f * focal) / cd, 14.0f, sh * 0.90f);
                     bW = std::clamp(bH * 0.48f, 8.0f, sw * 0.45f);
@@ -3339,12 +3367,12 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                 if (!ProjectUE4(ws.cam, e.pos, sw, sh, sx, sy, dep, cfg.w2s_aspect_mode)) continue;
                 if (sx < -30.0f || sx > sw + 30.0f || sy < -30.0f || sy > sh + 30.0f) continue;
 
-                // Fade loot near the center crosshair so it never blocks aiming
-                float alpha = 0.88f;
-                if (e.kind != ACTOR_THROWABLE && cfg.loot_hide_ads) {
+                // Keep close loot (< 10m) bright & clear; only softly fade distant loot near the crosshair
+                float alpha = (e.dist_m <= 10.0f) ? 0.96f : 0.88f;
+                if (e.kind != ACTOR_THROWABLE && cfg.loot_hide_ads && e.dist_m > 10.0f) {
                     const float d_cross = std::hypot(sx - sw * 0.5f, sy - sh * 0.5f);
-                    if (d_cross < 130.0f * uiScale) alpha = 0.25f;
-                    else if (d_cross < 210.0f * uiScale) alpha = 0.55f;
+                    if (d_cross < 110.0f * uiScale) alpha = 0.35f;
+                    else if (d_cross < 190.0f * uiScale) alpha = 0.65f;
                 }
 
                 ImU32 baseCol = colItem;
@@ -3968,7 +3996,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.3", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.4", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "PID:%d | %s | Lvls:%d | Cam:%s",
                               ws.pid, ws.map_name.c_str(), ws.level_count, ws.cam.valid ? "OK" : "WAIT");
@@ -4058,8 +4086,10 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                         "##lc_cr", "Weapon & Tac Boxes", "Weapon/Med/Grenade", &cfg.loot_cat_crates);
                 two_col("##lc_pc", "PC / Briefcase / Cash", "Office & Register loot", &cfg.loot_cat_pc_cash,
                         "##lc_bg", "Bags / Jackets / Tools", "SportBag, Trunk, Drawer", &cfg.loot_cat_bags);
-                two_col("##l_ads", "Hide Loot in ADS", "Fade near crosshair", &cfg.loot_hide_ads,
-                        "##l_rd",  "Show Loot on Radar", "Rarity-colored blips", &cfg.radar_show_loot);
+                two_col("##l_ads", "Hide Loot in ADS", "Fade distant near aim", &cfg.loot_hide_ads,
+                        "##l_sp",  "Static Spawn Spots", "OFF = real loot only!", &cfg.loot_show_spawn_spots);
+                DrawToggleCard("##l_rd", "Show Loot on Radar", "Rarity-colored blips", &cfg.radar_show_loot, availW, S, cfg);
+                ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + 6.0f * S));
                 DrawSliderCard("##l_md", "Max Loot ESP Distance", &cfg.loot_max_dist, 10.0f, 120.0f, "%.0f m", availW, S, cfg);
                 DrawSliderCard("##l_mc", "Max Loot Labels Shown", &cfg.loot_max_shown, 4.0f, 40.0f, "%.0f items", availW, S, cfg);
                 ImGui::Dummy(ImVec2(1.0f, 12.0f * S));
