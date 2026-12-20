@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.4 Pure-External Visuals Overlay v3.4 (Live Mesh/Gear Remote PMC Pos, FastRepProxy Support, Zero 131m Sky Cluster)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.5 Pure-External Visuals Overlay v3.5 (Root+0x320 Live C2W Remote PMC Pos & Skeleton Rotation, Zero 335m Decoys)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 125;
+static constexpr int kConfigVersion = 126;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -1288,12 +1288,28 @@ static inline byte_mem::Vec3 TransformBoneToWorld(const FTransform48& c2w, bool 
 
 // Reconstructs CharacterMesh0 ComponentToWorld directly from RootComponent (+0x154/+0x160) * MeshRelative (+0x154/+0x160)!
 static bool BuildMeshWorldFromRoot(const byte_mem::Client& cli, uint64_t root, uint64_t mesh,
-                                   uint32_t loc_off, uint32_t rot_off,
+                                   uint32_t loc_off, uint32_t rot_off, uint64_t c2w_off,
                                    const byte_mem::Vec3& root_pos, FTransform48& out_c2w) {
-    float rrot[3] = { 0.0f, 0.0f, 0.0f };
-    cli.ReadRaw(root + rot_off, rrot, sizeof(rrot));
-    if (!std::isfinite(rrot[0]) || !std::isfinite(rrot[1]) || !std::isfinite(rrot[2])) {
-        rrot[0] = rrot[1] = rrot[2] = 0.0f;
+    float rqx = 0.0f, rqy = 0.0f, rqz = 0.0f, rqw = 1.0f;
+    bool got_root_q = false;
+    // Prefer live RootComponent->ComponentToWorld.Rotation (+0x310) when normalized (immune to decoyed +0x160!)
+    if (c2w_off >= 0x80ULL && c2w_off <= 0x6F0ULL) {
+        float rq[4] = {};
+        if (cli.ReadRaw(root + c2w_off, rq, sizeof(rq))) {
+            const float qn = rq[0]*rq[0] + rq[1]*rq[1] + rq[2]*rq[2] + rq[3]*rq[3];
+            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f) {
+                rqx = rq[0]; rqy = rq[1]; rqz = rq[2]; rqw = rq[3];
+                got_root_q = true;
+            }
+        }
+    }
+    if (!got_root_q) {
+        float rrot[3] = { 0.0f, 0.0f, 0.0f };
+        cli.ReadRaw(root + rot_off, rrot, sizeof(rrot));
+        if (!std::isfinite(rrot[0]) || !std::isfinite(rrot[1]) || !std::isfinite(rrot[2])) {
+            rrot[0] = rrot[1] = rrot[2] = 0.0f;
+        }
+        Ue4RotatorToQuat(rrot[0], rrot[1], rrot[2], rqx, rqy, rqz, rqw);
     }
 
     float mloc[3] = { 0.0f, 0.0f, -88.0f };
@@ -1313,8 +1329,7 @@ static bool BuildMeshWorldFromRoot(const byte_mem::Client& cli, uint64_t root, u
         }
     }
 
-    float rqx, rqy, rqz, rqw, mqx, mqy, mqz, mqw;
-    Ue4RotatorToQuat(rrot[0], rrot[1], rrot[2], rqx, rqy, rqz, rqw);
+    float mqx, mqy, mqz, mqw;
     Ue4RotatorToQuat(mrot[0], mrot[1], mrot[2], mqx, mqy, mqz, mqw);
 
     const byte_mem::Vec3 rel_w = QuatRotateVec(rqx, rqy, rqz, rqw, byte_mem::Vec3{ mloc[0], mloc[1], mloc[2] });
@@ -1616,7 +1631,7 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
         }
     }
     if (!c2w_valid) {
-        if (!BuildMeshWorldFromRoot(cli, root, mesh, loc_off, static_cast<uint32_t>(ro.scene_rel_rot), out.pos, c2w)) return;
+        if (!BuildMeshWorldFromRoot(cli, root, mesh, loc_off, static_cast<uint32_t>(ro.scene_rel_rot), ro.mesh_comp_to_world, out.pos, c2w)) return;
         use_simd = false;
     }
 
@@ -2087,7 +2102,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         cls.find("PlayerState") != std::string::npos ||
         cls.find("Camera") != std::string::npos ||
         cls.find("Preview") != std::string::npos ||
-        (cls.find("Proxy") != std::string::npos && cls.find("SGCharacter") == std::string::npos) ||
+        cls.find("Proxy") != std::string::npos ||
         cls.find("CaptureActor") != std::string::npos ||
         cls.find("SharedSecure") != std::string::npos ||
         cls.find("Pooled") != std::string::npos ||
@@ -2371,45 +2386,63 @@ static bool ReadSceneWorldPos(const byte_mem::Client& cli, uint64_t root,
 }
 
 
-// Checks Mesh->Bounds.Origin (+0x138), Mesh->ComponentToWorld (+0x320 / sc.c2w_off+0x10), and Root->Bounds.Origin (+0x138).
-// When remote human players (BP_PersonalBattleCharacter_C / BP_UamCharacter_C) have a frozen/decoy RootComponent+0x154
-// in a distant sky staging box (~131m), UE4's active rendered Mesh still carries live ground world coordinates!
+// PRIORITY #1: RootComponent->ComponentToWorld.Translation (Root + 0x310 + 0x10 = Root + 0x320)!
+// Proven live in ab_live_debug_21.txt: Bee_chang037 had Root+0x154 decoyed at (2598.5, 3057.5, -602.8) [335.3m]
+// while Root+0x320 held exact live ground world coordinates (29032.6, 23649.1, 449.1) [7.4m]!
 static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, uint64_t root,
                                     uint32_t mesh_off, const RuntimeOffsets& ro, const SkeletonCalib& sc,
                                     const byte_mem::Vec3& root_pos, const byte_mem::Vec3& local_pos,
                                     byte_mem::Vec3& out_pos) {
-    auto valid_live_candidate = [&](const byte_mem::Vec3& cand) -> bool {
+    auto valid_world_vec = [&](const byte_mem::Vec3& cand) -> bool {
         if (!std::isfinite(cand.x) || !std::isfinite(cand.y) || !std::isfinite(cand.z)) return false;
+        if (std::fabs(cand.x) > 1000000.0f || std::fabs(cand.y) > 1000000.0f || std::fabs(cand.z) > 1000000.0f) return false;
         const float mag = std::fabs(cand.x) + std::fabs(cand.y) + std::fabs(cand.z);
-        if (mag < 25.0f || mag > 2000000.0f) return false;
-        const float dr = std::sqrt((cand.x - root_pos.x)*(cand.x - root_pos.x) +
-                                   (cand.y - root_pos.y)*(cand.y - root_pos.y) +
-                                   (cand.z - root_pos.z)*(cand.z - root_pos.z));
-        // Only override when candidate diverges > 3.0m from stale root_pos AND is closer/reasonable vs local_pos
-        if (dr < 300.0f) return false;
+        if (mag < 50.0f || mag > 2000000.0f) return false;
         const float dl = std::sqrt((cand.x - local_pos.x)*(cand.x - local_pos.x) +
                                    (cand.y - local_pos.y)*(cand.y - local_pos.y) +
                                    (cand.z - local_pos.z)*(cand.z - local_pos.z));
-        return dl >= 75.0f && dl <= 45000.0f;
+        return dl >= 60.0f && dl <= 45000.0f;
+    };
+    auto diverges_from_root = [&](const byte_mem::Vec3& cand) -> bool {
+        const float dr = std::sqrt((cand.x - root_pos.x)*(cand.x - root_pos.x) +
+                                   (cand.y - root_pos.y)*(cand.y - root_pos.y) +
+                                   (cand.z - root_pos.z)*(cand.z - root_pos.z));
+        return dr >= 250.0f;
     };
 
+    // 1. RootComponent->ComponentToWorld.Translation (Root + 0x310 + 0x10 = Root + 0x320) — EXACT LIVE POSITION!
+    if (IsValidPtr(root) && ro.mesh_comp_to_world >= 0x80ULL && ro.mesh_comp_to_world <= 0x6F0ULL) {
+        const uint64_t ur = byte_mem::Client::UntagUserPtr(root);
+        FTransform48 rt{};
+        if (cli.Read(ur + ro.mesh_comp_to_world, rt)) {
+            const byte_mem::Vec3 c2w_pos{ rt.tx, rt.ty, rt.tz };
+            if (valid_world_vec(c2w_pos)) {
+                const float qn = rt.qx*rt.qx + rt.qy*rt.qy + rt.qz*rt.qz + rt.qw*rt.qw;
+                const bool q_ok = std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.20f;
+                if (q_ok || diverges_from_root(c2w_pos)) {
+                    out_pos = c2w_pos;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: Mesh->Bounds.Origin (+0x138) / Mesh->ComponentToWorld / Root->Bounds.Origin (+0x138)
     uint64_t mesh = 0;
     if (mesh_off != 0 && cli.Read<uint64_t>(pawn + mesh_off, mesh) && IsValidPtr(mesh)) {
         mesh = byte_mem::Client::UntagUserPtr(mesh);
-        // 1. Mesh->Bounds.Origin (+0x138 — updated every render frame for frustum culling!)
         byte_mem::Vec3 mb{};
-        if (cli.Read<byte_mem::Vec3>(mesh + 0x138ULL, mb) && valid_live_candidate(mb)) {
+        if (cli.Read<byte_mem::Vec3>(mesh + 0x138ULL, mb) && valid_world_vec(mb) && diverges_from_root(mb)) {
             out_pos = mb;
             return true;
         }
-        // 2. Mesh->ComponentToWorld.Translation
         const uint64_t c2w_off = (sc.c2w_off != 0) ? sc.c2w_off : ro.mesh_comp_to_world;
         if (c2w_off >= 0x80ULL && c2w_off <= 0x6F0ULL) {
             FTransform48 t{};
             if (cli.Read(mesh + c2w_off, t)) {
                 const float qn = t.qx*t.qx + t.qy*t.qy + t.qz*t.qz + t.qw*t.qw;
                 byte_mem::Vec3 ct{ t.tx, t.ty, t.tz + 88.0f };
-                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f && valid_live_candidate(ct)) {
+                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f && valid_world_vec(ct) && diverges_from_root(ct)) {
                     out_pos = ct;
                     return true;
                 }
@@ -2417,10 +2450,10 @@ static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, 
         }
     }
 
-    // 3. Root->Bounds.Origin (+0x138)
     if (IsValidPtr(root)) {
         byte_mem::Vec3 rb{};
-        if (cli.Read<byte_mem::Vec3>(root + 0x138ULL, rb) && valid_live_candidate(rb)) {
+        if (cli.Read<byte_mem::Vec3>(byte_mem::Client::UntagUserPtr(root) + 0x138ULL, rb) &&
+            valid_world_vec(rb) && diverges_from_root(rb)) {
             out_pos = rb;
             return true;
         }
@@ -2792,7 +2825,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.4 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.5 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -2927,23 +2960,33 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                             const uint64_t up = byte_mem::Client::UntagUserPtr(pp);
                             const uint64_t us = byte_mem::Client::UntagUserPtr(sgc);
                             const uint64_t lp = IsValidPtr(up) ? up : us;
-                            float pdm = -1.0f; uint8_t ph = 0;
+                            float pdm = -1.0f, r320m = -1.0f, qn = 0.0f; uint8_t ph = 0;
                             if (IsValidPtr(lp)) {
                                 if (gr.actor_hidden_off != 0) {
                                     uint8_t hb = 0;
                                     if (cli.Read<uint8_t>(lp + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) ph = 1;
                                 }
                                 uint64_t prt = 0; byte_mem::Vec3 pp3{};
-                                if (cli.Read<uint64_t>(lp + ro.actor_root_comp, prt) && IsValidPtr(prt) &&
-                                    ReadSceneWorldPos(cli, prt, ws.root_loc_off, gr, ro, pp3)) {
-                                    const float dx = pp3.x - ws.local_pos.x, dy = pp3.y - ws.local_pos.y, dz = pp3.z - ws.local_pos.z;
-                                    pdm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                if (cli.Read<uint64_t>(lp + ro.actor_root_comp, prt) && IsValidPtr(prt)) {
+                                    prt = byte_mem::Client::UntagUserPtr(prt);
+                                    if (ReadSceneWorldPos(cli, prt, ws.root_loc_off, gr, ro, pp3)) {
+                                        const float dx = pp3.x - ws.local_pos.x, dy = pp3.y - ws.local_pos.y, dz = pp3.z - ws.local_pos.z;
+                                        pdm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                    }
+                                    FTransform48 c2w{};
+                                    if (cli.Read(prt + ro.mesh_comp_to_world, c2w) &&
+                                        std::isfinite(c2w.tx) && std::isfinite(c2w.ty) && std::isfinite(c2w.tz) &&
+                                        std::fabs(c2w.tx) < 1000000.0f) {
+                                        const float dx = c2w.tx - ws.local_pos.x, dy = c2w.ty - ws.local_pos.y, dz = c2w.tz - ws.local_pos.z;
+                                        r320m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                        qn = c2w.qx*c2w.qx + c2w.qy*c2w.qy + c2w.qz*c2w.qz + c2w.qw*c2w.qw;
+                                    }
                                 }
                             }
-                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx SGChar=0x%llx Dist=%.1fm Hid=%u Team=%d Bot=%u DType=%u Name='%s'%s\n",
-                                         i, static_cast<unsigned long long>(ps),
-                                         static_cast<unsigned long long>(up), static_cast<unsigned long long>(us),
-                                         pdm, ph, tm, (bf & ro.ps_bot_mask) != 0U ? 1U : 0U, dt, nm.c_str(),
+                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx R154=%.1fm R320=%.1fm(q=%.2f) Hid=%u Team=%d Bot=%u Name='%s'%s\n",
+                                         i, static_cast<unsigned long long>(ps), static_cast<unsigned long long>(up),
+                                         pdm, r320m, std::isfinite(qn) ? qn : -1.0f, ph, tm,
+                                         (bf & ro.ps_bot_mask) != 0U ? 1U : 0U, nm.c_str(),
                                          (ps == local_ps) ? " <-- LOCAL" : "");
                         }
                     }
@@ -5449,9 +5492,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.4")
+        // Right: Brand Signature ("BYTE UE4 · v3.5")
         {
-            const char* brand = "BYTE UE4 · v3.4";
+            const char* brand = "BYTE UE4 · v3.5";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
