@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.9 Pure-External Visuals Overlay v3.9 (Auto-Calibrated CharMove LivePos, Two-Pass Worn-Gear Recovery, Render-Time Velocity Sync)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.10 Pure-External Visuals Overlay v3.10 (Fixed Lobby CharMove Latch +0x378, Live Pawn+0x084 RepMove Behind Walls)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 130;
+static constexpr int kConfigVersion = 131;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -1143,14 +1143,54 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
 }
 
 
-// Live LocalPos-matching calibration inside LocalPawn->CharacterMovement (0x040..0x600):
-// Even if LastUpdateLocation was stripped/renamed in FFields, finds every live FVector offset matching LocalPos!
-static void CalibrateCharMoveLiveOffsets(const byte_mem::Client& cli, uint64_t local_pawn,
-                                         const byte_mem::Vec3& local_pos, GlobalReflectionCache& gr) {
-    if (gr.cmov_calibrated || !IsValidPtr(local_pawn) || gr.char_move_comp_off == 0) return;
+// Discovers LocalPawn->SGCharacterMovementComponent (+0x378) independently of Lobby calibration,
+// reflects LastUpdateLocation/LastUpdateRotation/Velocity, AND calibrates live LocalPos-matching FVector slots (0x040..0x600)!
+static void CalibrateCharMoveLiveOffsets(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                         uint64_t local_pawn, const byte_mem::Vec3& local_pos,
+                                         GlobalReflectionCache& gr) {
+    if (gr.cmov_calibrated || !IsValidPtr(local_pawn)) return;
+
+    // 1. Discover CharacterMovement pointer (+0x378 first -> proven SGCharacterMovementComponent in ab_live_debug_24.txt!)
+    if (gr.char_move_comp_off == 0) {
+        auto check_cm_slot = [&](uint32_t off) -> bool {
+            uint64_t ptr = 0;
+            if (!cli.Read<uint64_t>(local_pawn + off, ptr) || !IsValidPtr(ptr)) return false;
+            ptr = byte_mem::Client::UntagUserPtr(ptr);
+            uint64_t ccls = 0; uint32_t cfn = 0;
+            if (!cli.Read<uint64_t>(ptr + ab::kUObjectClassPrivate, ccls) || !IsValidPtr(ccls)) return false;
+            if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + ab::kUObjectNamePrivate, cfn)) return false;
+            const std::string cnm = ToLowerStr(fn.Get(cli, cfn));
+            if (cnm.find("movement") != std::string::npos) {
+                gr.char_move_comp_off = off;
+                return true;
+            }
+            return false;
+        };
+        const uint32_t pri = (gr.char_mesh_off != 0) ? (gr.char_mesh_off + 0x08U) : 0x378U;
+        if (!check_cm_slot(pri) && !check_cm_slot(0x378U)) {
+            for (uint32_t off = 0x348U; off <= 0x460U; off += 8U) {
+                if (check_cm_slot(off)) break;
+            }
+        }
+    }
+    if (gr.char_move_comp_off == 0) return;
+
     uint64_t lcm = 0;
     if (!cli.Read<uint64_t>(local_pawn + gr.char_move_comp_off, lcm) || !IsValidPtr(lcm)) return;
     lcm = byte_mem::Client::UntagUserPtr(lcm);
+
+    // 2. Reflect LastUpdateLocation / LastUpdateRotation / Velocity FFields on SGCharacterMovementComponent
+    if (gr.move_last_loc_off == 0 || gr.move_vel_off == 0) {
+        uint64_t cm_cls = 0;
+        if (cli.Read<uint64_t>(lcm + ab::kUObjectClassPrivate, cm_cls) && IsValidPtr(cm_cls)) {
+            ScanClassFFields(cli, fn, byte_mem::Client::UntagUserPtr(cm_cls), 10,
+                [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
+                    if (gr.move_last_loc_off == 0 && pnm == "LastUpdateLocation" && ptp == "StructProperty") gr.move_last_loc_off = off;
+                    else if (gr.move_last_rot_off == 0 && pnm == "LastUpdateRotation" && ptp == "StructProperty") gr.move_last_rot_off = off;
+                    else if (gr.move_vel_off == 0 && pnm == "Velocity" && ptp == "StructProperty") gr.move_vel_off = off;
+                });
+        }
+    }
 
     uint8_t buf[0x600] = {};
     for (size_t o = 0; o < sizeof(buf); o += 0x200) {
@@ -2600,21 +2640,37 @@ static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, 
         }
     }
 
-    // 1c. AActor::ReplicatedMovement (+0x00 LinearVelocity, +0x18 Location inside FRepMovement)
+    // 1c. AActor::ReplicatedMovement (AB Global custom FRepMovement: Location @ +0x00 [Pawn+0x084] proven live in ab_live_debug_24.txt!)
+    //     Also checks standard UE4 Location @ +0x18 as fallback. Updated by network layer EVEN BEHIND WALLS!
     if (gr.actor_rep_move_off != 0) {
-        byte_mem::Vec3 rloc{};
-        if (cli.Read(pawn + gr.actor_rep_move_off + 0x18ULL, rloc) && valid_world_vec(rloc) && diverges_from_root(rloc)) {
-            out_pos = rloc;
-            if (out_vel && out_has_vel && !(*out_has_vel)) {
-                byte_mem::Vec3 rv{};
-                if (cli.Read(pawn + gr.actor_rep_move_off, rv) &&
-                    std::isfinite(rv.x) && std::isfinite(rv.y) && std::isfinite(rv.z) &&
-                    (std::fabs(rv.x) + std::fabs(rv.y) + std::fabs(rv.z)) < 2500.0f) {
-                    *out_vel = rv;
-                    *out_has_vel = true;
+        uint8_t rbuf[0x34] = {};
+        if (cli.ReadRaw(pawn + gr.actor_rep_move_off, rbuf, sizeof(rbuf))) {
+            byte_mem::Vec3 loc0{}, loc18{};
+            std::memcpy(&loc0,  rbuf + 0x00, sizeof(loc0));
+            std::memcpy(&loc18, rbuf + 0x18, sizeof(loc18));
+            if (valid_world_vec(loc0) && diverges_from_root(loc0)) {
+                out_pos = loc0;
+                // Check if +0x0C or +0x18 holds velocity (reasonable speed < 2500 cm/s)
+                if (out_vel && out_has_vel && !(*out_has_vel)) {
+                    byte_mem::Vec3 v18{};
+                    std::memcpy(&v18, rbuf + 0x18, sizeof(v18));
+                    if (std::isfinite(v18.x) && std::isfinite(v18.y) && std::isfinite(v18.z)) {
+                        const float vm = std::fabs(v18.x) + std::fabs(v18.y) + std::fabs(v18.z);
+                        if (vm > 1.0f && vm < 1800.0f) { *out_vel = v18; *out_has_vel = true; }
+                    }
                 }
+                return true;
             }
-            return true;
+            if (valid_world_vec(loc18) && diverges_from_root(loc18)) {
+                out_pos = loc18;
+                if (out_vel && out_has_vel && !(*out_has_vel)) {
+                    if (std::isfinite(loc0.x) && std::isfinite(loc0.y) && std::isfinite(loc0.z)) {
+                        const float vm = std::fabs(loc0.x) + std::fabs(loc0.y) + std::fabs(loc0.z);
+                        if (vm > 1.0f && vm < 1800.0f) { *out_vel = loc0; *out_has_vel = true; }
+                    }
+                }
+                return true;
+            }
         }
     }
 
@@ -3151,7 +3207,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.9 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.10 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -3321,11 +3377,21 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                                     cmovm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                 }
                             }
-                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx R154=%.1fm R320=%.1fm(q=%.2f) CMov=%.1fm Hid=%u Team=%d Bot=%u Name='%s'%s\n",
+                            float repm = -1.0f;
+                            if (IsValidPtr(lp) && gr.actor_rep_move_off != 0) {
+                                byte_mem::Vec3 rl{};
+                                if (cli.Read(lp + gr.actor_rep_move_off, rl) &&
+                                    std::isfinite(rl.x) && std::isfinite(rl.y) && std::isfinite(rl.z) &&
+                                    (std::fabs(rl.x) + std::fabs(rl.y) + std::fabs(rl.z)) >= 50.0f &&
+                                    std::fabs(rl.x) < 1000000.0f) {
+                                    const float dx = rl.x - ws.local_pos.x, dy = rl.y - ws.local_pos.y, dz = rl.z - ws.local_pos.z;
+                                    repm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                }
+                            }
+                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx R154=%.1fm R320=%.1fm(q=%.2f) CMov=%.1fm RepM=%.1fm Hid=%u Team=%d Name='%s'%s\n",
                                          i, static_cast<unsigned long long>(ps), static_cast<unsigned long long>(up),
-                                         pdm, r320m, std::isfinite(qn) ? qn : -1.0f, cmovm, ph, tm,
-                                         (bf & ro.ps_bot_mask) != 0U ? 1U : 0U, nm.c_str(),
-                                         (ps == local_ps) ? " <-- LOCAL" : "");
+                                         pdm, r320m, std::isfinite(qn) ? qn : -1.0f, cmovm, repm, ph, tm,
+                                         nm.c_str(), (ps == local_ps) ? " <-- LOCAL" : "");
                         }
                     }
                 }
@@ -3612,6 +3678,17 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                                 }
                             }
                         };
+                        if (gr.actor_rep_move_off != 0) {
+                            float rf[12] = {};
+                            if (cli.ReadRaw(ep + gr.actor_rep_move_off, rf, sizeof(rf))) {
+                                std::fprintf(f, "    RepMove(+0x%X): v0=(%.1f,%.1f,%.1f) vC=(%.1f,%.1f,%.1f) v18=(%.1f,%.1f,%.1f) v24=(%.1f,%.1f,%.1f)\n",
+                                             gr.actor_rep_move_off,
+                                             std::isfinite(rf[0])?rf[0]:0.f, std::isfinite(rf[1])?rf[1]:0.f, std::isfinite(rf[2])?rf[2]:0.f,
+                                             std::isfinite(rf[3])?rf[3]:0.f, std::isfinite(rf[4])?rf[4]:0.f, std::isfinite(rf[5])?rf[5]:0.f,
+                                             std::isfinite(rf[6])?rf[6]:0.f, std::isfinite(rf[7])?rf[7]:0.f, std::isfinite(rf[8])?rf[8]:0.f,
+                                             std::isfinite(rf[9])?rf[9]:0.f, std::isfinite(rf[10])?rf[10]:0.f, std::isfinite(rf[11])?rf[11]:0.f);
+                            }
+                        }
                         uint64_t ecm = 0;
                         if (gr.char_move_comp_off != 0 && cli.Read<uint64_t>(ep + gr.char_move_comp_off, ecm) && IsValidPtr(ecm)) {
                             ecm = byte_mem::Client::UntagUserPtr(ecm);
@@ -3996,6 +4073,12 @@ static void ReaderThreadMain() {
                     cached_local_ps = 0;
                     cached_dummy_mgr = 0;
                     dummy_mgr_cache = DummyInvMgrCache{};
+                    gr.char_move_comp_off = 0;
+                    gr.move_last_loc_off = 0;
+                    gr.move_last_rot_off = 0;
+                    gr.move_vel_off = 0;
+                    gr.cmov_calibrated = false;
+                    gr.cmov_loc_cnt = 0;
                     remote_hold_cache.clear();
                     decoy_zone.Reset();
                     ps_name_cache.clear();
@@ -4129,8 +4212,8 @@ static void ReaderThreadMain() {
                             // In first-person Arena Breakout, LocalPawn root is always within ~3.5m of camera eye!
                             if (cam_err <= 350.0f) {
                                 ws.local_pos = lpos; ws.has_local_pos = true;
-                                if (!gr.cmov_calibrated && gr.char_move_comp_off != 0) {
-                                    CalibrateCharMoveLiveOffsets(cli, ws.local_pawn, lpos, gr);
+                                if (!gr.cmov_calibrated) {
+                                    CalibrateCharMoveLiveOffsets(cli, fnames, ws.local_pawn, lpos, gr);
                                 }
                             }
                         }
@@ -6130,9 +6213,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.9")
+        // Right: Brand Signature ("BYTE UE4 · v3.10")
         {
-            const char* brand = "BYTE UE4 · v3.9";
+            const char* brand = "BYTE UE4 · v3.10";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
