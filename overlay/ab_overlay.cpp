@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.13 Pure-External Visuals Overlay v2.9 (Zero Pooled Character Ghosts, Clean Weapon/Item Dedup, Full 311-Item DummyItems)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.0 Pure-External Visuals Overlay v3.0 (Frosted Glass Split UI, Big Dynamic Island Pill, Corner/Full/3D Box)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 119;
+static constexpr int kConfigVersion = 121;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -235,7 +235,7 @@ static RuntimeOffsets LoadRuntimeOffsets() {
 struct OverlayConfig {
     bool menu_open = false;
     int active_page = 0; // 0=Home, 1=Players, 2=Loot, 3=Radar, 4=Settings
-    int theme_id = THEME_FRIEREN_DAWN;
+    int theme_id = THEME_WHITE_SKY; // Clean Light Frosted Glass default (7 Dark Glass themes in Settings!)
     float ui_alpha = 0.96f;
     bool show_touch_dot = false;
     bool streamproof = false;
@@ -244,6 +244,7 @@ struct OverlayConfig {
     // Players / Characters ESP (100% Read-Only)
     bool esp_enabled = false;
     bool esp_box = true;
+    int esp_box_style = 0; // 0=Corner, 1=Full Box, 2=3D Box
     bool esp_skeleton = true;       // Real UE4 3D Skeleton (auto-calibrated BoneArray + FinalRefBoneInfo)
     float skel_thick = 1.6f;
     bool esp_filled_box = false;
@@ -273,7 +274,7 @@ struct OverlayConfig {
     bool loot_rarity_gold   = true;  // Red / Gold (Safes, Airdrops, Contraband, Keys, High Loot)
     bool loot_rarity_purple = true;  // Purple (Weapon Cases, PCs, Briefcases, Cash Reg, Rare Desk Items)
     bool loot_rarity_blue   = true;  // Blue (Sport Bags, Tool Boxes, Jackets, Trunks, Corpses)
-    bool loot_rarity_white  = false; // White / Gray (Food, Paper, Fridge, Low Loot — OFF by default!)
+    bool loot_rarity_white  = true;  // White / Gray (Real Bolts, Tape, Fuse, Canned Food — toggle OFF for Purple/Gold only!)
     // Container category picker ("what to open")
     bool loot_cat_safes     = true;  // Safes, Airdrops, Special Drops
     bool loot_cat_crates    = true;  // Weapon Cases, Med Crates, Grenade / Ammo Boxes
@@ -425,7 +426,8 @@ struct EngineState {
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
-    TouchScrollState scroll{};
+    TouchScrollState scroll_l{};
+    TouchScrollState scroll_r{};
 
     std::thread render_thread;
     std::thread reader_thread;
@@ -462,6 +464,7 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "touch_rot=%d\n", c.touch_rot_override);
     std::fprintf(f, "esp_enabled=%d\n", c.esp_enabled ? 1 : 0);
     std::fprintf(f, "esp_box=%d\n", c.esp_box ? 1 : 0);
+    std::fprintf(f, "esp_box_style=%d\n", c.esp_box_style);
     std::fprintf(f, "esp_skeleton=%d\n", c.esp_skeleton ? 1 : 0);
     std::fprintf(f, "skel_thick=%.2f\n", c.skel_thick);
     std::fprintf(f, "esp_filled_box=%d\n", c.esp_filled_box ? 1 : 0);
@@ -532,6 +535,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "touch_rot") c.touch_rot_override = std::clamp(iv, -1, 3);
         else if (k == "esp_enabled") c.esp_enabled = (iv != 0);
         else if (k == "esp_box") c.esp_box = (iv != 0);
+        else if (k == "esp_box_style") c.esp_box_style = std::clamp(iv, 0, 2);
         else if (k == "esp_skeleton") c.esp_skeleton = (iv != 0);
         else if (k == "skel_thick") c.skel_thick = std::clamp(fv, 1.0f, 3.5f);
         else if (k == "esp_filled_box") c.esp_filled_box = (iv != 0);
@@ -941,6 +945,7 @@ struct CachedClassMeta {
     bool is_container   = false;
     bool is_throwable   = false;
     bool is_spawn_point = false; // Static LootLoose_* map spawn-point placeholder
+    bool is_dummy_inv_mgr = false; // SGClientDummyInventoryMgr actor in PersistentLevel
     LootRarity rarity   = RARITY_BLUE;
     LootCategory category = LCAT_GROUND;
     bool rejected       = false;
@@ -2035,6 +2040,13 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
     const std::string& cls = m.name;
     if (cls.empty() || cls == "None") { m.rejected = true; return m; }
 
+    // Capture SGClientDummyInventoryMgr actor directly from PersistentLevel (never treated as Character or rejected!)
+    if (cls.find("ClientDummyInventoryMgr") != std::string::npos ||
+        cls.find("DummyInventoryMgr") != std::string::npos) {
+        m.is_dummy_inv_mgr = true;
+        return m;
+    }
+
     if (cls.find("Controller") != std::string::npos ||
         cls.find("PlayerState") != std::string::npos ||
         cls.find("Camera") != std::string::npos ||
@@ -2338,6 +2350,8 @@ struct DummyInvMgrCache {
     uint32_t reuse_sm_off    = 0x0360U;
     uint32_t reuse_sk_off    = 0x0370U;
     uint32_t rt_to_inv_off   = 0x0380U; // MapProperty RuntimeIDToInventory
+    uint32_t inst_comps_off  = 0U;      // Reflected AActor::InstanceComponents (TArray<UActorComponent*>)
+    uint32_t bp_comps_off    = 0U;      // Reflected AActor::BlueprintCreatedComponents (TArray<UActorComponent*>)
     uint32_t sm_asset_off    = 0U;      // Reflected UStaticMeshComponent::StaticMesh
     uint32_t sc_vis_off      = 0U;      // Reflected USceneComponent::bVisible
     uint8_t  sc_vis_mask     = 0U;
@@ -2363,7 +2377,7 @@ static void ReflectDummyInvMgrOnce(const byte_mem::Client& cli, CachedFNamePool&
     uint64_t dcls = 0;
     if (!cli.Read<uint64_t>(dmgr + ab::kUObjectClassPrivate, dcls) || !IsValidPtr(dcls)) return;
     int seen = 0;
-    ScanClassFFields(cli, fn, dcls, 4,
+    ScanClassFFields(cli, fn, dcls, 6,
         [&](const std::string&, const std::string& pn, const std::string& pt, uint32_t po, uint8_t) {
             seen++;
             if (pn == "InventoryCount" && pt == "IntProperty") dc.inv_count_off = po;
@@ -2371,6 +2385,8 @@ static void ReflectDummyInvMgrOnce(const byte_mem::Client& cli, CachedFNamePool&
             else if (pn == "ReUseStaticMeshComponents" && pt == "ArrayProperty") dc.reuse_sm_off = po;
             else if (pn == "ReUseSKMeshComponents" && pt == "ArrayProperty") dc.reuse_sk_off = po;
             else if (pn == "RuntimeIDToInventory" && pt == "MapProperty") dc.rt_to_inv_off = po;
+            else if (pn == "InstanceComponents" && pt == "ArrayProperty") dc.inst_comps_off = po;
+            else if (pn == "BlueprintCreatedComponents" && pt == "ArrayProperty") dc.bp_comps_off = po;
         });
     if (seen >= 3) dc.mgr_reflected = true;
 }
@@ -2398,13 +2414,11 @@ static void ReflectStaticMeshCompOnce(const byte_mem::Client& cli, CachedFNamePo
 // Reads EVERY live loose ground/desk item (Silver Badge, Canned Carp, Canned Stew, Portable Jack, Gold Lion, Keys!)
 // directly from SGClientDummyInventoryMgr::DummyItems (+0x310 TMap) & RuntimeIDToInventory (+0x380 TMap)!
 static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNamePool& fn,
-                                         uint64_t local_ps, const GlobalReflectionCache& gr,
+                                         uint64_t dmgr, const GlobalReflectionCache& gr,
                                          const RuntimeOffsets& ro, uint32_t loc_off,
                                          const byte_mem::Vec3& local_pos, float max_dist_m,
                                          DummyInvMgrCache& dc, std::vector<ActorSnap>& out_items) {
-    if (!IsValidPtr(local_ps) || ro.sgps_dummy_inv_mgr == 0) return;
-    uint64_t dmgr = 0;
-    if (!cli.Read<uint64_t>(local_ps + ro.sgps_dummy_inv_mgr, dmgr) || !IsValidPtr(dmgr)) return;
+    if (!IsValidPtr(dmgr)) return;
     dmgr = byte_mem::Client::UntagUserPtr(dmgr);
 
     ReflectDummyInvMgrOnce(cli, fn, dmgr, dc);
@@ -2612,6 +2626,63 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
     };
     scan_mesh_array(dc.reuse_sm_off, false);
     scan_mesh_array(dc.reuse_sk_off, true);
+
+    // 3. Scan AActor::InstanceComponents & BlueprintCreatedComponents on SGClientDummyInventoryMgr!
+    //    (UE4 registers dynamically created UStaticMeshComponent/USkeletalMeshComponent floor meshes here!)
+    auto scan_actor_comp_array = [&](uint32_t arr_off) {
+        if (arr_off == 0) return;
+        struct { uint64_t data; int32_t cnt; int32_t mx; } arr{};
+        if (!cli.Read(dmgr + arr_off, arr) || !IsValidPtr(arr.data) || arr.cnt <= 0 || arr.cnt > 4096) return;
+        const int32_t n = std::min<int32_t>(arr.cnt, 1024);
+        std::vector<uint64_t> comps(static_cast<size_t>(n), 0ULL);
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(arr.data), comps.data(),
+                         static_cast<uint32_t>(comps.size() * 8U))) return;
+
+        std::vector<uint64_t> uniq;
+        uniq.reserve(comps.size());
+        for (uint64_t rc : comps) {
+            const uint64_t uc = byte_mem::Client::UntagUserPtr(rc);
+            if (IsValidPtr(uc) && seen_objs.insert(uc).second) uniq.push_back(uc);
+        }
+        if (uniq.empty()) return;
+
+        std::vector<uint64_t> ccls(uniq.size(), 0ULL);
+        std::vector<byte_batch_item> batch;
+        batch.reserve(BYTE_MAX_BATCH_OPS);
+        for (size_t b0 = 0; b0 < uniq.size(); b0 += BYTE_MAX_BATCH_OPS) {
+            const size_t bn = std::min<size_t>(BYTE_MAX_BATCH_OPS, uniq.size() - b0);
+            batch.clear();
+            for (size_t i = 0; i < bn; ++i) {
+                byte_batch_item it{};
+                it.target_addr = uniq[b0 + i] + ab::kUObjectClassPrivate;
+                it.user_buf = reinterpret_cast<uint64_t>(&ccls[b0 + i]);
+                it.size = 8U;
+                batch.push_back(it);
+            }
+            if (cli.BatchRead(batch)) {
+                for (size_t i = 0; i < bn; ++i) {
+                    if (batch[i].status != 0) ccls[b0 + i] = 0ULL;
+                    else ccls[b0 + i] = byte_mem::Client::UntagUserPtr(ccls[b0 + i]);
+                }
+            }
+        }
+
+        std::unordered_map<uint64_t, std::string> cnames;
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            if (!IsValidPtr(ccls[i])) continue;
+            auto it = cnames.find(ccls[i]);
+            if (it == cnames.end()) {
+                uint32_t fi = 0; std::string nm;
+                if (cli.Read<uint32_t>(ccls[i] + ab::kUObjectNamePrivate, fi)) nm = fn.Get(cli, fi);
+                it = cnames.emplace(ccls[i], std::move(nm)).first;
+            }
+            const std::string& cn = it->second;
+            if (cn.find("StaticMeshComponent") != std::string::npos) inspect_mesh_comp(uniq[i], false);
+            else if (cn.find("SkeletalMeshComponent") != std::string::npos) inspect_mesh_comp(uniq[i], true);
+        }
+    };
+    scan_actor_comp_array(dc.inst_comps_off);
+    scan_actor_comp_array(dc.bp_comps_off);
 }
 
 static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
@@ -2619,12 +2690,13 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const GlobalReflectionCache& gr, const SkeletonCalib& sc,
                               std::unordered_map<uint64_t, CachedClassMeta>& cm_cache,
                               uint64_t local_ps,
+                              uint64_t live_dummy_mgr,
                               uint32_t levels_off,
                               const std::vector<uint64_t>& aptrs,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v2.9 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.0 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -2636,10 +2708,12 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
     std::fprintf(f, "Skeleton  : locked=%d C2W=+0x%X BoneArr=+0x%X RefBones=+0x%X (%s)\n",
                  sc.offsets_locked ? 1 : 0, sc.c2w_off, sc.bone_arr_off, sc.ref_bones_off, sc.diag.c_str());
 
-    if (IsValidPtr(local_ps)) {
+    if (IsValidPtr(local_ps) || IsValidPtr(live_dummy_mgr)) {
         struct { uint64_t d; int32_t c; int32_t m; } di{}, dc{};
-        cli.Read(local_ps + ro.sgps_dummy_items + 0x110ULL, di);
-        cli.Read(local_ps + ro.sgps_dummy_corpses + 0x110ULL, dc);
+        if (IsValidPtr(local_ps)) {
+            cli.Read(local_ps + ro.sgps_dummy_items + 0x110ULL, di);
+            cli.Read(local_ps + ro.sgps_dummy_corpses + 0x110ULL, dc);
+        }
         std::fprintf(f, "DummyNet  : SyncDummyNetItems=%d (max=%d, data=0x%llx) | SyncDummyNetCorpses=%d (max=%d)\n",
                      di.c, di.m, static_cast<unsigned long long>(di.d), dc.c, dc.m);
         if (di.c > 0 && IsValidPtr(di.d)) {
@@ -2656,25 +2730,33 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                 }
             }
         }
-        uint64_t dmgr = 0;
-        if (ro.sgps_dummy_inv_mgr != 0 && cli.Read<uint64_t>(local_ps + ro.sgps_dummy_inv_mgr, dmgr) && IsValidPtr(dmgr)) {
-            dmgr = byte_mem::Client::UntagUserPtr(dmgr);
+        uint64_t dmgr = IsValidPtr(live_dummy_mgr) ? byte_mem::Client::UntagUserPtr(live_dummy_mgr) : 0ULL;
+        if (dmgr == 0ULL && ro.sgps_dummy_inv_mgr != 0 && IsValidPtr(local_ps)) {
+            uint64_t tmp = 0;
+            if (cli.Read<uint64_t>(local_ps + ro.sgps_dummy_inv_mgr, tmp) && IsValidPtr(tmp)) {
+                dmgr = byte_mem::Client::UntagUserPtr(tmp);
+            }
+        }
+        if (IsValidPtr(dmgr)) {
             DummyInvMgrCache dbg_dc{};
             ReflectDummyInvMgrOnce(cli, fn, dmgr, dbg_dc);
             int32_t inv_cnt = -1;
-            struct { uint64_t d; int32_t c; int32_t m; } sm_arr{}, sk_arr{};
+            struct { uint64_t d; int32_t c; int32_t m; } sm_arr{}, sk_arr{}, ic_arr{}, bp_arr{};
             cli.Read<int32_t>(dmgr + dbg_dc.inv_count_off, inv_cnt);
             cli.Read(dmgr + dbg_dc.reuse_sm_off, sm_arr);
             cli.Read(dmgr + dbg_dc.reuse_sk_off, sk_arr);
+            if (dbg_dc.inst_comps_off != 0) cli.Read(dmgr + dbg_dc.inst_comps_off, ic_arr);
+            if (dbg_dc.bp_comps_off != 0) cli.Read(dmgr + dbg_dc.bp_comps_off, bp_arr);
             std::vector<ActorSnap> live_mesh_items;
-            ReadClientDummyInventoryLoot(cli, fn, local_ps, gr, ro, ws.root_loc_off, ws.local_pos, 40.0f, dbg_dc, live_mesh_items);
+            ReadClientDummyInventoryLoot(cli, fn, dmgr, gr, ro, ws.root_loc_off, ws.local_pos, 40.0f, dbg_dc, live_mesh_items);
             Ue4TMapHeader dm_hdr{}, rt_hdr{};
             cli.Read(dmgr + dbg_dc.dummy_items_off, dm_hdr);
             cli.Read(dmgr + dbg_dc.rt_to_inv_off, rt_hdr);
-            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx InvCnt=%d DummyItems(num=%d,max=%d,free=%d,data=0x%llx) RTToInv(num=%d,max=%d,data=0x%llx) ReUseSM=%d ReUseSK=%d Active<=40m=%zu\n",
+            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx InvCnt=%d DummyItems(num=%d,max=%d,free=%d,data=0x%llx) RTToInv(num=%d,max=%d,data=0x%llx) InstComp(+0x%X)=%d BPComp(+0x%X)=%d ReUseSM=%d ReUseSK=%d Active<=40m=%zu\n",
                          static_cast<unsigned long long>(dmgr), inv_cnt,
                          dm_hdr.num, dm_hdr.max_cap, dm_hdr.num_free, static_cast<unsigned long long>(dm_hdr.data),
                          rt_hdr.num, rt_hdr.max_cap, static_cast<unsigned long long>(rt_hdr.data),
+                         dbg_dc.inst_comps_off, ic_arr.c, dbg_dc.bp_comps_off, bp_arr.c,
                          sm_arr.c, sk_arr.c, live_mesh_items.size());
             auto dump_map_sample = [&](const char* tag, const Ue4TMapHeader& h) {
                 if (h.num <= 0 || !IsValidPtr(h.data)) return;
@@ -3066,6 +3148,7 @@ static void ReaderThreadMain() {
     uint64_t cached_gworld = 0;
     uint64_t cached_cam_mgr = 0;
     uint64_t cached_local_ps = 0;
+    uint64_t cached_dummy_mgr = 0;
     Ue4Camera last_good_cam{};
     int cam_miss_ticks = 0;
     int gw_miss_ticks = 0;
@@ -3106,6 +3189,7 @@ static void ReaderThreadMain() {
                 cached_gworld = 0;
                 cached_cam_mgr = 0;
                 cached_local_ps = 0;
+                cached_dummy_mgr = 0;
                 last_good_cam = Ue4Camera{};
                 cam_miss_ticks = 0;
                 gw_miss_ticks = 0;
@@ -3155,8 +3239,14 @@ static void ReaderThreadMain() {
                 gworld = byte_mem::Client::UntagUserPtr(raw_gw);
                 if (gworld != cached_gworld) {
                     cached_gworld = gworld;
+                    cached_local_ps = 0;
+                    cached_dummy_mgr = 0;
+                    dummy_mgr_cache = DummyInvMgrCache{};
                     verified_levels_off = 0;
                     static_loot_cache.clear();
+                    static_loot_building.clear();
+                    sub_levels_list.clear();
+                    sub_level_cursor = 0;
                     last_static_scan_tick = 0;
                 }
                 gw_miss_ticks = 0;
@@ -3171,6 +3261,7 @@ static void ReaderThreadMain() {
                     cached_gworld = 0;
                     cached_cam_mgr = 0;
                 cached_local_ps = 0;
+                cached_dummy_mgr = 0;
                     last_good_cam = Ue4Camera{};
                     static_loot_cache.clear();
                     ws.gw_diag = "EXPIRED";
@@ -3293,6 +3384,8 @@ static void ReaderThreadMain() {
                 std::unordered_map<uint64_t, PsEntry> pawn_ps_map;
                 int32_t local_team_idx = -1;
                 uint64_t local_ps = 0;
+                uint64_t live_dummy_mgr = 0;
+                uint64_t dummy_net_ps = 0;
                 {
                     uint64_t gs = 0;
                     if (cli.Read<uint64_t>(gworld + ro.world_game_state, gs) && IsValidPtr(gs)) {
@@ -3327,6 +3420,18 @@ static void ReaderThreadMain() {
                                     if (key_pawn == ws.local_pawn || pp == ws.local_pawn) {
                                         local_team_idx = pe.team_idx;
                                         local_ps = ps;
+                                    }
+                                    if (live_dummy_mgr == 0 && ro.sgps_dummy_inv_mgr != 0) {
+                                        uint64_t cand_dm = 0;
+                                        if (cli.Read<uint64_t>(ps + ro.sgps_dummy_inv_mgr, cand_dm) && IsValidPtr(cand_dm)) {
+                                            live_dummy_mgr = byte_mem::Client::UntagUserPtr(cand_dm);
+                                        }
+                                    }
+                                    if (dummy_net_ps == 0 && ro.sgps_dummy_items != 0) {
+                                        struct { uint64_t d; int32_t c; int32_t m; } chk{};
+                                        if (cli.Read(ps + ro.sgps_dummy_items + 0x110ULL, chk) && IsValidPtr(chk.d) && chk.c > 0 && chk.c <= 512) {
+                                            dummy_net_ps = ps;
+                                        }
                                     }
                                     pawn_ps_map[key_pawn] = pe;
                                     if (IsValidPtr(pp) && pp != key_pawn) pawn_ps_map[pp] = pe;
@@ -3503,6 +3608,16 @@ static void ReaderThreadMain() {
                                 }
                                 CachedClassMeta& cm = cit->second;
                                 if (cm.rejected) continue;
+
+                                // Direct PersistentLevel SGClientDummyInventoryMgr capture (works even if PlayerState+0xE98 is NULL!)
+                                if (cm.is_dummy_inv_mgr) {
+                                    int32_t ic = 0;
+                                    cli.Read<int32_t>(ap + dummy_mgr_cache.inv_count_off, ic);
+                                    if (live_dummy_mgr == 0 || ic > 0) {
+                                        live_dummy_mgr = ap;
+                                    }
+                                    continue;
+                                }
 
                                 if (cm.is_character && !cm.char_refl_done) {
                                     ReflectCharacterClassOnce(cli, fnames, cls_ptr, ap, gr, ro, cm);
@@ -3723,27 +3838,43 @@ static void ReaderThreadMain() {
                                 }
                             }
 
-                            // 3d. Read REAL Spawned Ground & Desk Items from ClientDummyInventoryMgr (+0xE98 -> ReUseStaticMeshComponents)!
-                            if ((cfg.loot_items || cfg.radar_show_loot) && ws.has_local_pos && IsValidPtr(local_ps)) {
-                                std::vector<ActorSnap> mesh_items;
-                                ReadClientDummyInventoryLoot(cli, fnames, local_ps, gr, ro, verified_loc_off,
-                                                             ws.local_pos, cfg.loot_max_dist, dummy_mgr_cache, mesh_items);
-                                for (auto& mi : mesh_items) {
-                                    if (PassesLootFilters(cfg, mi.kind, mi.rarity, mi.category)) {
-                                        pending_loot.push_back(PendingLootItem{ std::move(mi), 0ULL, 0ULL });
+                            // Resolve live SGClientDummyInventoryMgr via Triple-Path (PersistentLevel Actor -> local_ps -> PlayerArray -> gworld cache)
+                            if (live_dummy_mgr == 0 && IsValidPtr(local_ps) && ro.sgps_dummy_inv_mgr != 0) {
+                                uint64_t tmp = 0;
+                                if (cli.Read<uint64_t>(local_ps + ro.sgps_dummy_inv_mgr, tmp) && IsValidPtr(tmp)) {
+                                    live_dummy_mgr = byte_mem::Client::UntagUserPtr(tmp);
+                                }
+                            }
+                            if (IsValidPtr(live_dummy_mgr)) cached_dummy_mgr = live_dummy_mgr;
+                            else if (IsValidPtr(cached_dummy_mgr)) live_dummy_mgr = cached_dummy_mgr;
+
+                            const uint64_t active_net_ps = IsValidPtr(dummy_net_ps) ? dummy_net_ps : local_ps;
+
+                            // 3d. Read REAL Spawned Ground & Desk Items directly from SGClientDummyInventoryMgr!
+                            if ((cfg.loot_items || cfg.radar_show_loot) && ws.has_local_pos) {
+                                if (IsValidPtr(live_dummy_mgr)) {
+                                    std::vector<ActorSnap> mesh_items;
+                                    ReadClientDummyInventoryLoot(cli, fnames, live_dummy_mgr, gr, ro, verified_loc_off,
+                                                                 ws.local_pos, cfg.loot_max_dist, dummy_mgr_cache, mesh_items);
+                                    for (auto& mi : mesh_items) {
+                                        if (PassesLootFilters(cfg, mi.kind, mi.rarity, mi.category)) {
+                                            pending_loot.push_back(PendingLootItem{ std::move(mi), 0ULL, 0ULL });
+                                        }
                                     }
                                 }
                                 // Fallback: SyncDummyNetItems (only adds items not already named by ClientDummyInventoryMgr!)
-                                std::vector<ActorSnap> dummy_items;
-                                ReadDummyNetGroundLoot(cli, local_ps, ro, ws.local_pos, cfg.loot_max_dist, dummy_items);
-                                for (auto& di : dummy_items) {
-                                    bool covered = false;
-                                    for (const auto& pl : pending_loot) {
-                                        const float dx = di.pos.x - pl.snap.pos.x, dy = di.pos.y - pl.snap.pos.y, dz = di.pos.z - pl.snap.pos.z;
-                                        if ((dx*dx + dy*dy + dz*dz) < (65.0f * 65.0f)) { covered = true; break; }
-                                    }
-                                    if (!covered && PassesLootFilters(cfg, di.kind, di.rarity, di.category)) {
-                                        pending_loot.push_back(PendingLootItem{ std::move(di), 0ULL, 0ULL });
+                                if (IsValidPtr(active_net_ps)) {
+                                    std::vector<ActorSnap> dummy_items;
+                                    ReadDummyNetGroundLoot(cli, active_net_ps, ro, ws.local_pos, cfg.loot_max_dist, dummy_items);
+                                    for (auto& di : dummy_items) {
+                                        bool covered = false;
+                                        for (const auto& pl : pending_loot) {
+                                            const float dx = di.pos.x - pl.snap.pos.x, dy = di.pos.y - pl.snap.pos.y, dz = di.pos.z - pl.snap.pos.z;
+                                            if ((dx*dx + dy*dy + dz*dz) < (65.0f * 65.0f)) { covered = true; break; }
+                                        }
+                                        if (!covered && PassesLootFilters(cfg, di.kind, di.rarity, di.category)) {
+                                            pending_loot.push_back(PendingLootItem{ std::move(di), 0ULL, 0ULL });
+                                        }
                                     }
                                 }
                             }
@@ -3820,7 +3951,7 @@ static void ReaderThreadMain() {
                             }
 
                             if (g_eng.dump_debug_req.exchange(false)) {
-                                DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, local_ps, verified_levels_off, aptrs, static_loot_cache);
+                                DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, active_net_ps, live_dummy_mgr, verified_levels_off, aptrs, static_loot_cache);
                             }
                         }
                     }
@@ -3870,7 +4001,7 @@ static inline ImU32 ThemeAccentCol(int theme_id) {
         case THEME_CHRONICLE_AMBER: return IM_COL32(242, 164, 56, 255);
         case THEME_WINTER_SNOW:     return IM_COL32(72, 204, 238, 255);
         case THEME_EMERALD_GLADE:   return IM_COL32(64, 214, 146, 255);
-        case THEME_WHITE_SKY:       return IM_COL32(75, 140, 232, 255);
+        case THEME_WHITE_SKY:       return IM_COL32(59, 130, 246, 255);
         case THEME_SAKURA:          return IM_COL32(244, 102, 164, 255);
         default:                    return IM_COL32(184, 148, 255, 255);
     }
@@ -4087,18 +4218,60 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                     }
                 }
                 if (cfg.esp_box) {
-                    const float lW = std::max(4.0f, bW * 0.24f);
-                    const float lH = std::max(4.0f, bH * 0.19f);
                     const ImU32 shC = IM_COL32(0, 0, 0, 185);
-                    const ImVec2 cs[8][2] = {
-                        { ImVec2(x, y), ImVec2(x + lW, y) }, { ImVec2(x, y), ImVec2(x, y + lH) },
-                        { ImVec2(x + bW, y), ImVec2(x + bW - lW, y) }, { ImVec2(x + bW, y), ImVec2(x + bW, y + lH) },
-                        { ImVec2(x, y + bH), ImVec2(x + lW, y + bH) }, { ImVec2(x, y + bH), ImVec2(x, y + bH - lH) },
-                        { ImVec2(x + bW, y + bH), ImVec2(x + bW - lW, y + bH) }, { ImVec2(x + bW, y + bH), ImVec2(x + bW, y + bH - lH) }
-                    };
-                    for (int k = 0; k < 8; ++k) {
-                        draw->AddLine(cs[k][0], cs[k][1], shC, boxThick + 1.1f);
-                        draw->AddLine(cs[k][0], cs[k][1], colChar, boxThick);
+                    bool drew_3d = false;
+                    if (cfg.esp_box_style == 2) {
+                        // Real 8-corner world-space 3D wireframe bounding box
+                        const float halfXY = 34.0f;
+                        const float zBot = feetW.z, zTop = headW.z;
+                        const byte_mem::Vec3 wc[8] = {
+                            { e.pos.x - halfXY, e.pos.y - halfXY, zBot },
+                            { e.pos.x + halfXY, e.pos.y - halfXY, zBot },
+                            { e.pos.x + halfXY, e.pos.y + halfXY, zBot },
+                            { e.pos.x - halfXY, e.pos.y + halfXY, zBot },
+                            { e.pos.x - halfXY, e.pos.y - halfXY, zTop },
+                            { e.pos.x + halfXY, e.pos.y - halfXY, zTop },
+                            { e.pos.x + halfXY, e.pos.y + halfXY, zTop },
+                            { e.pos.x - halfXY, e.pos.y + halfXY, zTop }
+                        };
+                        ImVec2 sc2[8]{};
+                        bool all_ok = true;
+                        for (int ci = 0; ci < 8; ++ci) {
+                            float px2 = 0, py2 = 0, pd2 = 0;
+                            if (!ProjectUE4(ws.cam, wc[ci], sw, sh, px2, py2, pd2, cfg.w2s_aspect_mode) || pd2 < 20.0f) {
+                                all_ok = false; break;
+                            }
+                            sc2[ci] = ImVec2(px2, py2);
+                        }
+                        if (all_ok) {
+                            static const int kEdges[12][2] = {
+                                {0,1},{1,2},{2,3},{3,0}, {4,5},{5,6},{6,7},{7,4}, {0,4},{1,5},{2,6},{3,7}
+                            };
+                            for (int ei = 0; ei < 12; ++ei) {
+                                draw->AddLine(sc2[kEdges[ei][0]], sc2[kEdges[ei][1]], shC, boxThick + 1.0f);
+                                draw->AddLine(sc2[kEdges[ei][0]], sc2[kEdges[ei][1]], colChar, boxThick);
+                            }
+                            drew_3d = true;
+                        }
+                    }
+                    if (!drew_3d && cfg.esp_box_style == 1) {
+                        // Clean Full 2D Box with crisp shadow
+                        draw->AddRect(ImVec2(x - 1.0f, y - 1.0f), ImVec2(x + bW + 1.0f, y + bH + 1.0f), shC, 2.0f, 0, boxThick + 1.2f);
+                        draw->AddRect(ImVec2(x, y), ImVec2(x + bW, y + bH), colChar, 2.0f, 0, boxThick);
+                    } else if (!drew_3d) {
+                        // Crisp Corner Bracket Box
+                        const float lW = std::max(4.0f, bW * 0.24f);
+                        const float lH = std::max(4.0f, bH * 0.19f);
+                        const ImVec2 cs[8][2] = {
+                            { ImVec2(x, y), ImVec2(x + lW, y) }, { ImVec2(x, y), ImVec2(x, y + lH) },
+                            { ImVec2(x + bW, y), ImVec2(x + bW - lW, y) }, { ImVec2(x + bW, y), ImVec2(x + bW, y + lH) },
+                            { ImVec2(x, y + bH), ImVec2(x + lW, y + bH) }, { ImVec2(x, y + bH), ImVec2(x, y + bH - lH) },
+                            { ImVec2(x + bW, y + bH), ImVec2(x + bW - lW, y + bH) }, { ImVec2(x + bW, y + bH), ImVec2(x + bW, y + bH - lH) }
+                        };
+                        for (int k = 0; k < 8; ++k) {
+                            draw->AddLine(cs[k][0], cs[k][1], shC, boxThick + 1.1f);
+                            draw->AddLine(cs[k][0], cs[k][1], colChar, boxThick);
+                        }
                     }
                 }
                 if (cfg.esp_name || cfg.esp_distance) {
@@ -4209,13 +4382,13 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
         const float wpx = 15.5f * uiScale;
         const ImVec2 ws2 = CalcFontSz(wb, wpx, true);
         const float wpW = ws2.x + 26.0f * uiScale, wpH = 32.0f * uiScale;
-        const float wx0 = (sw - wpW) * 0.5f, wy0 = (cfg.esp_count ? 88.0f : 40.0f) * uiScale;
+        const float wx0 = (sw - wpW) * 0.5f, wy0 = (cfg.esp_count ? 122.0f : 74.0f) * uiScale;
         draw->AddRectFilled(ImVec2(wx0, wy0), ImVec2(wx0 + wpW, wy0 + wpH), IM_COL32(24, 10, 14, 232), wpH * 0.5f);
         draw->AddRect(ImVec2(wx0, wy0), ImVec2(wx0 + wpW, wy0 + wpH), wc, wpH * 0.5f, 0, 1.5f);
         DrawUiText(draw, ImVec2(wx0 + 13.0f * uiScale, wy0 + (wpH - ws2.y) * 0.5f), wpx, wc, wb, true);
     }
 
-    if ((cfg.esp_enabled || cfg.loot_containers || cfg.loot_items) && cfg.esp_count && ws.gworld != 0) {
+    if (!cfg.menu_open && (cfg.esp_enabled || cfg.loot_containers || cfg.loot_items) && cfg.esp_count && ws.gworld != 0) {
         char pT[16], lT[16];
         std::snprintf(pT, sizeof(pT), "%d", ws.count_chars);
         std::snprintf(lT, sizeof(lT), "%d", ws.count_containers + ws.count_items);
@@ -4224,7 +4397,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
         const ImVec2 plL = CalcFontSz("HOSTILE", lblPx, true), ltL = CalcFontSz("LOOT", lblPx, true);
         const float pillH = 38.0f * uiScale, padX = 16.0f * uiScale, dotAdv = 14.0f * uiScale, gap = 7.0f * uiScale, mid = 22.0f * uiScale;
         const float pillW = padX * 2.0f + dotAdv + plL.x + gap + pSz.x + mid + dotAdv + ltL.x + gap + lSz.x;
-        const float px = (sw - pillW) * 0.5f, py = 38.0f * uiScale;
+        const float px = (sw - pillW) * 0.5f, py = 74.0f * uiScale;
         draw->AddRectFilled(ImVec2(px, py), ImVec2(px + pillW, py + pillH), IM_COL32(12, 14, 20, 226), pillH * 0.5f);
         draw->AddRect(ImVec2(px, py), ImVec2(px + pillW, py + pillH), IM_COL32(255, 255, 255, 72), pillH * 0.5f, 0, 1.25f);
         float cx = px + padX;
@@ -4377,15 +4550,19 @@ static void RenderRadar2D(const WorldSnapshot& ws, const OverlayConfig& cfg, flo
 }
 
 // =========================================================================
-// Dynamic Island + Touch Scroll + StudioUI Control Center
+// Big Top-Center Dynamic Island + Dual-Pane Smooth Scroll + Glass UI v3.0
 // =========================================================================
 static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
-    const float pillW = 44.0f * S, pillH = 138.0f * S, glow = 6.0f * S;
+    // Big, easy-to-tap horizontal top-center pill ("Tap to Close Menu" / "Tap to Open Menu")
+    const float pillW = 246.0f * S, pillH = 46.0f * S, glow = 8.0f * S;
     const ImVec2 winSz(pillW + glow * 2.0f, pillH + glow * 2.0f);
     static ImVec2 s_off(0.0f, 0.0f);
     static bool s_drag = false;
-    const ImVec2 winPos(std::clamp(10.0f * S + s_off.x, 0.0f, std::max(0.0f, sw - winSz.x)),
-                        std::clamp((sh - winSz.y) * 0.5f + s_off.y, 0.0f, std::max(0.0f, sh - winSz.y)));
+
+    const float baseX = (sw - winSz.x) * 0.5f;
+    const float baseY = 14.0f * S;
+    const ImVec2 winPos(std::clamp(baseX + s_off.x, 4.0f, std::max(4.0f, sw - winSz.x - 4.0f)),
+                        std::clamp(baseY + s_off.y, 4.0f, std::max(4.0f, sh - winSz.y - 4.0f)));
 
     ImGui::SetNextWindowPos(winPos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(winSz, ImGuiCond_Always);
@@ -4400,42 +4577,48 @@ static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
         ImGui::SetCursorScreenPos(p);
         ImGui::InvisibleButton("##ab_island_hit", ImVec2(pillW, pillH));
         if (ImGui::IsItemActivated()) s_drag = false;
-        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 6.0f * S)) {
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 8.0f * S)) {
             s_drag = true;
             s_off.x += ImGui::GetIO().MouseDelta.x;
             s_off.y += ImGui::GetIO().MouseDelta.y;
         }
-        if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(0) && !s_drag) cfg.menu_open = !cfg.menu_open;
+        if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(0) && !s_drag) {
+            cfg.menu_open = !cfg.menu_open;
+        }
 
-        const bool dark = IsDarkStudioTheme(cfg.theme_id);
         const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-        const ImU32 fill = WithAlphaU32(dark ? IM_COL32(30, 32, 43, 255) : IM_COL32(246, 247, 250, 255), 0.97f * op);
-        const ImU32 brd  = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 28, 42, 255), 0.14f * op);
-        const ImU32 ink  = WithAlphaU32(dark ? IM_COL32(242, 244, 250, 255) : IM_COL32(24, 26, 34, 255), 0.96f * op);
+        const ImU32 fill = WithAlphaU32(IM_COL32(16, 18, 24, 255), 0.95f * op);
+        const ImU32 brd  = WithAlphaU32(IM_COL32(255, 255, 255, 255), 0.16f * op);
+        const ImU32 ink  = WithAlphaU32(IM_COL32(246, 248, 252, 255), 0.98f * op);
+        const ImU32 acc  = ThemeAccentCol(cfg.theme_id);
         ImDrawList* d = ImGui::GetWindowDrawList();
-        DrawStudioRect(d, p, q, pillW * 0.5f, fill, brd, 1.2f, dark, op, true);
-        const ImVec2 c((p.x + q.x) * 0.5f, (p.y + q.y) * 0.5f);
-        d->AddLine(ImVec2(c.x - 6.0f * S, p.y + 28.0f * S), ImVec2(c.x + 6.0f * S, p.y + 28.0f * S), ink, 1.8f * S);
-        d->AddLine(ImVec2(c.x, p.y + 22.0f * S), ImVec2(c.x, p.y + 34.0f * S), ink, 1.8f * S);
-        const ImU32 dotC = (g_eng.record_pid.load() > 0) ? WithAlphaU32(IM_COL32(255, 72, 88, 255), op)
-                                                         : WithAlphaU32(IM_COL32(110, 231, 168, 255), op);
-        d->AddCircleFilled(c, (cfg.menu_open ? 4.2f : 3.4f) * S, dotC, 16);
-        const ImVec2 cc(c.x, q.y - 24.0f * S);
-        const float dir = cfg.menu_open ? -1.0f : 1.0f;
-        d->AddLine(ImVec2(cc.x - 5.0f * S, cc.y - dir * 2.2f * S), ImVec2(cc.x, cc.y + dir * 3.0f * S), ink, 1.9f * S);
-        d->AddLine(ImVec2(cc.x, cc.y + dir * 3.0f * S), ImVec2(cc.x + 5.0f * S, cc.y - dir * 2.2f * S), ink, 1.9f * S);
+
+        DrawStudioRect(d, p, q, pillH * 0.5f, fill, brd, 1.25f, true, op, true);
+
+        const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
+        const float lpx = 15.0f * S;
+        const ImVec2 tsz = CalcFontSz(lbl, lpx, true);
+        const float dotR = 4.5f * S;
+        const float totalW = dotR * 2.0f + 10.0f * S + tsz.x;
+        const float sx = p.x + (pillW - totalW) * 0.5f;
+        const float cy = p.y + pillH * 0.5f;
+
+        const ImU32 dotCol = (g_eng.record_pid.load() > 0)
+            ? WithAlphaU32(IM_COL32(255, 68, 84, 255), op)
+            : (cfg.menu_open ? WithAlphaU32(acc, op) : WithAlphaU32(IM_COL32(74, 222, 128, 255), op));
+        d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 16);
+        DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, ink, lbl, true);
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
 }
 
-static inline bool IsScrollSafeTap() {
-    return !g_eng.scroll.dragging && !g_eng.scroll.suppress_clicks &&
+static inline bool IsScrollSafeTap(const TouchScrollState& st) {
+    return !st.dragging && !st.suppress_clicks &&
            ImGui::IsItemHovered() && ImGui::IsMouseReleased(0);
 }
 
-static void UpdateSmoothTouchScroll(ImVec2 pane_pos, ImVec2 pane_size, float S, int active_page) {
-    TouchScrollState& st = g_eng.scroll;
+static void UpdateSmoothTouchScroll(TouchScrollState& st, ImVec2 pane_pos, ImVec2 pane_size, float S, int active_page) {
     ImGuiIO& io = ImGui::GetIO();
     if (st.last_page != active_page) {
         st.last_page = active_page;
@@ -4481,137 +4664,206 @@ static void UpdateSmoothTouchScroll(ImVec2 pane_pos, ImVec2 pane_size, float S, 
     } else if (!ImGui::IsMouseDown(0)) { st.velocity = 0.0f; st.slider_locked = false; }
 }
 
-static bool DrawToggleCard(const char* id, const char* label, const char* sub, bool* val,
-                           float w, float S, const OverlayConfig& cfg) {
+// Clean iOS-style flat toggle row ("Player Box · 2D / 3D Box" + right oval switch + hairline divider)
+static bool DrawFlatToggleRow(const char* id, const char* title, const char* desc, bool* val,
+                              float w, float S, const OverlayConfig& cfg,
+                              const TouchScrollState& sc, bool show_divider = true) {
     const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
     const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 bg = WithAlphaU32(dark ? IM_COL32(30, 32, 43, 255) : IM_COL32(242, 243, 247, 255), 0.96f * op);
-    const ImU32 brd = *val ? WithAlphaU32(acc, 0.55f * op)
-                           : WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 28, 42, 255), 0.12f * op);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 244, 250, 255) : IM_COL32(24, 26, 34, 255), 0.96f * op);
-    const ImU32 mut = WithAlphaU32(dark ? IM_COL32(158, 164, 184, 255) : IM_COL32(102, 108, 124, 255), 0.90f * op);
-    const float h = 56.0f * S;
+    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 245, 252, 255) : IM_COL32(28, 33, 46, 255), 0.96f * op);
+    const ImU32 mut = WithAlphaU32(dark ? IM_COL32(148, 156, 178, 255) : IM_COL32(126, 134, 152, 255), 0.92f * op);
+    const ImU32 divC = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 34, 58, 255), (dark ? 0.08f : 0.07f) * op);
+
+    const float h = 48.0f * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
     ImGui::InvisibleButton(id, ImVec2(w, h));
-    const bool tap = IsScrollSafeTap();
+    const bool tap = IsScrollSafeTap(sc);
     if (tap) *val = !(*val);
-    DrawStudioRect(d, p, q, 14.0f * S, bg, brd, 1.15f, dark, op, false);
-    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 10.0f * S), 14.8f * S, ink, label, true);
-    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 30.0f * S), 11.6f * S, mut, sub, false);
-    const float swW = 44.0f * S, swH = 24.0f * S;
-    const ImVec2 s0(q.x - swW - 12.0f * S, p.y + (h - swH) * 0.5f), s1(s0.x + swW, s0.y + swH);
-    d->AddRectFilled(s0, s1, *val ? WithAlphaU32(acc, op) : WithAlphaU32(dark ? IM_COL32(52, 56, 74, 255) : IM_COL32(204, 208, 220, 255), op), swH * 0.5f);
-    d->AddCircleFilled(ImVec2(*val ? (s1.x - swH * 0.5f) : (s0.x + swH * 0.5f), s0.y + swH * 0.5f),
-                       swH * 0.5f - 3.2f * S, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 18);
+
+    // Subtle tap highlight
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDown(0) && !sc.dragging) {
+        d->AddRectFilled(p, q, WithAlphaU32(acc, 0.08f * op), 10.0f * S);
+    }
+
+    const float cy = p.y + h * 0.5f;
+    const float tpx = 14.5f * S, dpx = 12.6f * S;
+    const ImVec2 tsz = CalcFontSz(title, tpx, true);
+    DrawUiText(d, ImVec2(p.x + 2.0f * S, cy - tsz.y * 0.5f), tpx, ink, title, true);
+    if (desc && desc[0] != '\0') {
+        const float dx = p.x + 2.0f * S + tsz.x + 8.0f * S;
+        const ImVec2 dsz = CalcFontSz(desc, dpx, false);
+        const float swSpace = 56.0f * S;
+        if (dx + dsz.x < q.x - swSpace) {
+            d->AddCircleFilled(ImVec2(dx - 4.0f * S, cy), 1.7f * S, mut, 8);
+            DrawUiText(d, ImVec2(dx + 2.0f * S, cy - dsz.y * 0.5f), dpx, mut, desc, false);
+        }
+    }
+
+    // Crisp iOS oval switch
+    const float swW = 46.0f * S, swH = 26.0f * S;
+    const ImVec2 s0(q.x - swW - 2.0f * S, cy - swH * 0.5f), s1(s0.x + swW, s0.y + swH);
+    const ImU32 trackOff = WithAlphaU32(dark ? IM_COL32(54, 58, 76, 255) : IM_COL32(218, 224, 236, 255), op);
+    d->AddRectFilled(s0, s1, *val ? WithAlphaU32(acc, op) : trackOff, swH * 0.5f);
+    if (!(*val)) {
+        d->AddRect(s0, s1, WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(160, 170, 192, 255), 0.25f * op), swH * 0.5f, 0, 1.0f);
+    }
+    const float knR = swH * 0.5f - 3.0f * S;
+    const float knX = *val ? (s1.x - swH * 0.5f) : (s0.x + swH * 0.5f);
+    d->AddCircleFilled(ImVec2(knX, cy + 1.0f), knR, WithAlphaU32(IM_COL32(0, 0, 0, 255), 0.14f * op), 18);
+    d->AddCircleFilled(ImVec2(knX, cy), knR, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 18);
+
+    if (show_divider) {
+        d->AddLine(ImVec2(p.x, q.y), ImVec2(q.x, q.y), divC, 1.0f);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 1.0f));
     return tap;
 }
 
-static bool DrawSliderCard(const char* id, const char* label, float* val, float lo, float hi,
-                           const char* fmt, float w, float S, const OverlayConfig& cfg) {
+// Clean segmented pill control ("Corner | Full Box | 3D Box") matching 192887.jpg
+static bool DrawPillSegmentedBar(const char* id, int* val, const char* const* items, int count,
+                                 float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
     const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
     const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 bg = WithAlphaU32(dark ? IM_COL32(30, 32, 43, 255) : IM_COL32(242, 243, 247, 255), 0.96f * op);
-    const ImU32 brd = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 28, 42, 255), 0.12f * op);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 244, 250, 255) : IM_COL32(24, 26, 34, 255), 0.96f * op);
-    const float h = 58.0f * S;
+    const ImU32 trackBg = WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(236, 240, 248, 255), 0.98f * op);
+    const ImU32 selBg   = WithAlphaU32(dark ? IM_COL32(52, 58, 78, 255) : IM_COL32(255, 255, 255, 255), op);
+    const ImU32 ink     = WithAlphaU32(dark ? IM_COL32(220, 226, 242, 255) : IM_COL32(72, 80, 98, 255), 0.95f * op);
+    const ImU32 brd     = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(30, 42, 70, 255), (dark ? 0.10f : 0.08f) * op);
+
+    const float h = 40.0f * S, pad = 4.0f * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
-    DrawStudioRect(d, p, q, 13.0f * S, bg, brd, 1.0f, dark, op, false);
-    char vb[32]; std::snprintf(vb, sizeof(vb), fmt, *val);
-    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 8.0f * S), 14.0f * S, ink, label, true);
-    const ImVec2 vsz = CalcFontSz(vb, 14.0f * S, true);
-    DrawUiText(d, ImVec2(q.x - vsz.x - 14.0f * S, p.y + 8.0f * S), 14.0f * S, WithAlphaU32(acc, op), vb, true);
-    const float tL = p.x + 16.0f * S, tR = q.x - 16.0f * S, tY = p.y + 40.0f * S, tH = 6.0f * S;
-    ImGui::SetCursorScreenPos(ImVec2(tL - 8.0f * S, p.y + 24.0f * S));
-    ImGui::InvisibleButton(id, ImVec2((tR - tL) + 16.0f * S, 30.0f * S));
+    DrawStudioRect(d, p, q, 12.0f * S, trackBg, brd, 1.0f, dark, op, false);
+
     bool changed = false;
-    if (ImGui::IsItemActive() && !g_eng.scroll.dragging) {
+    const float bw = (w - pad * 2.0f) / static_cast<float>(std::max(1, count));
+    const float bh = h - pad * 2.0f;
+    for (int i = 0; i < count; ++i) {
+        const ImVec2 b0(p.x + pad + static_cast<float>(i) * bw, p.y + pad);
+        const ImVec2 b1(b0.x + bw, b0.y + bh);
+        char bid[48]; std::snprintf(bid, sizeof(bid), "%s_%d", id, i);
+        ImGui::SetCursorScreenPos(b0);
+        ImGui::InvisibleButton(bid, ImVec2(bw, bh));
+        if (IsScrollSafeTap(sc)) { *val = i; changed = true; }
+        const bool sel = (*val == i);
+        if (sel) {
+            DrawStudioRect(d, b0, b1, 9.0f * S, selBg, WithAlphaU32(acc, 0.25f * op), 1.0f, dark, op, true);
+        }
+        const float px = 13.0f * S;
+        const ImVec2 ts = CalcFontSz(items[i], px, sel);
+        DrawUiText(d, ImVec2(b0.x + (bw - ts.x) * 0.5f, b0.y + (bh - ts.y) * 0.5f), px,
+                   sel ? WithAlphaU32(acc, op) : ink, items[i], sel);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 10.0f * S));
+    return changed;
+}
+
+// Interactive compact status chip ("• Player Box: ON/OFF") — exact 192887.jpg ESP Details style!
+static bool DrawStatusChip(const char* id, const char* label, bool* val,
+                           float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
+    const bool dark = IsDarkStudioTheme(cfg.theme_id);
+    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
+    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
+    const bool on = *val;
+    const ImU32 bg = on
+        ? WithAlphaU32(acc, (dark ? 0.22f : 0.12f) * op)
+        : WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(246, 248, 252, 255), 0.96f * op);
+    const ImU32 brd = on
+        ? WithAlphaU32(acc, 0.45f * op)
+        : WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(30, 42, 70, 255), (dark ? 0.10f : 0.09f) * op);
+    const ImU32 txtC = on
+        ? WithAlphaU32(dark ? IM_COL32(236, 244, 255, 255) : IM_COL32(28, 78, 178, 255), op)
+        : WithAlphaU32(dark ? IM_COL32(148, 156, 178, 255) : IM_COL32(118, 126, 144, 255), 0.92f * op);
+
+    const float h = 30.0f * S;
+    const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool tap = IsScrollSafeTap(sc);
+    if (tap) *val = !(*val);
+
+    DrawStudioRect(d, p, q, 8.0f * S, bg, brd, 1.0f, dark, op, false);
+    const float cy = p.y + h * 0.5f;
+    d->AddCircleFilled(ImVec2(p.x + 10.0f * S, cy), 2.8f * S,
+                       on ? WithAlphaU32(acc, op) : WithAlphaU32(IM_COL32(162, 172, 192, 255), op), 10);
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%s: %s", label, on ? "ON" : "OFF");
+    const float px = 11.4f * S;
+    const ImVec2 ts = CalcFontSz(buf, px, on);
+    DrawUiText(d, ImVec2(p.x + 17.0f * S, cy - ts.y * 0.5f), px, txtC, buf, on);
+    return tap;
+}
+
+static bool DrawGlassSlider(const char* id, const char* label, float* val, float lo, float hi,
+                            const char* fmt, float w, float S, const OverlayConfig& cfg, TouchScrollState& sc) {
+    const bool dark = IsDarkStudioTheme(cfg.theme_id);
+    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
+    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
+    const ImU32 bg = WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(246, 248, 252, 255), 0.96f * op);
+    const ImU32 brd = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(30, 42, 70, 255), (dark ? 0.10f : 0.08f) * op);
+    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(236, 240, 250, 255) : IM_COL32(36, 42, 56, 255), 0.96f * op);
+
+    const float h = 50.0f * S;
+    const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    DrawStudioRect(d, p, q, 11.0f * S, bg, brd, 1.0f, dark, op, false);
+
+    char vb[32]; std::snprintf(vb, sizeof(vb), fmt, *val);
+    DrawUiText(d, ImVec2(p.x + 12.0f * S, p.y + 6.0f * S), 12.6f * S, ink, label, true);
+    const ImVec2 vsz = CalcFontSz(vb, 12.6f * S, true);
+    DrawUiText(d, ImVec2(q.x - vsz.x - 12.0f * S, p.y + 6.0f * S), 12.6f * S, WithAlphaU32(acc, op), vb, true);
+
+    const float tL = p.x + 14.0f * S, tR = q.x - 14.0f * S, tY = p.y + 34.0f * S, tH = 5.5f * S;
+    ImGui::SetCursorScreenPos(ImVec2(tL - 8.0f * S, p.y + 19.0f * S));
+    ImGui::InvisibleButton(id, ImVec2((tR - tL) + 16.0f * S, 28.0f * S));
+    bool changed = false;
+    if (ImGui::IsItemActive() && !sc.dragging) {
         const ImVec2 mp = ImGui::GetIO().MousePos;
-        const float dx = std::fabs(mp.x - g_eng.scroll.start_pos.x), dy = std::fabs(mp.y - g_eng.scroll.start_pos.y);
-        if (dx > 5.0f * S && dx >= dy) g_eng.scroll.slider_locked = true;
-        if (g_eng.scroll.slider_locked || (dx < 5.0f * S && dy < 8.0f * S)) {
+        const float dx = std::fabs(mp.x - sc.start_pos.x), dy = std::fabs(mp.y - sc.start_pos.y);
+        if (dx > 5.0f * S && dx >= dy) sc.slider_locked = true;
+        if (sc.slider_locked || (dx < 5.0f * S && dy < 8.0f * S)) {
             *val = lo + std::clamp((mp.x - tL) / std::max(1.0f, tR - tL), 0.0f, 1.0f) * (hi - lo);
             changed = true;
         }
     }
     const float thX = tL + std::clamp((*val - lo) / std::max(0.0001f, hi - lo), 0.0f, 1.0f) * (tR - tL);
     d->AddRectFilled(ImVec2(tL, tY - tH * 0.5f), ImVec2(tR, tY + tH * 0.5f),
-                     WithAlphaU32(dark ? IM_COL32(55, 60, 80, 255) : IM_COL32(210, 214, 226, 255), op), tH * 0.5f);
+                     WithAlphaU32(dark ? IM_COL32(55, 60, 80, 255) : IM_COL32(214, 220, 234, 255), op), tH * 0.5f);
     d->AddRectFilled(ImVec2(tL, tY - tH * 0.5f), ImVec2(thX, tY + tH * 0.5f), WithAlphaU32(acc, op), tH * 0.5f);
-    d->AddCircleFilled(ImVec2(thX, tY), 8.2f * S, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 18);
-    d->AddCircle(ImVec2(thX, tY), 8.2f * S, WithAlphaU32(acc, op), 18, 2.0f * S);
+    d->AddCircleFilled(ImVec2(thX, tY), 7.6f * S, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 18);
+    d->AddCircle(ImVec2(thX, tY), 7.6f * S, WithAlphaU32(acc, op), 18, 2.0f * S);
     ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 8.0f * S));
     return changed;
 }
 
-static bool DrawSegmentRow(const char* id, const char* label, int* val, const char* const* items,
-                           int count, float w, float S, const OverlayConfig& cfg) {
-    const bool dark = IsDarkStudioTheme(cfg.theme_id);
-    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 bg = WithAlphaU32(dark ? IM_COL32(30, 32, 43, 255) : IM_COL32(242, 243, 247, 255), 0.96f * op);
-    const ImU32 brd = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 28, 42, 255), 0.12f * op);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 244, 250, 255) : IM_COL32(24, 26, 34, 255), 0.96f * op);
-    const float h = 64.0f * S;
+static bool DrawActionPill(const char* id, const char* label, float w, float h, float S,
+                           ImU32 fill, ImU32 textCol, ImU32 brd, bool dark, float op,
+                           const TouchScrollState& sc) {
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
-    DrawStudioRect(d, p, q, 13.0f * S, bg, brd, 1.0f, dark, op, false);
-    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 7.0f * S), 13.5f * S, ink, label, true);
-    bool changed = false;
-    const float pad = 10.0f * S, gap = 6.0f * S;
-    const float bw = (w - pad * 2.0f - gap * static_cast<float>(count - 1)) / static_cast<float>(std::max(1, count));
-    const float bh = 26.0f * S, by = p.y + 30.0f * S;
-    for (int i = 0; i < count; ++i) {
-        const ImVec2 b0(p.x + pad + static_cast<float>(i) * (bw + gap), by), b1(b0.x + bw, b0.y + bh);
-        char bid[48]; std::snprintf(bid, sizeof(bid), "%s_%d", id, i);
-        ImGui::SetCursorScreenPos(b0);
-        ImGui::InvisibleButton(bid, ImVec2(bw, bh));
-        if (IsScrollSafeTap()) { *val = i; changed = true; }
-        const bool sel = (*val == i);
-        d->AddRectFilled(b0, b1, sel ? WithAlphaU32(acc, op) : WithAlphaU32(dark ? IM_COL32(42, 46, 62, 255) : IM_COL32(226, 229, 238, 255), op), bh * 0.5f);
-        const ImVec2 ts = CalcFontSz(items[i], 12.6f * S, sel);
-        DrawUiText(d, ImVec2(b0.x + (bw - ts.x) * 0.5f, b0.y + (bh - ts.y) * 0.5f), 12.6f * S,
-                   sel ? WithAlphaU32(IM_COL32(255, 255, 255, 255), op) : ink, items[i], sel);
-    }
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 8.0f * S));
-    return changed;
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool tap = IsScrollSafeTap(sc);
+    DrawStudioRect(d, p, q, 11.0f * S, fill, brd, 1.0f, dark, op, false);
+    const float px = 13.0f * S;
+    const ImVec2 ts = CalcFontSz(label, px, true);
+    DrawUiText(d, ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), px, textCol, label, true);
+    return tap;
 }
 
-static void DrawNavIcon(ImDrawList* d, int idx, ImVec2 c, float r, ImU32 col, float th) {
-    switch (idx) {
-        case 0: // Home
-            d->AddLine(ImVec2(c.x - r, c.y - r * 0.1f), ImVec2(c.x, c.y - r * 0.95f), col, th);
-            d->AddLine(ImVec2(c.x, c.y - r * 0.95f), ImVec2(c.x + r, c.y - r * 0.1f), col, th);
-            d->AddRect(ImVec2(c.x - r * 0.65f, c.y - r * 0.15f), ImVec2(c.x + r * 0.65f, c.y + r * 0.85f), col, 1.5f, 0, th);
-            break;
-        case 1: // Players (Eye)
-            d->AddCircle(c, r * 0.36f, col, 14, th);
-            d->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x, c.y - r * 0.68f), col, th);
-            d->AddLine(ImVec2(c.x, c.y - r * 0.68f), ImVec2(c.x + r, c.y), col, th);
-            d->AddLine(ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r * 0.68f), col, th);
-            d->AddLine(ImVec2(c.x, c.y + r * 0.68f), ImVec2(c.x - r, c.y), col, th);
-            break;
-        case 2: // Loot (Crate)
-            d->AddRect(ImVec2(c.x - r * 0.78f, c.y - r * 0.68f), ImVec2(c.x + r * 0.78f, c.y + r * 0.68f), col, 2.0f, 0, th);
-            d->AddLine(ImVec2(c.x - r * 0.78f, c.y - r * 0.15f), ImVec2(c.x + r * 0.78f, c.y - r * 0.15f), col, th);
-            d->AddCircleFilled(ImVec2(c.x, c.y + r * 0.15f), r * 0.18f, col, 10);
-            break;
-        case 3: // Radar
-            d->AddCircle(c, r * 0.92f, col, 18, th);
-            d->AddCircle(c, r * 0.45f, col, 14, th * 0.85f);
-            d->AddLine(c, ImVec2(c.x + r * 0.68f, c.y - r * 0.62f), col, th);
-            break;
-        default: // Settings
-            d->AddCircle(c, r * 0.52f, col, 14, th);
-            for (int k = 0; k < 6; ++k) {
-                const float a = static_cast<float>(k) * (kPi / 3.0f);
-                d->AddLine(ImVec2(c.x + std::cos(a) * r * 0.55f, c.y + std::sin(a) * r * 0.55f),
-                           ImVec2(c.x + std::cos(a) * r * 0.95f, c.y + std::sin(a) * r * 0.95f), col, th);
-            }
-            break;
+static void DrawCardHeader(ImDrawList* d, ImVec2 p, float S, ImU32 ink, ImU32 mut,
+                           const char* leftTitle, const char* rightTitle, const char* sub) {
+    const float tpx = 16.0f * S, spx = 11.8f * S;
+    const ImVec2 lsz = CalcFontSz(leftTitle, tpx, true);
+    DrawUiText(d, p, tpx, ink, leftTitle, true);
+    if (rightTitle && rightTitle[0] != '\0') {
+        const float dx = p.x + lsz.x + 8.0f * S;
+        d->AddCircleFilled(ImVec2(dx, p.y + lsz.y * 0.52f), 2.2f * S, mut, 8);
+        DrawUiText(d, ImVec2(dx + 8.0f * S, p.y), tpx, ink, rightTitle, true);
+    }
+    if (sub && sub[0] != '\0') {
+        DrawUiText(d, ImVec2(p.x, p.y + 22.0f * S), spx, mut, sub, false);
     }
 }
 
@@ -4620,13 +4872,17 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
     static ImVec2 s_pos(-1.0f, -1.0f);
     static ImVec2 s_sz(0.0f, 0.0f);
-    if (s_sz.x <= 0.0f) s_sz = ImVec2(std::min(750.0f * S, sw - 28.0f), std::min(480.0f * S, sh - 28.0f));
-    const float minW = std::min(540.0f * S, sw - 12.0f), minH = std::min(360.0f * S, sh - 12.0f);
-    s_sz.x = std::clamp(s_sz.x, minW, std::max(minW, sw - 12.0f));
-    s_sz.y = std::clamp(s_sz.y, minH, std::max(minH, sh - 12.0f));
-    if (s_pos.x < 0.0f) s_pos = ImVec2(std::floor((sw - s_sz.x) * 0.5f), std::floor((sh - s_sz.y) * 0.5f));
-    s_pos.x = std::clamp(s_pos.x, 6.0f, std::max(6.0f, sw - s_sz.x - 6.0f));
-    s_pos.y = std::clamp(s_pos.y, 6.0f, std::max(6.0f, sh - s_sz.y - 6.0f));
+    if (s_sz.x <= 0.0f) {
+        s_sz = ImVec2(std::min(880.0f * S, sw - 36.0f), std::min(500.0f * S, sh - 108.0f));
+    }
+    const float minW = std::min(620.0f * S, sw - 16.0f), minH = std::min(360.0f * S, sh - 80.0f);
+    s_sz.x = std::clamp(s_sz.x, minW, std::max(minW, sw - 16.0f));
+    s_sz.y = std::clamp(s_sz.y, minH, std::max(minH, sh - 80.0f));
+    if (s_pos.x < 0.0f) {
+        s_pos = ImVec2(std::floor((sw - s_sz.x) * 0.5f), std::floor(std::max(74.0f * S, (sh - s_sz.y) * 0.5f + 16.0f * S)));
+    }
+    s_pos.x = std::clamp(s_pos.x, 8.0f, std::max(8.0f, sw - s_sz.x - 8.0f));
+    s_pos.y = std::clamp(s_pos.y, 8.0f, std::max(8.0f, sh - s_sz.y - 8.0f));
 
     const ImVec2 pos = s_pos, size = s_sz, end(pos.x + size.x, pos.y + size.y);
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
@@ -4640,297 +4896,378 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         ImDrawList* d = ImGui::GetWindowDrawList();
         const bool dark = IsDarkStudioTheme(cfg.theme_id);
         const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-        const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-        const ImU32 winBg  = WithAlphaU32(dark ? IM_COL32(19, 21, 29, 255) : IM_COL32(252, 253, 255, 255), 0.97f * op);
-        const ImU32 border = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 28, 42, 255), 0.14f * op);
-        const ImU32 ink    = WithAlphaU32(dark ? IM_COL32(242, 244, 250, 255) : IM_COL32(24, 26, 34, 255), 0.96f * op);
-        const ImU32 muted  = WithAlphaU32(dark ? IM_COL32(158, 164, 184, 255) : IM_COL32(102, 108, 124, 255), 0.88f * op);
-        const ImU32 cardBg = WithAlphaU32(dark ? IM_COL32(30, 32, 43, 255) : IM_COL32(242, 243, 247, 255), 0.96f * op);
-        const ImU32 mintBg = WithAlphaU32(IM_COL32(174, 244, 194, 255), op);
+        const ImU32 acc     = ThemeAccentCol(cfg.theme_id);
+        const ImU32 shellBg = WithAlphaU32(dark ? IM_COL32(20, 22, 31, 255) : IM_COL32(240, 243, 250, 255), 0.97f * op);
+        const ImU32 cardBg  = WithAlphaU32(dark ? IM_COL32(28, 31, 43, 255) : IM_COL32(255, 255, 255, 255), 0.99f * op);
+        const ImU32 trackBg = WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(228, 233, 244, 255), 0.98f * op);
+        const ImU32 border  = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(30, 44, 76, 255), (dark ? 0.12f : 0.09f) * op);
+        const ImU32 ink     = WithAlphaU32(dark ? IM_COL32(244, 246, 252, 255) : IM_COL32(24, 29, 42, 255), 0.98f * op);
+        const ImU32 muted   = WithAlphaU32(dark ? IM_COL32(150, 158, 180, 255) : IM_COL32(118, 126, 144, 255), 0.92f * op);
+        const ImU32 mintBg  = WithAlphaU32(IM_COL32(168, 240, 192, 255), op);
 
-        DrawStudioRect(d, pos, end, 24.0f * S, winBg, border, 1.25f, dark, op, true);
-        const float topY = pos.y + 13.0f * S, topH = 36.0f * S, topMid = topY + topH * 0.5f;
+        // Main outer frosted rounded shell
+        DrawStudioRect(d, pos, end, 22.0f * S, shellBg, border, 1.25f, dark, op, true);
 
-        // Top-Left 100% Read-Only Badge
-        {
-            const char* lbl = "READ-ONLY SAFE";
-            const ImVec2 msz = CalcFontSz(lbl, 12.2f * S, true);
-            const ImVec2 p0(pos.x + 18.0f * S, topY), p1(p0.x + msz.x + 30.0f * S, topY + topH);
-            DrawStudioRect(d, p0, p1, topH * 0.5f, cardBg, border, 1.0f, dark, op, false);
-            d->AddCircleFilled(ImVec2(p0.x + 13.0f * S, topMid), 3.8f * S, WithAlphaU32(IM_COL32(74, 214, 136, 255), op), 14);
-            DrawUiText(d, ImVec2(p0.x + 22.0f * S, p0.y + (topH - msz.y) * 0.5f), 12.2f * S, ink, lbl, true);
+        // =================================================================
+        // 1. TOP BAR: Centered Pill Tabs + Drag Handle + Brand / Toast
+        // =================================================================
+        const float topBarH = 56.0f * S;
+        const float topMidY = pos.y + topBarH * 0.5f;
+
+        // Subtle header drag handle (full top bar background behind tabs)
+        ImGui::SetCursorScreenPos(ImVec2(pos.x + 12.0f * S, pos.y + 4.0f * S));
+        ImGui::InvisibleButton("##ab_hdr_drag", ImVec2(size.x - 24.0f * S, topBarH - 8.0f * S));
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f * S)) {
+            s_pos.x += ImGui::GetIO().MouseDelta.x;
+            s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        // Center Drag Handle
+        // Left: Live Toast OR Read-Only badge
         {
-            const float dw = 180.0f * S;
-            ImGui::SetCursorScreenPos(ImVec2(pos.x + (size.x - dw) * 0.5f, pos.y + 4.0f * S));
-            ImGui::InvisibleButton("##ab_win_drag", ImVec2(dw, topH + 10.0f * S));
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 3.0f * S)) {
-                s_pos.x += ImGui::GetIO().MouseDelta.x;
-                s_pos.y += ImGui::GetIO().MouseDelta.y;
+            std::string toast_now;
+            {
+                std::lock_guard<std::mutex> lk(g_eng.toast_mtx);
+                if (!g_eng.toast_msg.empty() && std::chrono::steady_clock::now() < g_eng.toast_until) {
+                    toast_now = g_eng.toast_msg;
+                }
             }
-            const float cx = pos.x + size.x * 0.5f;
-            const ImVec2 l1 = CalcFontSz("LUV / AB", 13.0f * S, true);
-            const ImVec2 l2 = CalcFontSz("BYTE UE4", 12.0f * S, true);
-            DrawUiText(d, ImVec2(cx - l1.x * 0.5f, pos.y + 8.0f * S), 13.0f * S, ink, "LUV / AB", true);
-            DrawUiText(d, ImVec2(cx - l2.x * 0.5f, pos.y + 23.0f * S), 12.0f * S, WithAlphaU32(acc, op), "BYTE UE4", true);
-        }
-
-        // Right Header Controls (Close / Save / Shot)
-        {
-            float rx = end.x - 16.0f * S;
-            const float clsD = 32.0f * S;
-            const ImVec2 clsP(rx - clsD, topMid - clsD * 0.5f);
-            ImGui::SetCursorScreenPos(clsP);
-            if (ImGui::InvisibleButton("##ab_cls", ImVec2(clsD, clsD))) cfg.menu_open = false;
-            const ImVec2 clsC(clsP.x + clsD * 0.5f, topMid);
-            d->AddCircleFilled(clsC, clsD * 0.5f, cardBg, 20);
-            d->AddCircle(clsC, clsD * 0.5f, border, 20, 1.1f);
-            d->AddLine(ImVec2(clsC.x - 4.5f * S, clsC.y - 4.5f * S), ImVec2(clsC.x + 4.5f * S, clsC.y + 4.5f * S), ink, 1.6f * S);
-            d->AddLine(ImVec2(clsC.x + 4.5f * S, clsC.y - 4.5f * S), ImVec2(clsC.x - 4.5f * S, clsC.y + 4.5f * S), ink, 1.6f * S);
-
-            rx = clsP.x - 8.0f * S;
-            const ImVec2 svSz = CalcFontSz("# Save", 12.2f * S, true);
-            const float svW = svSz.x + 22.0f * S;
-            const ImVec2 sv0(rx - svW, topY), sv1(rx, topY + topH);
-            ImGui::SetCursorScreenPos(sv0);
-            if (ImGui::InvisibleButton("##ab_save", ImVec2(svW, topH))) SaveConfigToFile(cfg);
-            d->AddRectFilled(sv0, sv1, mintBg, topH * 0.5f);
-            DrawUiText(d, ImVec2(sv0.x + (svW - svSz.x) * 0.5f, sv0.y + (topH - svSz.y) * 0.5f), 12.2f * S, IM_COL32(20, 34, 24, 255), "# Save", true);
-
-            rx = sv0.x - 8.0f * S;
-            const ImVec2 shSz = CalcFontSz("Shot", 12.2f * S, true);
-            const float shW = shSz.x + 22.0f * S;
-            const ImVec2 sh0(rx - shW, topY), sh1(rx, topY + topH);
-            ImGui::SetCursorScreenPos(sh0);
-            if (ImGui::InvisibleButton("##ab_shot", ImVec2(shW, topH))) TriggerRootScreenshot();
-            DrawStudioRect(d, sh0, sh1, topH * 0.5f, cardBg, border, 1.0f, dark, op, false);
-            DrawUiText(d, ImVec2(sh0.x + (shW - shSz.x) * 0.5f, sh0.y + (topH - shSz.y) * 0.5f), 12.2f * S, ink, "Shot", true);
-        }
-
-        // Left Nav Rail (5 pages)
-        const float railW = 54.0f * S, railX = pos.x + 14.0f * S;
-        const float bodyTopY = topY + topH + 14.0f * S, bodyBotY = end.y - 16.0f * S;
-        static const char* kNav[5] = { "Home", "Players", "Loot", "Radar", "Settings" };
-        const float btnD = 40.0f * S, btnGap = 10.0f * S;
-        for (int i = 0; i < 5; ++i) {
-            const ImVec2 np(railX + (railW - btnD) * 0.5f, bodyTopY + static_cast<float>(i) * (btnD + btnGap));
-            char nid[24]; std::snprintf(nid, sizeof(nid), "##ab_nav_%d", i);
-            ImGui::SetCursorScreenPos(np);
-            if (ImGui::InvisibleButton(nid, ImVec2(btnD, btnD))) cfg.active_page = i;
-            const bool cur = (cfg.active_page == i);
-            const ImVec2 nc(np.x + btnD * 0.5f, np.y + btnD * 0.5f);
-            if (cur) {
-                d->AddCircleFilled(nc, btnD * 0.5f, WithAlphaU32(acc, op), 24);
-                DrawNavIcon(d, i, nc, 9.0f * S, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 1.75f * S);
+            if (!toast_now.empty()) {
+                const ImVec2 tsz = CalcFontSz(toast_now.c_str(), 11.6f * S, true);
+                const float pw = std::min(190.0f * S, tsz.x + 18.0f * S), ph = 26.0f * S;
+                const ImVec2 p0(pos.x + 18.0f * S, topMidY - ph * 0.5f), p1(p0.x + pw, p0.y + ph);
+                d->AddRectFilled(p0, p1, mintBg, ph * 0.5f);
+                DrawUiText(d, ImVec2(p0.x + 9.0f * S, p0.y + (ph - tsz.y) * 0.5f), 11.6f * S, IM_COL32(18, 42, 26, 255), toast_now.c_str(), true);
             } else {
-                d->AddCircleFilled(nc, btnD * 0.5f, cardBg, 24);
-                d->AddCircle(nc, btnD * 0.5f, border, 24, 1.0f);
-                DrawNavIcon(d, i, nc, 8.6f * S, ink, 1.6f * S);
+                const char* roLbl = "100% RO";
+                const ImVec2 rsz = CalcFontSz(roLbl, 11.4f * S, true);
+                const float pw = rsz.x + 26.0f * S, ph = 26.0f * S;
+                const ImVec2 p0(pos.x + 18.0f * S, topMidY - ph * 0.5f), p1(p0.x + pw, p0.y + ph);
+                DrawStudioRect(d, p0, p1, ph * 0.5f, cardBg, border, 1.0f, dark, op, false);
+                d->AddCircleFilled(ImVec2(p0.x + 11.0f * S, topMidY), 3.4f * S, WithAlphaU32(IM_COL32(52, 211, 153, 255), op), 12);
+                DrawUiText(d, ImVec2(p0.x + 19.0f * S, p0.y + (ph - rsz.y) * 0.5f), 11.4f * S, ink, roLbl, true);
             }
         }
 
-        const float cx = railX + railW + 14.0f * S;
-        const float cw = std::max(260.0f * S, (end.x - 18.0f * S) - cx);
-        const float ch = std::max(160.0f * S, bodyBotY - bodyTopY);
-        const float hdrH = 30.0f * S;
-        DrawUiText(d, ImVec2(cx, bodyTopY + 3.0f * S), 18.0f * S, ink, kNav[std::clamp(cfg.active_page, 0, 4)], true);
-
+        // Center: 5-Tab Horizontal Segmented Nav Bar (Home | Visuals | Loot | Radar | Settings)
+        static const char* kTabs[5] = { "Home", "Visuals", "Loot", "Radar", "Settings" };
         {
-            std::lock_guard<std::mutex> lk(g_eng.toast_mtx);
-            if (!g_eng.toast_msg.empty() && std::chrono::steady_clock::now() < g_eng.toast_until) {
-                const ImVec2 ts = CalcFontSz(g_eng.toast_msg.c_str(), 12.5f * S, true);
-                const ImVec2 tp0(cx + cw - ts.x - 20.0f * S, bodyTopY + 1.0f * S);
-                const ImVec2 tp1(cx + cw, bodyTopY + 25.0f * S);
-                d->AddRectFilled(tp0, tp1, mintBg, 12.0f * S);
-                DrawUiText(d, ImVec2(tp0.x + 10.0f * S, tp0.y + (24.0f * S - ts.y) * 0.5f), 12.5f * S,
-                           IM_COL32(20, 34, 24, 255), g_eng.toast_msg.c_str(), true);
+            const float navH = 38.0f * S, tabPad = 4.0f * S;
+            const float navW = std::min(430.0f * S, size.x - 240.0f * S);
+            const ImVec2 n0(pos.x + (size.x - navW) * 0.5f, topMidY - navH * 0.5f);
+            const ImVec2 n1(n0.x + navW, n0.y + navH);
+            DrawStudioRect(d, n0, n1, 13.0f * S, trackBg, border, 1.0f, dark, op, false);
+
+            const float tw = (navW - tabPad * 2.0f) / 5.0f;
+            const float th = navH - tabPad * 2.0f;
+            for (int i = 0; i < 5; ++i) {
+                const ImVec2 b0(n0.x + tabPad + static_cast<float>(i) * tw, n0.y + tabPad);
+                const ImVec2 b1(b0.x + tw, b0.y + th);
+                char tid[24]; std::snprintf(tid, sizeof(tid), "##ab_tab_%d", i);
+                ImGui::SetCursorScreenPos(b0);
+                if (ImGui::InvisibleButton(tid, ImVec2(tw, th))) cfg.active_page = i;
+                const bool sel = (cfg.active_page == i);
+                if (sel) {
+                    DrawStudioRect(d, b0, b1, 10.0f * S, cardBg, WithAlphaU32(acc, 0.22f * op), 1.0f, dark, op, true);
+                }
+                const float tpx = 13.2f * S;
+                const ImVec2 tsz = CalcFontSz(kTabs[i], tpx, sel);
+                DrawUiText(d, ImVec2(b0.x + (tw - tsz.x) * 0.5f, b0.y + (th - tsz.y) * 0.5f), tpx,
+                           sel ? WithAlphaU32(acc, op) : muted, kTabs[i], sel);
             }
         }
 
-        const ImVec2 panePos(cx, bodyTopY + hdrH + 6.0f * S);
-        const ImVec2 paneSz(cw, std::max(120.0f * S, ch - hdrH - 6.0f * S));
-        ImGui::SetCursorScreenPos(panePos);
-        ImGui::BeginChild("##ab_scroll", paneSz, false, ImGuiWindowFlags_NoBackground);
+        // Right: Brand Signature ("BYTE UE4 · v3.0")
         {
-            UpdateSmoothTouchScroll(panePos, paneSz, S, cfg.active_page);
-            const float availW = std::max(200.0f * S, ImGui::GetContentRegionAvail().x - 10.0f * S);
-            const float colGap = 10.0f * S, halfW = (availW - colGap) * 0.5f;
-            auto two_col = [&](const char* i1, const char* l1, const char* s1, bool* v1,
-                               const char* i2, const char* l2, const char* s2, bool* v2) {
+            const char* brand = "BYTE UE4 · v3.0";
+            const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
+            DrawUiText(d, ImVec2(end.x - bsz.x - 20.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
+        }
+
+        // =================================================================
+        // 2. TWO-COLUMN SPLIT BODY (50% Left Card | 50% Right Card)
+        // =================================================================
+        const float outerPad = 16.0f * S;
+        const float colGap = 14.0f * S;
+        const float footerH = 34.0f * S;
+        const float bodyY0 = pos.y + topBarH + 4.0f * S;
+        const float bodyY1 = end.y - footerH;
+        const float bodyH = std::max(160.0f * S, bodyY1 - bodyY0);
+        const float colW = (size.x - outerPad * 2.0f - colGap) * 0.5f;
+
+        const ImVec2 leftBox0(pos.x + outerPad, bodyY0);
+        const ImVec2 leftBox1(leftBox0.x + colW, bodyY1);
+        const ImVec2 rightBox0(leftBox1.x + colGap, bodyY0);
+        const ImVec2 rightBox1(rightBox0.x + colW, bodyY1);
+
+        DrawStudioRect(d, leftBox0, leftBox1, 18.0f * S, cardBg, border, 1.0f, dark, op, true);
+        DrawStudioRect(d, rightBox0, rightBox1, 18.0f * S, cardBg, border, 1.0f, dark, op, true);
+
+        const float cardPad = 16.0f * S;
+        const ImVec2 lPanePos(leftBox0.x + cardPad, leftBox0.y + cardPad);
+        const ImVec2 lPaneSz(std::max(160.0f * S, colW - cardPad * 2.0f), std::max(120.0f * S, bodyH - cardPad * 2.0f));
+        const ImVec2 rPanePos(rightBox0.x + cardPad, rightBox0.y + cardPad);
+        const ImVec2 rPaneSz(std::max(160.0f * S, colW - cardPad * 2.0f), std::max(120.0f * S, bodyH - cardPad * 2.0f));
+
+        // -----------------------------------------------------------------
+        // LEFT COLUMN CHILD (Clean Divider Toggle Rows)
+        // -----------------------------------------------------------------
+        ImGui::SetCursorScreenPos(lPanePos);
+        ImGui::BeginChild("##ab_left_pane", lPaneSz, false, ImGuiWindowFlags_NoBackground);
+        {
+            UpdateSmoothTouchScroll(g_eng.scroll_l, lPanePos, lPaneSz, S, cfg.active_page);
+            ImDrawList* ld = ImGui::GetWindowDrawList();
+            const float lw = std::max(140.0f * S, ImGui::GetContentRegionAvail().x - 4.0f * S);
+            const ImVec2 lp0 = ImGui::GetCursorScreenPos();
+
+            if (cfg.active_page == 0) {
+                DrawCardHeader(ld, lp0, S, ink, muted, "Home", "Quick Control", "Master switches for instant raid setup");
+                ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
+                DrawFlatToggleRow("##h_esp", "Player / AI ESP", "Skeleton, box & info", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##h_cnt", "Containers / Safes", "Crates, safes & PCs", &cfg.loot_containers, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##h_itm", "Ground & Desk Loot", "Real floor items", &cfg.loot_items, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##h_rad", "2D Mini Radar", "Draggable UE4 map", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##h_tw",  "Threat Warning", "Close / behind alert", &cfg.esp_threat_warn, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##h_cntp","Top Counter Pill", "Hostiles & Loot HUD", &cfg.esp_count, lw, S, cfg, g_eng.scroll_l, false);
+            } else if (cfg.active_page == 1) {
+                DrawCardHeader(ld, lp0, S, ink, muted, "Visuals", "Features", "Spatial targets & visual perception rendering");
+                ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
+                DrawFlatToggleRow("##v_en", "Master ESP", "Enable player rendering", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_bx", "Player Box", "Corner / Full / 3D Box", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_sk", "Skeleton", "UE4 Bone ESP", &cfg.esp_skeleton, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_ln", "Snaplines", "Target guide lines", &cfg.esp_line, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_nm", "Player Info", "Top Role & Name", &cfg.esp_name, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_ds", "Distance", "Meters (m)", &cfg.esp_distance, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_fb", "Filled Box", "Soft translucent tint", &cfg.esp_filled_box, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_ha", "Hide Scavs", "PMCs & Boss only", &cfg.esp_hide_ai, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_an", "Bot PMC Names", "Show AI PMC tags", &cfg.esp_show_ai_names, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_al", "Offscreen Arrows", "6 closest threats", &cfg.esp_alert, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_tw", "Threat Warning", "Close / behind banner", &cfg.esp_threat_warn, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_ct", "Top Counter Pill", "Hostiles & Loot HUD", &cfg.esp_count, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_fv", "Crosshair FOV", "Center aim reticle", &cfg.crosshair_fov, lw, S, cfg, g_eng.scroll_l, false);
+            } else if (cfg.active_page == 2) {
+                DrawCardHeader(ld, lp0, S, ink, muted, "Loot", "Master & Rarity", "Filter real containers and loose floor gear");
+                ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
+                DrawFlatToggleRow("##l_ct", "Containers / Safes", "Crates, PCs & safes", &cfg.loot_containers, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##l_it", "Ground & Desk Loot", "Real loose items", &cfg.loot_items, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##l_cp", "Corpses / Boxes", "Lootable bodies", &cfg.loot_corpses, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##l_th", "Grenade / Smoke", "Red danger alert", &cfg.loot_throwables, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##lr_g", "Red / Gold Tier", "Safes, Keys, High", &cfg.loot_rarity_gold, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##lr_p", "Purple Tier", "Cases, PCs, Rare", &cfg.loot_rarity_purple, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##lr_b", "Blue Tier", "Bags, Tools, Corpses", &cfg.loot_rarity_blue, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##lr_w", "White / Food", "Bolts, Tape, Canned", &cfg.loot_rarity_white, lw, S, cfg, g_eng.scroll_l, false);
+            } else if (cfg.active_page == 3) {
+                DrawCardHeader(ld, lp0, S, ink, muted, "Radar", "2D Minimap", "Real-time UE4 XY tactical radar");
+                ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
+                DrawFlatToggleRow("##r_en", "Circular 2D Radar", "Draggable anywhere", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##r_rt", "Rotate With View", "UE4 Yaw + FOV cone", &cfg.radar_rotate, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##r_lt", "Plot Loot Blips", "Rarity-colored dots", &cfg.radar_show_loot, lw, S, cfg, g_eng.scroll_l, false);
+            } else {
+                DrawCardHeader(ld, lp0, S, ink, muted, "Settings", "Display & Touch", "Appearance, safety & screen calibration");
+                ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
+                DrawFlatToggleRow("##s_sp", "Streamproof", "Hide from screencap", &cfg.streamproof, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##s_td", "Touch Debug Dot", "Show live tap point", &cfg.show_touch_dot, lw, S, cfg, g_eng.scroll_l);
+                if (DrawFlatToggleRow("##s_st", "Stretch Screen", "wm size (auto-resets)", &cfg.stretch_enabled, lw, S, cfg, g_eng.scroll_l, false)) {
+                    ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
+                }
+                ImGui::Dummy(ImVec2(1.0f, 8.0f * S));
+                DrawGlassSlider("##s_op", "Menu Opacity", &cfg.ui_alpha, 0.60f, 1.0f, "%.2f", lw, S, cfg, g_eng.scroll_l);
+                static const char* kSp[3] = { "16:10 Wide", "4:3 Stretch", "iPad 4:3" };
+                if (DrawPillSegmentedBar("##s_sp2", &cfg.stretch_preset, kSp, 3, lw, S, cfg, g_eng.scroll_l)) {
+                    if (cfg.stretch_enabled) ApplyStretchScreenState(true, cfg.stretch_preset);
+                }
+                static const char* kRot[5] = { "Auto", "0°", "90°", "180°", "270°" };
+                int ridx = cfg.touch_rot_override + 1;
+                if (DrawPillSegmentedBar("##s_rt", &ridx, kRot, 5, lw, S, cfg, g_eng.scroll_l)) {
+                    cfg.touch_rot_override = ridx - 1;
+                }
+            }
+            ImGui::Dummy(ImVec2(1.0f, 8.0f * S));
+        }
+        ImGui::EndChild();
+
+        // -----------------------------------------------------------------
+        // RIGHT COLUMN CHILD (Segmented Selectors + ESP Details + Tuning)
+        // -----------------------------------------------------------------
+        ImGui::SetCursorScreenPos(rPanePos);
+        ImGui::BeginChild("##ab_right_pane", rPaneSz, false, ImGuiWindowFlags_NoBackground);
+        {
+            UpdateSmoothTouchScroll(g_eng.scroll_r, rPanePos, rPaneSz, S, cfg.active_page);
+            ImDrawList* rd = ImGui::GetWindowDrawList();
+            const float rw = std::max(140.0f * S, ImGui::GetContentRegionAvail().x - 4.0f * S);
+            const float chipGap = 8.0f * S;
+            const float chipW = (rw - chipGap) * 0.5f;
+
+            auto draw_details_header = [&](const char* heading, int active_cnt) {
+                const ImVec2 hp = ImGui::GetCursorScreenPos();
+                DrawUiText(rd, ImVec2(hp.x, hp.y + 3.0f * S), 14.0f * S, ink, heading, true);
+                char abuf[24]; std::snprintf(abuf, sizeof(abuf), "%d Active", active_cnt);
+                const ImVec2 asz = CalcFontSz(abuf, 11.4f * S, true);
+                const float bw = asz.x + 16.0f * S, bh = 22.0f * S;
+                const ImVec2 b0(hp.x + rw - bw, hp.y), b1(b0.x + bw, b0.y + bh);
+                rd->AddRectFilled(b0, b1, WithAlphaU32(acc, (dark ? 0.24f : 0.14f) * op), bh * 0.5f);
+                DrawUiText(rd, ImVec2(b0.x + 8.0f * S, b0.y + (bh - asz.y) * 0.5f), 11.4f * S, WithAlphaU32(acc, op), abuf, true);
+                ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y + 30.0f * S));
+            };
+
+            auto chip_row = [&](const char* i1, const char* l1, bool* v1,
+                                const char* i2, const char* l2, bool* v2) {
                 const ImVec2 r0 = ImGui::GetCursorScreenPos();
-                DrawToggleCard(i1, l1, s1, v1, halfW, S, cfg);
-                ImGui::SetCursorScreenPos(ImVec2(r0.x + halfW + colGap, r0.y));
-                DrawToggleCard(i2, l2, s2, v2, halfW, S, cfg);
-                ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + 64.0f * S));
+                DrawStatusChip(i1, l1, v1, chipW, S, cfg, g_eng.scroll_r);
+                if (i2 && v2) {
+                    ImGui::SetCursorScreenPos(ImVec2(r0.x + chipW + chipGap, r0.y));
+                    DrawStatusChip(i2, l2, v2, chipW, S, cfg, g_eng.scroll_r);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + 36.0f * S));
             };
 
             if (cfg.active_page == 0) {
-                const ImVec2 hp0 = ImGui::GetCursorScreenPos();
-                const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
-                ImDrawList* cd = ImGui::GetWindowDrawList();
-                DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.9", true);
-                char st1[128], st2[128];
-                std::snprintf(st1, sizeof(st1), "PID:%d | %s | Lvls:%d | Cam:%s",
-                              ws.pid, ws.map_name.c_str(), ws.level_count, ws.cam.valid ? "OK" : "WAIT");
-                std::snprintf(st2, sizeof(st2), "GW:%s | Skel:%s | PMC:%d Scav:%d Dead:%d | C:%d I:%d",
-                              ws.gw_diag.c_str(), ws.skel_diag.c_str(), ws.count_pmcs,
-                              ws.count_chars - ws.count_pmcs, ws.count_dead_filtered, ws.count_containers, ws.count_items);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 37.0f * S), 12.8f * S, WithAlphaU32(acc, op), st1, true);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 57.0f * S), 12.0f * S, muted, st2, false);
-                ImGui::SetCursorScreenPos(ImVec2(hp0.x, hp1.y + 10.0f * S));
+                const ImVec2 rp0 = ImGui::GetCursorScreenPos();
+                DrawCardHeader(rd, rp0, S, ink, muted, "Raid Telemetry", "Live", "Kernel read-only UE4 state & quick tools");
+                ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp0.y + 44.0f * S));
 
-                two_col("##hm_esp", "Player / AI ESP", "Master switch", &cfg.esp_enabled,
-                        "##hm_rad", "2D Mini Radar", "Draggable UE4 XY", &cfg.radar_enabled);
-                two_col("##hm_cnt", "Container / Safe", "Crates & corpses", &cfg.loot_containers,
-                        "##hm_itm", "Loose Gear / Loot", "Helmets, vests, items", &cfg.loot_items);
+                // Status telemetry box
+                const ImVec2 tp0 = ImGui::GetCursorScreenPos();
+                const float th = 84.0f * S;
+                DrawStudioRect(rd, tp0, ImVec2(tp0.x + rw, tp0.y + th), 13.0f * S,
+                               WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(246, 248, 252, 255), 0.96f * op),
+                               WithAlphaU32(acc, 0.35f * op), 1.0f, dark, op, false);
+                char l1[128], l2[128], l3[128];
+                std::snprintf(l1, sizeof(l1), "PID: %d  ·  %s  ·  Lvls: %d", ws.pid, ws.map_name.c_str(), ws.level_count);
+                std::snprintf(l2, sizeof(l2), "GW: %s  ·  Cam: %s  ·  Skel: %s",
+                              ws.gw_diag.c_str(), ws.cam.valid ? "OK" : "WAIT", ws.skel_diag.c_str());
+                std::snprintf(l3, sizeof(l3), "PMC: %d   Scav: %d   Dead: %d   Boxes: %d   Loot: %d",
+                              ws.count_pmcs, ws.count_chars - ws.count_pmcs, ws.count_dead_filtered,
+                              ws.count_containers, ws.count_items);
+                DrawUiText(rd, ImVec2(tp0.x + 12.0f * S, tp0.y + 10.0f * S), 13.0f * S, WithAlphaU32(acc, op), l1, true);
+                DrawUiText(rd, ImVec2(tp0.x + 12.0f * S, tp0.y + 34.0f * S), 12.0f * S, ink, l2, false);
+                DrawUiText(rd, ImVec2(tp0.x + 12.0f * S, tp0.y + 56.0f * S), 11.8f * S, muted, l3, false);
+                ImGui::SetCursorScreenPos(ImVec2(tp0.x, tp0.y + th + 12.0f * S));
 
-                const ImVec2 cr = ImGui::GetCursorScreenPos();
-                const float ch2 = 44.0f * S;
-                ImGui::SetCursorScreenPos(cr);
-                ImGui::InvisibleButton("##ab_hshot", ImVec2(halfW, ch2));
-                if (IsScrollSafeTap()) TriggerRootScreenshot();
-                DrawStudioRect(cd, cr, ImVec2(cr.x + halfW, cr.y + ch2), 13.0f * S, WithAlphaU32(acc, 0.90f * op), border, 1.0f, dark, op, false);
-                const ImVec2 stSz = CalcFontSz("Take Full Screenshot (PNG)", 13.0f * S, true);
-                DrawUiText(cd, ImVec2(cr.x + (halfW - stSz.x) * 0.5f, cr.y + (ch2 - stSz.y) * 0.5f), 13.0f * S, IM_COL32(255, 255, 255, 255), "Take Full Screenshot (PNG)", true);
-
-                const ImVec2 r0(cr.x + halfW + colGap, cr.y);
-                ImGui::SetCursorScreenPos(r0);
-                ImGui::InvisibleButton("##ab_hrec", ImVec2(halfW, ch2));
-                if (IsScrollSafeTap()) ToggleRootScreenRecord();
+                // Quick action pills (2x2 clean grid)
+                const float bh = 42.0f * S;
+                const ImVec2 a0 = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##h_shot", "Screenshot (PNG)", chipW, bh, S,
+                                   WithAlphaU32(acc, op), IM_COL32(255, 255, 255, 255), 0, dark, op, g_eng.scroll_r)) {
+                    TriggerRootScreenshot();
+                }
+                ImGui::SetCursorScreenPos(ImVec2(a0.x + chipW + chipGap, a0.y));
                 const bool isRec = (g_eng.record_pid.load() > 0);
-                DrawStudioRect(cd, r0, ImVec2(r0.x + halfW, r0.y + ch2), 13.0f * S,
-                               isRec ? WithAlphaU32(IM_COL32(226, 56, 72, 255), op) : cardBg, border, 1.1f, dark, op, false);
-                const char* rt = isRec ? "Stop Screen Record (MP4)" : "Start Full Screen Record";
-                const ImVec2 rtSz = CalcFontSz(rt, 13.0f * S, true);
-                DrawUiText(cd, ImVec2(r0.x + (halfW - rtSz.x) * 0.5f, r0.y + (ch2 - rtSz.y) * 0.5f), 13.0f * S,
-                           isRec ? IM_COL32(255, 255, 255, 255) : ink, rt, true);
-                ImGui::SetCursorScreenPos(ImVec2(cr.x, cr.y + ch2 + 14.0f * S));
+                if (DrawActionPill("##h_rec", isRec ? "Stop Record" : "Screen Record", chipW, bh, S,
+                                   isRec ? WithAlphaU32(IM_COL32(226, 56, 72, 255), op) : trackBg,
+                                   isRec ? IM_COL32(255, 255, 255, 255) : ink, border, dark, op, g_eng.scroll_r)) {
+                    ToggleRootScreenRecord();
+                }
+                ImGui::SetCursorScreenPos(ImVec2(a0.x, a0.y + bh + 10.0f * S));
+                const ImVec2 a1 = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##h_sav", "Save Config", chipW, bh, S,
+                                   mintBg, IM_COL32(18, 42, 26, 255), 0, dark, op, g_eng.scroll_r)) {
+                    SaveConfigToFile(cfg);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(a1.x + chipW + chipGap, a1.y));
+                if (DrawActionPill("##h_dbg", "Dump Raid Debug", chipW, bh, S,
+                                   trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.dump_debug_req.store(true);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(a1.x, a1.y + bh + 10.0f * S));
             } else if (cfg.active_page == 1) {
-                two_col("##p_en", "Enable Player ESP", "Master switch", &cfg.esp_enabled,
-                        "##p_sk", "3D Skeleton", "Auto UE4 bone map", &cfg.esp_skeleton);
-                two_col("##p_bx", "Corner Box", "Head-to-foot bounds", &cfg.esp_box,
-                        "##p_fl", "Filled Box", "Translucent tint", &cfg.esp_filled_box);
-                two_col("##p_ln", "Snaplines", "Guide lines", &cfg.esp_line,
-                        "##p_ct", "Top Counter Pill", "Hostiles & Loot", &cfg.esp_count);
-                two_col("##p_nm", "Role / PMC Name", "Red=PMC Cyan=Scav", &cfg.esp_name,
-                        "##p_ds", "Distance (m)", "UE4 cm -> meters", &cfg.esp_distance);
-                two_col("##p_an", "Show Bot PMC Names", "Scavs always show SCAV", &cfg.esp_show_ai_names,
-                        "##p_ha", "Hide Scav Guards", "Keep PMC/BotPMC/Boss", &cfg.esp_hide_ai);
-                two_col("##p_ar", "Off-Screen Darts", "6 closest threats", &cfg.esp_alert,
-                        "##p_tw", "Threat Warning", "Close/behind alert", &cfg.esp_threat_warn);
-                DrawToggleCard("##p_fv", "Crosshair / FOV", "Center reticle", &cfg.crosshair_fov, availW, S, cfg);
-                ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + 6.0f * S));
-                DrawSliderCard("##p_st", "Skeleton Thickness", &cfg.skel_thick, 1.0f, 3.5f, "%.1f px", availW, S, cfg);
-                static const char* kAsp[3] = { "Auto", "XFOV (Full)", "YFOV (16:9)" };
-                DrawSegmentRow("##p_asp", "W2S Aspect Ratio Mode", &cfg.w2s_aspect_mode, kAsp, 3, availW, S, cfg);
-                DrawSliderCard("##p_md", "Max Player Distance", &cfg.player_max_dist, 40.0f, 450.0f, "%.0f m", availW, S, cfg);
-                if (cfg.esp_threat_warn) DrawSliderCard("##p_td", "Threat Alert Distance", &cfg.threat_dist_m, 10.0f, 80.0f, "%.0f m", availW, S, cfg);
-                static const char* kAnc[3] = { "Top", "Center", "Bottom" };
-                DrawSegmentRow("##p_la", "Snapline Anchor", &cfg.esp_line_target, kAnc, 3, availW, S, cfg);
+                // Exact 192887.jpg Right Pane: Top Box Style Segmented Bar + ESP Details Status Grid + Tuning!
+                static const char* kBoxStyles[3] = { "Corner", "Full Box", "3D Box" };
+                DrawPillSegmentedBar("##v_bstyle", &cfg.esp_box_style, kBoxStyles, 3, rw, S, cfg, g_eng.scroll_r);
+
+                const int actCnt = (cfg.esp_box ? 1 : 0) + (cfg.esp_skeleton ? 1 : 0) + (cfg.esp_line ? 1 : 0) +
+                                   (cfg.esp_name ? 1 : 0) + (cfg.esp_distance ? 1 : 0) + (cfg.esp_hide_ai ? 1 : 0) +
+                                   (cfg.loot_items ? 1 : 0) + (cfg.loot_containers ? 1 : 0) + (cfg.loot_corpses ? 1 : 0) +
+                                   (cfg.loot_throwables ? 1 : 0) + (cfg.esp_alert ? 1 : 0) + (cfg.esp_threat_warn ? 1 : 0);
+                draw_details_header("ESP Details", actCnt);
+                chip_row("##ed_bx", "Player Box",  &cfg.esp_box,         "##ed_sk", "Skeleton",    &cfg.esp_skeleton);
+                chip_row("##ed_ln", "Snaplines",   &cfg.esp_line,        "##ed_nm", "Player Info", &cfg.esp_name);
+                chip_row("##ed_ds", "Distance",    &cfg.esp_distance,    "##ed_ha", "Hide Scavs",  &cfg.esp_hide_ai);
+                chip_row("##ed_gl", "Ground Loot", &cfg.loot_items,      "##ed_lc", "Loot Crates", &cfg.loot_containers);
+                chip_row("##ed_cp", "Death Boxes", &cfg.loot_corpses,    "##ed_th", "Grenades",    &cfg.loot_throwables);
+                chip_row("##ed_al", "Offscreen",   &cfg.esp_alert,       "##ed_tw", "Threat Warn", &cfg.esp_threat_warn);
+
+                ImGui::Dummy(ImVec2(1.0f, 4.0f * S));
+                DrawGlassSlider("##v_md", "Max Player Distance", &cfg.player_max_dist, 40.0f, 450.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##v_st", "Skeleton Thickness",  &cfg.skel_thick, 1.0f, 3.5f, "%.1f px", rw, S, cfg, g_eng.scroll_r);
+                static const char* kAsp[3] = { "Auto", "XFOV", "YFOV 16:9" };
+                DrawPillSegmentedBar("##v_asp", &cfg.w2s_aspect_mode, kAsp, 3, rw, S, cfg, g_eng.scroll_r);
+                static const char* kAnc[3] = { "Line Top", "Center", "Bottom" };
+                DrawPillSegmentedBar("##v_anc", &cfg.esp_line_target, kAnc, 3, rw, S, cfg, g_eng.scroll_r);
+                if (cfg.esp_threat_warn) {
+                    DrawGlassSlider("##v_td", "Threat Alert Distance", &cfg.threat_dist_m, 10.0f, 80.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
+                }
                 if (cfg.crosshair_fov) {
                     static const char* kCr[3] = { "Circle", "Plus (+)", "Ekis (X)" };
-                    DrawSegmentRow("##p_cty", "Crosshair Shape", &cfg.crosshair_type, kCr, 3, availW, S, cfg);
-                    DrawSliderCard("##p_fr", "FOV Radius", &cfg.fov_radius, 40.0f, 400.0f, "%.0f px", availW, S, cfg);
+                    DrawPillSegmentedBar("##v_cr", &cfg.crosshair_type, kCr, 3, rw, S, cfg, g_eng.scroll_r);
+                    DrawGlassSlider("##v_fr", "FOV Radius", &cfg.fov_radius, 40.0f, 400.0f, "%.0f px", rw, S, cfg, g_eng.scroll_r);
                 }
-                ImGui::Dummy(ImVec2(1.0f, 12.0f * S));
             } else if (cfg.active_page == 2) {
-                two_col("##l_ct", "Containers / Safes", "Master box switch", &cfg.loot_containers,
-                        "##l_it", "Ground & Desk Loot", "Loose + DummyNet items", &cfg.loot_items);
-                two_col("##l_cp", "Corpses / DeathBox", "Lootable bodies", &cfg.loot_corpses,
-                        "##l_th", "Grenade / Smoke", "Red danger alert", &cfg.loot_throwables);
-                // Rarity Filter Section
-                {
-                    const ImVec2 sp = ImGui::GetCursorScreenPos();
-                    DrawUiText(ImGui::GetWindowDrawList(), ImVec2(sp.x + 2.0f * S, sp.y + 2.0f * S), 13.5f * S, WithAlphaU32(acc, op), "RARITY FILTER", true);
-                    ImGui::SetCursorScreenPos(ImVec2(sp.x, sp.y + 22.0f * S));
-                }
-                two_col("##lr_g", "Red / Gold Tier", "Safes, Keys, High Loot", &cfg.loot_rarity_gold,
-                        "##lr_p", "Purple Tier", "Cases, PCs, Rare Loot", &cfg.loot_rarity_purple);
-                two_col("##lr_b", "Blue Tier", "Bags, Tools, Corpses", &cfg.loot_rarity_blue,
-                        "##lr_w", "White / Food & Junk", "Canned food, tape, fuse", &cfg.loot_rarity_white);
-                // Container Category Picker ("What to Open")
-                {
-                    const ImVec2 sp = ImGui::GetCursorScreenPos();
-                    DrawUiText(ImGui::GetWindowDrawList(), ImVec2(sp.x + 2.0f * S, sp.y + 2.0f * S), 13.5f * S, WithAlphaU32(acc, op), "WHAT TO OPEN (CONTAINERS)", true);
-                    ImGui::SetCursorScreenPos(ImVec2(sp.x, sp.y + 22.0f * S));
-                }
-                two_col("##lc_sf", "Safes & Airdrops", "Safes, Contraband", &cfg.loot_cat_safes,
-                        "##lc_cr", "Weapon & Tac Boxes", "Weapon/Med/Grenade", &cfg.loot_cat_crates);
-                two_col("##lc_pc", "PC / Briefcase / Cash", "Office & Register loot", &cfg.loot_cat_pc_cash,
-                        "##lc_bg", "Bags / Jackets / Tools", "SportBag, Trunk, Drawer", &cfg.loot_cat_bags);
-                two_col("##l_ads", "Hide Loot in ADS", "Fade distant near aim", &cfg.loot_hide_ads,
-                        "##l_sp",  "Empty Spawn Spots", "Keep OFF (shows map slots)", &cfg.loot_show_spawn_spots);
-                DrawToggleCard("##l_rd", "Show Loot on Radar", "Rarity-colored blips", &cfg.radar_show_loot, availW, S, cfg);
-                ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + 6.0f * S));
-                DrawSliderCard("##l_md", "Max Loot ESP Distance", &cfg.loot_max_dist, 10.0f, 120.0f, "%.0f m", availW, S, cfg);
-                DrawSliderCard("##l_mc", "Max Loot Labels Shown", &cfg.loot_max_shown, 4.0f, 40.0f, "%.0f items", availW, S, cfg);
-                DrawSliderCard("##l_ts", "Loot Text Size", &cfg.loot_text_size, 11.0f, 20.0f, "%.0f px", availW, S, cfg);
-                ImGui::Dummy(ImVec2(1.0f, 12.0f * S));
-            } else if (cfg.active_page == 3) {
-                two_col("##r_en", "Circular 2D Radar", "Drag anywhere", &cfg.radar_enabled,
-                        "##r_rt", "Rotate With View", "UE4 Yaw + FOV cone", &cfg.radar_rotate);
-                DrawToggleCard("##r_lt", "Plot Containers & Loot", "Show loot dots on radar", &cfg.radar_show_loot, availW, S, cfg);
-                ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + 6.0f * S));
-                DrawSliderCard("##r_rg", "Radar Range", &cfg.radar_range, 40.0f, 350.0f, "%.0f m", availW, S, cfg);
-                DrawSliderCard("##r_sz", "Radar Diameter", &cfg.radar_size, 130.0f, 300.0f, "%.0f px", availW, S, cfg);
-                ImGui::Dummy(ImVec2(1.0f, 12.0f * S));
-            } else {
-                static const char* kTh[THEME_COUNT] = { "Dawn Violet", "Sky Blue", "Night Red", "Amber Gold", "Winter Cyan", "Emerald", "Light White", "Sakura Pink" };
-                const ImVec2 tp0 = ImGui::GetCursorScreenPos();
-                ImDrawList* cd = ImGui::GetWindowDrawList();
-                DrawUiText(cd, ImVec2(tp0.x + 2.0f * S, tp0.y), 14.0f * S, ink, "StudioUI Theme Palette", true);
-                const float chipW = (availW - 24.0f * S) * 0.25f, chipH = 34.0f * S;
-                for (int ti = 0; ti < THEME_COUNT; ++ti) {
-                    const ImVec2 b0(tp0.x + static_cast<float>(ti % 4) * (chipW + 8.0f * S),
-                                    tp0.y + 24.0f * S + static_cast<float>(ti / 4) * (chipH + 8.0f * S));
-                    const ImVec2 b1(b0.x + chipW, b0.y + chipH);
-                    char tid[24]; std::snprintf(tid, sizeof(tid), "##ab_th_%d", ti);
-                    ImGui::SetCursorScreenPos(b0);
-                    ImGui::InvisibleButton(tid, ImVec2(chipW, chipH));
-                    if (IsScrollSafeTap()) cfg.theme_id = ti;
-                    const ImU32 ta = ThemeAccentCol(ti);
-                    const bool sel = (cfg.theme_id == ti);
-                    DrawStudioRect(cd, b0, b1, 10.0f * S, sel ? WithAlphaU32(ta, op) : cardBg, sel ? WithAlphaU32(ta, op) : border, 1.2f, dark, op, false);
-                    cd->AddCircleFilled(ImVec2(b0.x + 12.0f * S, b0.y + chipH * 0.5f), 4.5f * S, sel ? IM_COL32(255, 255, 255, 255) : ta, 14);
-                    const ImVec2 ts = CalcFontSz(kTh[ti], 11.6f * S, sel);
-                    DrawUiText(cd, ImVec2(b0.x + 22.0f * S, b0.y + (chipH - ts.y) * 0.5f), 11.6f * S, sel ? IM_COL32(255, 255, 255, 255) : ink, kTh[ti], sel);
-                }
-                ImGui::SetCursorScreenPos(ImVec2(tp0.x, tp0.y + 24.0f * S + 2.0f * (chipH + 8.0f * S) + 4.0f * S));
-                DrawSliderCard("##s_op", "Menu Opacity", &cfg.ui_alpha, 0.55f, 1.0f, "%.2f", availW, S, cfg);
-                two_col("##s_sp", "Streamproof", "Hide from screencap", &cfg.streamproof,
-                        "##s_td", "Touch Dot", "Debug tap point", &cfg.show_touch_dot);
-                if (DrawToggleCard("##s_st", "Stretch Screen (wm size)", "Zero game writes, auto-resets", &cfg.stretch_enabled, availW, S, cfg)) {
-                    ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
-                }
-                ImGui::SetCursorScreenPos(ImVec2(tp0.x, ImGui::GetCursorScreenPos().y + 6.0f * S));
-                static const char* kSp[3] = { "16:10 Wide", "4:3 Stretched", "iPad 4:3" };
-                if (DrawSegmentRow("##s_sp2", "Stretch Aspect Preset", &cfg.stretch_preset, kSp, 3, availW, S, cfg)) {
-                    if (cfg.stretch_enabled) ApplyStretchScreenState(true, cfg.stretch_preset);
-                }
-                static const char* kRot[5] = { "Auto", "0 deg", "90 deg", "180 deg", "270 deg" };
-                int ridx = cfg.touch_rot_override + 1;
-                if (DrawSegmentRow("##s_rt", "Touch Rotation Override", &ridx, kRot, 5, availW, S, cfg)) cfg.touch_rot_override = ridx - 1;
+                const int lAct = (cfg.loot_cat_safes ? 1 : 0) + (cfg.loot_cat_crates ? 1 : 0) +
+                                 (cfg.loot_cat_pc_cash ? 1 : 0) + (cfg.loot_cat_bags ? 1 : 0) +
+                                 (cfg.loot_hide_ads ? 1 : 0) + (cfg.radar_show_loot ? 1 : 0) +
+                                 (cfg.loot_show_spawn_spots ? 1 : 0);
+                draw_details_header("What to Open", lAct);
+                chip_row("##lc_sf", "Safes & Drops", &cfg.loot_cat_safes,        "##lc_cr", "Weapon Boxes", &cfg.loot_cat_crates);
+                chip_row("##lc_pc", "PC / Cash",     &cfg.loot_cat_pc_cash,      "##lc_bg", "Bags & Tools", &cfg.loot_cat_bags);
+                chip_row("##lc_ad", "Hide in ADS",   &cfg.loot_hide_ads,         "##lc_rd", "Radar Loot",   &cfg.radar_show_loot);
+                chip_row("##lc_sp", "Empty Spots",   &cfg.loot_show_spawn_spots, nullptr,   nullptr,        nullptr);
 
-                {
-                    const ImVec2 dbgP = ImGui::GetCursorScreenPos();
-                    const float dbh = 40.0f * S;
-                    ImGui::SetCursorScreenPos(dbgP);
-                    ImGui::InvisibleButton("##s_dbg_dump", ImVec2(availW, dbh));
-                    if (IsScrollSafeTap()) g_eng.dump_debug_req.store(true);
-                    DrawStudioRect(cd, dbgP, ImVec2(dbgP.x + availW, dbgP.y + dbh), 12.0f * S, cardBg, WithAlphaU32(acc, 0.55f * op), 1.0f, dark, op, false);
-                    const char* dt = "Dump Live Raid Debug (/sdcard/Download/ab_live_debug.txt)";
-                    const ImVec2 dsz = CalcFontSz(dt, 12.4f * S, true);
-                    DrawUiText(cd, ImVec2(dbgP.x + (availW - dsz.x) * 0.5f, dbgP.y + (dbh - dsz.y) * 0.5f), 12.4f * S, ink, dt, true);
-                    ImGui::SetCursorScreenPos(ImVec2(dbgP.x, dbgP.y + dbh + 8.0f * S));
+                ImGui::Dummy(ImVec2(1.0f, 4.0f * S));
+                DrawGlassSlider("##l_md", "Max Loot Distance", &cfg.loot_max_dist, 10.0f, 120.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##l_mc", "Max Loot Labels",   &cfg.loot_max_shown, 4.0f, 40.0f, "%.0f items", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##l_ts", "Loot Text Size",    &cfg.loot_text_size, 11.0f, 20.0f, "%.0f px", rw, S, cfg, g_eng.scroll_r);
+            } else if (cfg.active_page == 3) {
+                const ImVec2 rp0 = ImGui::GetCursorScreenPos();
+                DrawCardHeader(rd, rp0, S, ink, muted, "Radar", "Sizing & Range", "Adjust radar coverage and diameter");
+                ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp0.y + 44.0f * S));
+                DrawGlassSlider("##r_rg", "Radar Range",    &cfg.radar_range, 40.0f, 350.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##r_sz", "Radar Diameter", &cfg.radar_size, 130.0f, 300.0f, "%.0f px", rw, S, cfg, g_eng.scroll_r);
+            } else {
+                const ImVec2 rp0 = ImGui::GetCursorScreenPos();
+                DrawCardHeader(rd, rp0, S, ink, muted, "Theme", "Palette & Actions", "Light Glass default or Dark Glass themes");
+                ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp0.y + 44.0f * S));
+
+                static const char* kTh[THEME_COUNT] = { "Dawn", "Sky", "Night", "Amber", "Cyan", "Emerald", "Light Glass", "Sakura" };
+                const float tGap = 6.0f * S, thW = (rw - tGap) * 0.5f, thH = 30.0f * S;
+                for (int ti = 0; ti < THEME_COUNT; ti += 2) {
+                    const ImVec2 r0 = ImGui::GetCursorScreenPos();
+                    for (int k = 0; k < 2 && (ti + k) < THEME_COUNT; ++k) {
+                        const int idx = ti + k;
+                        const ImVec2 b0(r0.x + static_cast<float>(k) * (thW + tGap), r0.y);
+                        const ImVec2 b1(b0.x + thW, b0.y + thH);
+                        char tid[24]; std::snprintf(tid, sizeof(tid), "##s_th_%d", idx);
+                        ImGui::SetCursorScreenPos(b0);
+                        ImGui::InvisibleButton(tid, ImVec2(thW, thH));
+                        if (IsScrollSafeTap(g_eng.scroll_r)) cfg.theme_id = idx;
+                        const bool sel = (cfg.theme_id == idx);
+                        const ImU32 ta = ThemeAccentCol(idx);
+                        DrawStudioRect(rd, b0, b1, 9.0f * S, sel ? WithAlphaU32(ta, op) : trackBg,
+                                       sel ? WithAlphaU32(ta, op) : border, 1.0f, dark, op, false);
+                        rd->AddCircleFilled(ImVec2(b0.x + 12.0f * S, b0.y + thH * 0.5f), 4.0f * S,
+                                            sel ? IM_COL32(255, 255, 255, 255) : ta, 14);
+                        const ImVec2 tsz = CalcFontSz(kTh[idx], 11.8f * S, sel);
+                        DrawUiText(rd, ImVec2(b0.x + 22.0f * S, b0.y + (thH - tsz.y) * 0.5f), 11.8f * S,
+                                   sel ? IM_COL32(255, 255, 255, 255) : ink, kTh[idx], sel);
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + thH + 6.0f * S));
                 }
-                const ImVec2 ar = ImGui::GetCursorScreenPos();
-                const float eh = 44.0f * S;
-                ImGui::SetCursorScreenPos(ar);
-                ImGui::InvisibleButton("##s_rst", ImVec2(halfW, eh));
-                if (IsScrollSafeTap()) {
+
+                ImGui::Dummy(ImVec2(1.0f, 6.0f * S));
+                const float ah = 38.0f * S;
+                const ImVec2 b0 = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##s_sav", "Save Config", chipW, ah, S,
+                                   mintBg, IM_COL32(18, 42, 26, 255), 0, dark, op, g_eng.scroll_r)) {
+                    SaveConfigToFile(cfg);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(b0.x + chipW + chipGap, b0.y));
+                if (DrawActionPill("##s_dbg", "Dump Raid Debug", chipW, ah, S,
+                                   trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.dump_debug_req.store(true);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(b0.x, b0.y + ah + 8.0f * S));
+                const ImVec2 b1 = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##s_rst", "Turn All OFF", chipW, ah, S,
+                                   trackBg, ink, border, dark, op, g_eng.scroll_r)) {
                     const int kt = cfg.theme_id, kr = cfg.touch_rot_override;
                     const float ka = cfg.ui_alpha;
                     cfg = OverlayConfig{};
@@ -4939,21 +5276,66 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     ApplyStretchScreenState(false, 0);
                     SetToast("All features OFF");
                 }
-                DrawStudioRect(cd, ar, ImVec2(ar.x + halfW, ar.y + eh), 12.0f * S, cardBg, border, 1.0f, dark, op, false);
-                const ImVec2 rsz = CalcFontSz("Turn All Features OFF", 13.2f * S, true);
-                DrawUiText(cd, ImVec2(ar.x + (halfW - rsz.x) * 0.5f, ar.y + (eh - rsz.y) * 0.5f), 13.2f * S, ink, "Turn All Features OFF", true);
-
-                const ImVec2 ex0(ar.x + halfW + colGap, ar.y);
-                ImGui::SetCursorScreenPos(ex0);
-                ImGui::InvisibleButton("##s_exit", ImVec2(halfW, eh));
-                if (IsScrollSafeTap()) { g_eng.exit_requested.store(true); g_eng.running.store(false); }
-                DrawStudioRect(cd, ex0, ImVec2(ex0.x + halfW, ex0.y + eh), 12.0f * S, WithAlphaU32(IM_COL32(214, 46, 62, 255), op), 0, 0.0f, dark, op, false);
-                const ImVec2 esz = CalcFontSz("Exit Overlay Cleanly", 13.2f * S, true);
-                DrawUiText(cd, ImVec2(ex0.x + (halfW - esz.x) * 0.5f, ex0.y + (eh - esz.y) * 0.5f), 13.2f * S, IM_COL32(255, 255, 255, 255), "Exit Overlay Cleanly", true);
-                ImGui::SetCursorScreenPos(ImVec2(ar.x, ar.y + eh + 14.0f * S));
+                ImGui::SetCursorScreenPos(ImVec2(b1.x + chipW + chipGap, b1.y));
+                if (DrawActionPill("##s_exit", "Exit Overlay", chipW, ah, S,
+                                   WithAlphaU32(IM_COL32(220, 48, 66, 255), op), IM_COL32(255, 255, 255, 255), 0, dark, op, g_eng.scroll_r)) {
+                    g_eng.exit_requested.store(true); g_eng.running.store(false);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(b1.x, b1.y + ah + 8.0f * S));
             }
+            ImGui::Dummy(ImVec2(1.0f, 8.0f * S));
         }
         ImGui::EndChild();
+
+        // =================================================================
+        // 3. BOTTOM FOOTER BAR (Page Dots | BYTE Signature | Traffic Dots)
+        // =================================================================
+        const float footMidY = bodyY1 + footerH * 0.5f;
+
+        // Left: 5 interactive page indicator dots (active tab elongates into blue pill!)
+        {
+            float dx = pos.x + 22.0f * S;
+            for (int i = 0; i < 5; ++i) {
+                const bool sel = (cfg.active_page == i);
+                const float dw = sel ? (18.0f * S) : (6.0f * S);
+                const float dh = 6.0f * S;
+                const ImVec2 dp0(dx, footMidY - dh * 0.5f), dp1(dx + dw, footMidY + dh * 0.5f);
+                char did[24]; std::snprintf(did, sizeof(did), "##ab_fdot_%d", i);
+                ImGui::SetCursorScreenPos(ImVec2(dx - 3.0f * S, footMidY - 10.0f * S));
+                if (ImGui::InvisibleButton(did, ImVec2(dw + 6.0f * S, 20.0f * S))) cfg.active_page = i;
+                d->AddRectFilled(dp0, dp1, sel ? WithAlphaU32(acc, op) : WithAlphaU32(acc, 0.30f * op), dh * 0.5f);
+                dx += dw + 6.0f * S;
+            }
+        }
+
+        // Center: Subtle BYTE Engineering footer label
+        {
+            const char* ft = "BYTE Engineering · 100% Read-Only";
+            const ImVec2 fsz = CalcFontSz(ft, 11.0f * S, false);
+            DrawUiText(d, ImVec2(pos.x + (size.x - fsz.x) * 0.5f, footMidY - fsz.y * 0.5f), 11.0f * S,
+                       WithAlphaU32(muted, 0.72f), ft, false);
+        }
+
+        // Right: 3 functional macOS traffic-light dots (Red=Close, Yellow=Save, Green=Screenshot)
+        {
+            const float dotR = 5.5f * S, gap = 16.0f * S;
+            const float rx = end.x - 24.0f * S;
+            const ImVec2 cGreen(rx, footMidY);
+            const ImVec2 cYellow(rx - gap, footMidY);
+            const ImVec2 cRed(rx - gap * 2.0f, footMidY);
+
+            ImGui::SetCursorScreenPos(ImVec2(cRed.x - 8.0f * S, footMidY - 10.0f * S));
+            if (ImGui::InvisibleButton("##ab_tl_red", ImVec2(16.0f * S, 20.0f * S))) cfg.menu_open = false;
+            d->AddCircleFilled(cRed, dotR, WithAlphaU32(IM_COL32(255, 95, 86, 255), op), 14);
+
+            ImGui::SetCursorScreenPos(ImVec2(cYellow.x - 8.0f * S, footMidY - 10.0f * S));
+            if (ImGui::InvisibleButton("##ab_tl_yel", ImVec2(16.0f * S, 20.0f * S))) SaveConfigToFile(cfg);
+            d->AddCircleFilled(cYellow, dotR, WithAlphaU32(IM_COL32(255, 189, 46, 255), op), 14);
+
+            ImGui::SetCursorScreenPos(ImVec2(cGreen.x - 8.0f * S, footMidY - 10.0f * S));
+            if (ImGui::InvisibleButton("##ab_tl_grn", ImVec2(16.0f * S, 20.0f * S))) TriggerRootScreenshot();
+            d->AddCircleFilled(cGreen, dotR, WithAlphaU32(IM_COL32(39, 201, 63, 255), op), 14);
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
@@ -4970,7 +5352,7 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
         std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
         if (g_eng.touch_active) {
             ImGui::GetForegroundDrawList()->AddCircleFilled(
-                ImVec2(g_eng.last_touch_x, g_eng.last_touch_y), 14.0f, IM_COL32(220, 120, 255, 220), 16);
+                ImVec2(g_eng.last_touch_x, g_eng.last_touch_y), 14.0f, IM_COL32(59, 130, 246, 220), 16);
         }
     }
     { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg = cfg; }
