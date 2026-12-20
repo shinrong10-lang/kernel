@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.7
+// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.8
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only — zero writes).
 // Fixes v1.0 chunk-stride alignment (4096 % 24) and resolves ALL struct fields via UE4 FField + SuperStruct
 // reflection so future game updates produce 100% [VERIFIED LIVE] .hpp / .cpp / .ini files.
@@ -179,7 +179,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.7)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.8)\n", o.timestamp.c_str());
     std::fprintf(f, "// Drop directly into: overlay/ab_offsets.hpp\n");
     std::fprintf(f, "// =========================================================================\n\n");
 
@@ -279,7 +279,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.7)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.8)\n", o.timestamp.c_str());
     std::fprintf(f, "// =========================================================================\n\n");
     std::fprintf(f, "#include <cstdint>\n\n");
     std::fprintf(f, "namespace ab_offsets {\n\n");
@@ -365,7 +365,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     auto kv = [&](const char* k, uint64_t v) {
         std::fprintf(f, "%s=0x%llX\n", k, static_cast<unsigned long long>(v));
     };
-    std::fprintf(f, "updater_ver=17\n");
+    std::fprintf(f, "updater_ver=18\n");
     std::fprintf(f, "game_version=%s\n", o.game_version.c_str());
     kv("kRvaFNamePoolCurBlock", o.rva_fname_cur_block.val);
     kv("kRvaFNamePoolBlocks",   o.rva_fname_blocks.val);
@@ -1588,7 +1588,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.7 (100%% RO)\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.8 (100%% RO)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -1632,38 +1632,38 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 1. FNamePool
+    // 1-3. Discover FNamePool, GUObjectArray & GWorld with unified .bss retry (handles transient ACE -w-p sweeps!)
     DynamicFNameResolver fnames;
-    if (fnames.Discover(cli, rw_regs, ue4.base, ue4.bss_end, out)) {
-        log.Printf("[OK] FNamePool     : CurBlock=0x%08llX Blocks=0x%08llX (hdr=%u shift=>>%u stride=%u xor=0x%02X)\n",
-                   static_cast<unsigned long long>(out.rva_fname_cur_block.val),
-                   static_cast<unsigned long long>(out.rva_fname_blocks.val),
-                   out.fname_header_bytes, out.fname_len_shift, out.fname_stride, out.fname_xor_key);
-    }
-
-    // 2. GUObjectArray
     GObjMeta gobj{};
-    if (DiscoverGUObjectArray(cli, rw_regs, ue4.base, ue4.bss_end, gobj, out)) {
-        log.Printf("[OK] GUObjectArray : RVA=0x%08llX (Num=%d Chunks=%d ChunkSz=%u Stride=%u)\n",
-                   static_cast<unsigned long long>(out.rva_guobject_objs.val),
-                   gobj.num_el, gobj.num_ch, gobj.chunk_sz, gobj.stride);
-    }
-
-    // 3. GWorld + Live Pointers (retry up to 3 times if .bss GWorld slot flickers 0x0!)
     uint64_t local_pawn = 0, local_pc = 0, cam_mgr = 0, enemy_pawn = 0;
     uint64_t gworld = 0;
-    for (int attempt = 0; attempt < 3 && gworld == 0ULL; ++attempt) {
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
         if (attempt > 0) {
-            log.Printf("[INFO] GWorld .bss slot transiently 0x0 — retry #%d...\n", attempt);
-            usleep(120000);
+            log.Printf("[INFO] Transient .bss sweep miss — retry #%d...\n", attempt);
+            usleep(150000);
             rw_regs.clear();
             for (const auto& seg : ue4.writable_segs) {
                 MemoryRegionBuf rb;
                 if (ReadRegionPageSafe(cli, seg.start, seg.Size(), info.page_size, rb)) rw_regs.push_back(std::move(rb));
             }
         }
-        gworld = DiscoverGWorldAndLivePointers(cli, fnames, rw_regs, ue4.base, ue4.file_end, ue4.bss_end,
-                                               out, local_pawn, local_pc, cam_mgr, enemy_pawn);
+        if (!fnames.Ready() && fnames.Discover(cli, rw_regs, ue4.base, ue4.bss_end, out)) {
+            log.Printf("[OK] FNamePool     : CurBlock=0x%08llX Blocks=0x%08llX (hdr=%u shift=>>%u stride=%u xor=0x%02X)\n",
+                       static_cast<unsigned long long>(out.rva_fname_cur_block.val),
+                       static_cast<unsigned long long>(out.rva_fname_blocks.val),
+                       out.fname_header_bytes, out.fname_len_shift, out.fname_stride, out.fname_xor_key);
+        }
+        if (gobj.objs_ptr == 0ULL && DiscoverGUObjectArray(cli, rw_regs, ue4.base, ue4.bss_end, gobj, out)) {
+            log.Printf("[OK] GUObjectArray : RVA=0x%08llX (Num=%d Chunks=%d ChunkSz=%u Stride=%u)\n",
+                       static_cast<unsigned long long>(out.rva_guobject_objs.val),
+                       gobj.num_el, gobj.num_ch, gobj.chunk_sz, gobj.stride);
+        }
+        if (fnames.Ready() && gworld == 0ULL) {
+            gworld = DiscoverGWorldAndLivePointers(cli, fnames, rw_regs, ue4.base, ue4.file_end, ue4.bss_end,
+                                                   out, local_pawn, local_pc, cam_mgr, enemy_pawn);
+        }
+        if (fnames.Ready() && gobj.objs_ptr != 0ULL && gworld != 0ULL) break;
     }
 
     // 4. Authoritative Stride-Aligned UE4 FField + SuperStruct Reflection (Zero Proximity Guesswork!)
@@ -1702,7 +1702,7 @@ int main(int argc, char** argv) {
     if (!out_ini.empty() && WriteOffsetsIni(out_ini, out)) { log.Printf("[EMITTED INI] %s\n", out_ini.c_str()); emitted++; }
 
     log.Printf("========================================================================\n");
-    log.Printf("  Auto-Update v1.7 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
+    log.Printf("  Auto-Update v1.8 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
     log.Printf("========================================================================\n");
     return (emitted > 0) ? 0 : 1;
 }
