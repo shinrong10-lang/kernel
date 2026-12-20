@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.0 Pure-External Visuals Overlay v3.0 (Frosted Glass Split UI, Big Dynamic Island Pill, Corner/Full/3D Box)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.1 Pure-External Visuals Overlay v3.1 (Clickable Top Tabs, Zero Duplicate UI, Direct Pawn->PlayerState PMC Detection)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 121;
+static constexpr int kConfigVersion = 122;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -242,7 +242,7 @@ struct OverlayConfig {
     int touch_rot_override = -1; // -1=Auto, 0..3
 
     // Players / Characters ESP (100% Read-Only)
-    bool esp_enabled = false;
+    bool esp_enabled = true; // Ready on launch (toggle OFF anytime in Visuals or Home preset)
     bool esp_box = true;
     int esp_box_style = 0; // 0=Corner, 1=Full Box, 2=3D Box
     bool esp_skeleton = true;       // Real UE4 3D Skeleton (auto-calibrated BoneArray + FinalRefBoneInfo)
@@ -933,7 +933,8 @@ struct GlobalReflectionCache {
     bool     has_attach       = false;
     uint32_t char_mesh_off    = static_cast<uint32_t>(ab::kCharacterMesh);
     uint32_t skel_mesh_asset_off = 0;
-    uint32_t pc_player_state_off = 0; // USkinnedMeshComponent::SkeletalMesh
+    uint32_t pc_player_state_off = 0;
+    uint32_t pawn_player_state_off = 0; // USkinnedMeshComponent::SkeletalMesh
 };
 
 struct CachedClassMeta {
@@ -1038,6 +1039,8 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
                 else if (pnm == "bHidden" && ptp == "BoolProperty") { gr.actor_hidden_off = off; gr.actor_hidden_mask = bmask; }
             } else if (cls_nm == "Character" && pnm == "Mesh") {
                 gr.char_mesh_off = off;
+            } else if ((cls_nm == "Pawn" || gr.pawn_player_state_off == 0) && pnm == "PlayerState" && ptp == "ObjectProperty") {
+                gr.pawn_player_state_off = off;
             }
         });
 
@@ -2103,6 +2106,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         if (nm == "Object" || nm == "Actor" || nm.empty()) break;
 
         const std::string nml = ToLowerStr(nm);
+        if (nm == "SGClientDummyInventoryMgr" || nml.find("dummyinventorymgr") != std::string::npos) { m.is_dummy_inv_mgr = true; return m; }
         if (nm == "SGAICharacter" || nml.find("aicharacter") != std::string::npos) { m.is_character = true; m.is_ai_char = true; }
         else if (nm == "SGCharacter" || nm == "Character") { m.is_character = true; }
         else if (nm == "SGInventory" || nm == "SGWeapon" || nml.find("pickup") != std::string::npos) { m.is_inventory = true; }
@@ -2696,14 +2700,15 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.0 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.1 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cam.aspect_constraint, ws.root_loc_off);
-    std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X\n",
+    std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X PawnPS=+0x%X PCPS=+0x%X\n",
                  gr.actor_owner_off, gr.has_owner ? 1 : 0, gr.actor_hidden_off, gr.actor_hidden_mask,
-                 gr.scene_attach_off, gr.has_attach ? 1 : 0, gr.char_mesh_off, gr.skel_mesh_asset_off);
+                 gr.scene_attach_off, gr.has_attach ? 1 : 0, gr.char_mesh_off, gr.skel_mesh_asset_off,
+                 gr.pawn_player_state_off, gr.pc_player_state_off);
     std::fprintf(f, "WorldLvls : LevelsOff=+0x%X LoadedLevels=%d TotalActors=%d\n", levels_off, ws.level_count, ws.total_actors);
     std::fprintf(f, "Skeleton  : locked=%d C2W=+0x%X BoneArr=+0x%X RefBones=+0x%X (%s)\n",
                  sc.offsets_locked ? 1 : 0, sc.c2w_off, sc.bone_arr_off, sc.ref_bones_off, sc.diag.c_str());
@@ -3708,14 +3713,39 @@ static void ReaderThreadMain() {
                                             label = "SCAV";
                                         }
                                     } else {
-                                        // Non-AI BP_UamCharacter_C NOT in GameState::PlayerArray = unpossessed pooled player slot!
-                                        // Only keep explicit Shooting Range / Training dummy targets.
-                                        if (cm.name.find("Range") == std::string::npos &&
-                                            cm.name.find("TargetDummy") == std::string::npos) {
+                                        // Non-AI BP_UamCharacter_C not indexed in GameState::PlayerArray:
+                                        // Read APawn::PlayerState DIRECTLY on the pawn so real enemy PMCs are NEVER dropped!
+                                        uint64_t direct_ps = 0;
+                                        if (gr.pawn_player_state_off != 0) {
+                                            cli.Read<uint64_t>(ap + gr.pawn_player_state_off, direct_ps);
+                                            direct_ps = byte_mem::Client::UntagUserPtr(direct_ps);
+                                        }
+                                        if (IsValidPtr(direct_ps)) {
+                                            int32_t p_team = -1;
+                                            cli.Read<int32_t>(direct_ps + ro.sgps_team_index, p_team);
+                                            if (local_team_idx >= 0 && p_team == local_team_idx) continue; // Teammate
+                                            uint8_t d_type = 0, b_flags = 0;
+                                            cli.Read<uint8_t>(direct_ps + ro.sgps_death_type, d_type);
+                                            cli.Read<uint8_t>(direct_ps + ro.ps_bot_flags, b_flags);
+                                            is_dead = (d_type != 0U);
+                                            const bool is_bot = (b_flags & ro.ps_bot_mask) != 0U;
+                                            std::string pname = ReadUe4FString(cli, direct_ps + ro.sgps_zone_name, 24);
+                                            if (pname.empty()) pname = ReadUe4FString(cli, direct_ps + ro.ps_player_name, 24);
+                                            if (!is_bot) {
+                                                role = ROLE_PMC;
+                                                label = pname.empty() ? "PMC" : pname;
+                                            } else {
+                                                role = ROLE_AI_PMC;
+                                                label = (cfg.esp_show_ai_names && !pname.empty()) ? pname : "BOT PMC";
+                                            }
+                                        } else if (cm.name.find("Range") != std::string::npos ||
+                                                   cm.name.find("TargetDummy") != std::string::npos) {
+                                            role = ROLE_SCAV;
+                                            label = "RangeBot";
+                                        } else {
+                                            // Truly unpossessed pooled BP_UamCharacter_C slot (PlayerState == NULL)
                                             continue;
                                         }
-                                        role = ROLE_SCAV;
-                                        label = "RangeBot";
                                     }
 
                                     if (!is_dead) {
@@ -4909,20 +4939,35 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         DrawStudioRect(d, pos, end, 22.0f * S, shellBg, border, 1.25f, dark, op, true);
 
         // =================================================================
-        // 1. TOP BAR: Centered Pill Tabs + Drag Handle + Brand / Toast
+        // 1. TOP BAR: Centered Clickable Tabs + Non-Overlapping Side Drag Zones
         // =================================================================
-        const float topBarH = 56.0f * S;
+        const float topBarH = 58.0f * S;
         const float topMidY = pos.y + topBarH * 0.5f;
+        const float navH = 40.0f * S, tabPad = 4.0f * S;
+        const float navW = std::min(450.0f * S, size.x - 230.0f * S);
+        const ImVec2 n0(pos.x + (size.x - navW) * 0.5f, topMidY - navH * 0.5f);
+        const ImVec2 n1(n0.x + navW, n0.y + navH);
 
-        // Subtle header drag handle (full top bar background behind tabs)
-        ImGui::SetCursorScreenPos(ImVec2(pos.x + 12.0f * S, pos.y + 4.0f * S));
-        ImGui::InvisibleButton("##ab_hdr_drag", ImVec2(size.x - 24.0f * S, topBarH - 8.0f * S));
-        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f * S)) {
-            s_pos.x += ImGui::GetIO().MouseDelta.x;
-            s_pos.y += ImGui::GetIO().MouseDelta.y;
+        // Left & Right header drag zones — STRICTLY outside [n0.x, n1.x] so tabs NEVER lose clicks!
+        {
+            const float leftDragW = std::max(24.0f * S, (n0.x - pos.x) - 10.0f * S);
+            ImGui::SetCursorScreenPos(ImVec2(pos.x + 6.0f * S, pos.y + 4.0f * S));
+            ImGui::InvisibleButton("##ab_hdr_drag_l", ImVec2(leftDragW, topBarH - 8.0f * S));
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f * S)) {
+                s_pos.x += ImGui::GetIO().MouseDelta.x;
+                s_pos.y += ImGui::GetIO().MouseDelta.y;
+            }
+            const float rightDragX = n1.x + 6.0f * S;
+            const float rightDragW = std::max(24.0f * S, (end.x - rightDragX) - 6.0f * S);
+            ImGui::SetCursorScreenPos(ImVec2(rightDragX, pos.y + 4.0f * S));
+            ImGui::InvisibleButton("##ab_hdr_drag_r", ImVec2(rightDragW, topBarH - 8.0f * S));
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f * S)) {
+                s_pos.x += ImGui::GetIO().MouseDelta.x;
+                s_pos.y += ImGui::GetIO().MouseDelta.y;
+            }
         }
 
-        // Left: Live Toast OR Read-Only badge
+        // Left badge: Live Toast OR 100% RO pill
         {
             std::string toast_now;
             {
@@ -4932,31 +4977,26 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 }
             }
             if (!toast_now.empty()) {
-                const ImVec2 tsz = CalcFontSz(toast_now.c_str(), 11.6f * S, true);
-                const float pw = std::min(190.0f * S, tsz.x + 18.0f * S), ph = 26.0f * S;
-                const ImVec2 p0(pos.x + 18.0f * S, topMidY - ph * 0.5f), p1(p0.x + pw, p0.y + ph);
+                const ImVec2 tsz = CalcFontSz(toast_now.c_str(), 11.4f * S, true);
+                const float pw = std::min((n0.x - pos.x) - 24.0f * S, tsz.x + 18.0f * S), ph = 26.0f * S;
+                const ImVec2 p0(pos.x + 16.0f * S, topMidY - ph * 0.5f), p1(p0.x + pw, p0.y + ph);
                 d->AddRectFilled(p0, p1, mintBg, ph * 0.5f);
-                DrawUiText(d, ImVec2(p0.x + 9.0f * S, p0.y + (ph - tsz.y) * 0.5f), 11.6f * S, IM_COL32(18, 42, 26, 255), toast_now.c_str(), true);
+                DrawUiText(d, ImVec2(p0.x + 9.0f * S, p0.y + (ph - tsz.y) * 0.5f), 11.4f * S, IM_COL32(18, 42, 26, 255), toast_now.c_str(), true);
             } else {
                 const char* roLbl = "100% RO";
                 const ImVec2 rsz = CalcFontSz(roLbl, 11.4f * S, true);
                 const float pw = rsz.x + 26.0f * S, ph = 26.0f * S;
-                const ImVec2 p0(pos.x + 18.0f * S, topMidY - ph * 0.5f), p1(p0.x + pw, p0.y + ph);
+                const ImVec2 p0(pos.x + 16.0f * S, topMidY - ph * 0.5f), p1(p0.x + pw, p0.y + ph);
                 DrawStudioRect(d, p0, p1, ph * 0.5f, cardBg, border, 1.0f, dark, op, false);
                 d->AddCircleFilled(ImVec2(p0.x + 11.0f * S, topMidY), 3.4f * S, WithAlphaU32(IM_COL32(52, 211, 153, 255), op), 12);
                 DrawUiText(d, ImVec2(p0.x + 19.0f * S, p0.y + (ph - rsz.y) * 0.5f), 11.4f * S, ink, roLbl, true);
             }
         }
 
-        // Center: 5-Tab Horizontal Segmented Nav Bar (Home | Visuals | Loot | Radar | Settings)
+        // Center: 5-Tab Horizontal Segmented Nav Bar (100% unobstructed touch targets!)
         static const char* kTabs[5] = { "Home", "Visuals", "Loot", "Radar", "Settings" };
         {
-            const float navH = 38.0f * S, tabPad = 4.0f * S;
-            const float navW = std::min(430.0f * S, size.x - 240.0f * S);
-            const ImVec2 n0(pos.x + (size.x - navW) * 0.5f, topMidY - navH * 0.5f);
-            const ImVec2 n1(n0.x + navW, n0.y + navH);
             DrawStudioRect(d, n0, n1, 13.0f * S, trackBg, border, 1.0f, dark, op, false);
-
             const float tw = (navW - tabPad * 2.0f) / 5.0f;
             const float th = navH - tabPad * 2.0f;
             for (int i = 0; i < 5; ++i) {
@@ -4967,24 +5007,25 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 if (ImGui::InvisibleButton(tid, ImVec2(tw, th))) cfg.active_page = i;
                 const bool sel = (cfg.active_page == i);
                 if (sel) {
-                    DrawStudioRect(d, b0, b1, 10.0f * S, cardBg, WithAlphaU32(acc, 0.22f * op), 1.0f, dark, op, true);
+                    DrawStudioRect(d, b0, b1, 10.0f * S, cardBg, WithAlphaU32(acc, 0.24f * op), 1.0f, dark, op, true);
                 }
-                const float tpx = 13.2f * S;
+                const float tpx = 13.4f * S;
                 const ImVec2 tsz = CalcFontSz(kTabs[i], tpx, sel);
                 DrawUiText(d, ImVec2(b0.x + (tw - tsz.x) * 0.5f, b0.y + (th - tsz.y) * 0.5f), tpx,
                            sel ? WithAlphaU32(acc, op) : muted, kTabs[i], sel);
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.0")
+        // Right: Brand Signature ("BYTE UE4 · v3.1")
         {
-            const char* brand = "BYTE UE4 · v3.0";
+            const char* brand = "BYTE UE4 · v3.1";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
-            DrawUiText(d, ImVec2(end.x - bsz.x - 20.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
+            DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
 
         // =================================================================
         // 2. TWO-COLUMN SPLIT BODY (50% Left Card | 50% Right Card)
+        //    ZERO DUPLICATE FEATURES — Every control lives in ONE tab!
         // =================================================================
         const float outerPad = 16.0f * S;
         const float colGap = 14.0f * S;
@@ -5009,7 +5050,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         const ImVec2 rPaneSz(std::max(160.0f * S, colW - cardPad * 2.0f), std::max(120.0f * S, bodyH - cardPad * 2.0f));
 
         // -----------------------------------------------------------------
-        // LEFT COLUMN CHILD (Clean Divider Toggle Rows)
+        // LEFT COLUMN CHILD
         // -----------------------------------------------------------------
         ImGui::SetCursorScreenPos(lPanePos);
         ImGui::BeginChild("##ab_left_pane", lPaneSz, false, ImGuiWindowFlags_NoBackground);
@@ -5020,20 +5061,61 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             const ImVec2 lp0 = ImGui::GetCursorScreenPos();
 
             if (cfg.active_page == 0) {
-                DrawCardHeader(ld, lp0, S, ink, muted, "Home", "Quick Control", "Master switches for instant raid setup");
+                // HOME LEFT: Live Raid Telemetry + One-Tap Raid Presets (no duplicated toggles!)
+                DrawCardHeader(ld, lp0, S, ink, muted, "Home", "Live Telemetry", "Kernel read-only UE4 raid diagnostics");
                 ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
-                DrawFlatToggleRow("##h_esp", "Player / AI ESP", "Skeleton, box & info", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##h_cnt", "Containers / Safes", "Crates, safes & PCs", &cfg.loot_containers, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##h_itm", "Ground & Desk Loot", "Real floor items", &cfg.loot_items, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##h_rad", "2D Mini Radar", "Draggable UE4 map", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##h_tw",  "Threat Warning", "Close / behind alert", &cfg.esp_threat_warn, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##h_cntp","Top Counter Pill", "Hostiles & Loot HUD", &cfg.esp_count, lw, S, cfg, g_eng.scroll_l, false);
+
+                const ImVec2 tp0 = ImGui::GetCursorScreenPos();
+                const float th = 98.0f * S;
+                DrawStudioRect(ld, tp0, ImVec2(tp0.x + lw, tp0.y + th), 13.0f * S,
+                               WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(246, 248, 252, 255), 0.96f * op),
+                               WithAlphaU32(acc, 0.35f * op), 1.0f, dark, op, false);
+                char l1[128], l2[128], l3[128];
+                std::snprintf(l1, sizeof(l1), "PID: %d  ·  %s  ·  Lvls: %d", ws.pid, ws.map_name.c_str(), ws.level_count);
+                std::snprintf(l2, sizeof(l2), "GW: %s  ·  Cam: %s  ·  Skel: %s",
+                              ws.gw_diag.c_str(), ws.cam.valid ? "OK" : "WAIT", ws.skel_diag.c_str());
+                std::snprintf(l3, sizeof(l3), "PMC: %d   Scav: %d   Dead: %d   Boxes: %d   Loot: %d",
+                              ws.count_pmcs, ws.count_chars - ws.count_pmcs, ws.count_dead_filtered,
+                              ws.count_containers, ws.count_items);
+                DrawUiText(ld, ImVec2(tp0.x + 12.0f * S, tp0.y + 12.0f * S), 13.2f * S, WithAlphaU32(acc, op), l1, true);
+                DrawUiText(ld, ImVec2(tp0.x + 12.0f * S, tp0.y + 40.0f * S), 12.2f * S, ink, l2, false);
+                DrawUiText(ld, ImVec2(tp0.x + 12.0f * S, tp0.y + 66.0f * S), 12.0f * S, muted, l3, false);
+                ImGui::SetCursorScreenPos(ImVec2(tp0.x, tp0.y + th + 14.0f * S));
+
+                const ImVec2 prLbl = ImGui::GetCursorScreenPos();
+                DrawUiText(ld, prLbl, 13.2f * S, ink, "Quick Raid Presets", true);
+                ImGui::SetCursorScreenPos(ImVec2(prLbl.x, prLbl.y + 24.0f * S));
+
+                const float pg = 8.0f * S, pw3 = (lw - pg * 2.0f) / 3.0f, ph = 40.0f * S;
+                const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##pr_cbt", "Combat Only", pw3, ph, S,
+                                   WithAlphaU32(acc, op), IM_COL32(255, 255, 255, 255), 0, dark, op, g_eng.scroll_l)) {
+                    cfg.esp_enabled = true; cfg.radar_enabled = true;
+                    cfg.loot_containers = false; cfg.loot_items = false;
+                    SetToast("Preset: Combat Only");
+                }
+                ImGui::SetCursorScreenPos(ImVec2(p0.x + pw3 + pg, p0.y));
+                if (DrawActionPill("##pr_all", "Combat + Loot", pw3, ph, S,
+                                   trackBg, ink, border, dark, op, g_eng.scroll_l)) {
+                    cfg.esp_enabled = true; cfg.radar_enabled = true;
+                    cfg.loot_containers = true; cfg.loot_items = true;
+                    SetToast("Preset: Combat + Loot");
+                }
+                ImGui::SetCursorScreenPos(ImVec2(p0.x + (pw3 + pg) * 2.0f, p0.y));
+                if (DrawActionPill("##pr_off", "All OFF", pw3, ph, S,
+                                   trackBg, ink, border, dark, op, g_eng.scroll_l)) {
+                    cfg.esp_enabled = false; cfg.radar_enabled = false;
+                    cfg.loot_containers = false; cfg.loot_items = false;
+                    SetToast("All visuals OFF");
+                }
+                ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + ph + 10.0f * S));
             } else if (cfg.active_page == 1) {
-                DrawCardHeader(ld, lp0, S, ink, muted, "Visuals", "Features", "Spatial targets & visual perception rendering");
+                // VISUALS LEFT: Player & AI ESP Toggles ONLY
+                DrawCardHeader(ld, lp0, S, ink, muted, "Visuals", "Features", "Spatial player & AI perception rendering");
                 ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
-                DrawFlatToggleRow("##v_en", "Master ESP", "Enable player rendering", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##v_bx", "Player Box", "Corner / Full / 3D Box", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##v_sk", "Skeleton", "UE4 Bone ESP", &cfg.esp_skeleton, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_en", "Enable Player ESP", "Master player switch", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_bx", "Player Box", "Corner / Full / 3D", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_sk", "3D Skeleton", "UE4 Bone ESP", &cfg.esp_skeleton, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_ln", "Snaplines", "Target guide lines", &cfg.esp_line, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_nm", "Player Info", "Top Role & Name", &cfg.esp_name, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_ds", "Distance", "Meters (m)", &cfg.esp_distance, lw, S, cfg, g_eng.scroll_l);
@@ -5041,11 +5123,12 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##v_ha", "Hide Scavs", "PMCs & Boss only", &cfg.esp_hide_ai, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_an", "Bot PMC Names", "Show AI PMC tags", &cfg.esp_show_ai_names, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_al", "Offscreen Arrows", "6 closest threats", &cfg.esp_alert, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##v_tw", "Threat Warning", "Close / behind banner", &cfg.esp_threat_warn, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_tw", "Threat Warning", "Close / behind alert", &cfg.esp_threat_warn, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_ct", "Top Counter Pill", "Hostiles & Loot HUD", &cfg.esp_count, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_fv", "Crosshair FOV", "Center aim reticle", &cfg.crosshair_fov, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 2) {
-                DrawCardHeader(ld, lp0, S, ink, muted, "Loot", "Master & Rarity", "Filter real containers and loose floor gear");
+                // LOOT LEFT: Sources & Rarity ONLY
+                DrawCardHeader(ld, lp0, S, ink, muted, "Loot", "Sources & Rarity", "Filter real containers and loose floor gear");
                 ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
                 DrawFlatToggleRow("##l_ct", "Containers / Safes", "Crates, PCs & safes", &cfg.loot_containers, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##l_it", "Ground & Desk Loot", "Real loose items", &cfg.loot_items, lw, S, cfg, g_eng.scroll_l);
@@ -5056,13 +5139,15 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##lr_b", "Blue Tier", "Bags, Tools, Corpses", &cfg.loot_rarity_blue, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##lr_w", "White / Food", "Bolts, Tape, Canned", &cfg.loot_rarity_white, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 3) {
+                // RADAR LEFT: Radar Features ONLY
                 DrawCardHeader(ld, lp0, S, ink, muted, "Radar", "2D Minimap", "Real-time UE4 XY tactical radar");
                 ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
                 DrawFlatToggleRow("##r_en", "Circular 2D Radar", "Draggable anywhere", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##r_rt", "Rotate With View", "UE4 Yaw + FOV cone", &cfg.radar_rotate, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##r_lt", "Plot Loot Blips", "Rarity-colored dots", &cfg.radar_show_loot, lw, S, cfg, g_eng.scroll_l, false);
             } else {
-                DrawCardHeader(ld, lp0, S, ink, muted, "Settings", "Display & Touch", "Appearance, safety & screen calibration");
+                // SETTINGS LEFT: Display & Touch ONLY
+                DrawCardHeader(ld, lp0, S, ink, muted, "Settings", "Display & Touch", "Privacy, opacity & screen calibration");
                 ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
                 DrawFlatToggleRow("##s_sp", "Streamproof", "Hide from screencap", &cfg.streamproof, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##s_td", "Touch Debug Dot", "Show live tap point", &cfg.show_touch_dot, lw, S, cfg, g_eng.scroll_l);
@@ -5086,7 +5171,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         ImGui::EndChild();
 
         // -----------------------------------------------------------------
-        // RIGHT COLUMN CHILD (Segmented Selectors + ESP Details + Tuning)
+        // RIGHT COLUMN CHILD (100% Unique Controls — ZERO Duplicates!)
         // -----------------------------------------------------------------
         ImGui::SetCursorScreenPos(rPanePos);
         ImGui::BeginChild("##ab_right_pane", rPaneSz, false, ImGuiWindowFlags_NoBackground);
@@ -5097,7 +5182,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             const float chipGap = 8.0f * S;
             const float chipW = (rw - chipGap) * 0.5f;
 
-            auto draw_details_header = [&](const char* heading, int active_cnt) {
+            auto draw_section_badge = [&](const char* heading, int active_cnt) {
                 const ImVec2 hp = ImGui::GetCursorScreenPos();
                 DrawUiText(rd, ImVec2(hp.x, hp.y + 3.0f * S), 14.0f * S, ink, heading, true);
                 char abuf[24]; std::snprintf(abuf, sizeof(abuf), "%d Active", active_cnt);
@@ -5121,30 +5206,12 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             };
 
             if (cfg.active_page == 0) {
+                // HOME RIGHT: Capture, Save & Debug Tools ONLY (unique to Home!)
                 const ImVec2 rp0 = ImGui::GetCursorScreenPos();
-                DrawCardHeader(rd, rp0, S, ink, muted, "Raid Telemetry", "Live", "Kernel read-only UE4 state & quick tools");
+                DrawCardHeader(rd, rp0, S, ink, muted, "Tools", "Capture & Config", "Screenshots, recording, config & debug dump");
                 ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp0.y + 44.0f * S));
 
-                // Status telemetry box
-                const ImVec2 tp0 = ImGui::GetCursorScreenPos();
-                const float th = 84.0f * S;
-                DrawStudioRect(rd, tp0, ImVec2(tp0.x + rw, tp0.y + th), 13.0f * S,
-                               WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(246, 248, 252, 255), 0.96f * op),
-                               WithAlphaU32(acc, 0.35f * op), 1.0f, dark, op, false);
-                char l1[128], l2[128], l3[128];
-                std::snprintf(l1, sizeof(l1), "PID: %d  ·  %s  ·  Lvls: %d", ws.pid, ws.map_name.c_str(), ws.level_count);
-                std::snprintf(l2, sizeof(l2), "GW: %s  ·  Cam: %s  ·  Skel: %s",
-                              ws.gw_diag.c_str(), ws.cam.valid ? "OK" : "WAIT", ws.skel_diag.c_str());
-                std::snprintf(l3, sizeof(l3), "PMC: %d   Scav: %d   Dead: %d   Boxes: %d   Loot: %d",
-                              ws.count_pmcs, ws.count_chars - ws.count_pmcs, ws.count_dead_filtered,
-                              ws.count_containers, ws.count_items);
-                DrawUiText(rd, ImVec2(tp0.x + 12.0f * S, tp0.y + 10.0f * S), 13.0f * S, WithAlphaU32(acc, op), l1, true);
-                DrawUiText(rd, ImVec2(tp0.x + 12.0f * S, tp0.y + 34.0f * S), 12.0f * S, ink, l2, false);
-                DrawUiText(rd, ImVec2(tp0.x + 12.0f * S, tp0.y + 56.0f * S), 11.8f * S, muted, l3, false);
-                ImGui::SetCursorScreenPos(ImVec2(tp0.x, tp0.y + th + 12.0f * S));
-
-                // Quick action pills (2x2 clean grid)
-                const float bh = 42.0f * S;
+                const float bh = 46.0f * S;
                 const ImVec2 a0 = ImGui::GetCursorScreenPos();
                 if (DrawActionPill("##h_shot", "Screenshot (PNG)", chipW, bh, S,
                                    WithAlphaU32(acc, op), IM_COL32(255, 255, 255, 255), 0, dark, op, g_eng.scroll_r)) {
@@ -5168,31 +5235,47 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                                    trackBg, ink, border, dark, op, g_eng.scroll_r)) {
                     g_eng.dump_debug_req.store(true);
                 }
-                ImGui::SetCursorScreenPos(ImVec2(a1.x, a1.y + bh + 10.0f * S));
+                ImGui::SetCursorScreenPos(ImVec2(a1.x, a1.y + bh + 14.0f * S));
+
+                const ImVec2 nt0 = ImGui::GetCursorScreenPos();
+                const float nh = 68.0f * S;
+                DrawStudioRect(rd, nt0, ImVec2(nt0.x + rw, nt0.y + nh), 12.0f * S,
+                               WithAlphaU32(dark ? IM_COL32(34, 38, 52, 255) : IM_COL32(246, 248, 252, 255), 0.96f * op),
+                               border, 1.0f, dark, op, false);
+                DrawUiText(rd, ImVec2(nt0.x + 12.0f * S, nt0.y + 10.0f * S), 12.4f * S, ink, "Navigation & Shortcuts", true);
+                DrawUiText(rd, ImVec2(nt0.x + 12.0f * S, nt0.y + 30.0f * S), 11.4f * S, muted, "Top tabs switch pages · Drag top corners to move", false);
+                DrawUiText(rd, ImVec2(nt0.x + 12.0f * S, nt0.y + 46.0f * S), 11.4f * S, muted, "Bottom dots: Red=Close · Yellow=Save · Green=Shot", false);
+                ImGui::SetCursorScreenPos(ImVec2(nt0.x, nt0.y + nh + 8.0f * S));
             } else if (cfg.active_page == 1) {
-                // Exact 192887.jpg Right Pane: Top Box Style Segmented Bar + ESP Details Status Grid + Tuning!
+                // VISUALS RIGHT: Box Style Selector + Visuals Tuning ONLY (zero duplicate toggle chips!)
+                const int vAct = (cfg.esp_enabled ? 1 : 0) + (cfg.esp_box ? 1 : 0) + (cfg.esp_skeleton ? 1 : 0) +
+                                 (cfg.esp_line ? 1 : 0) + (cfg.esp_name ? 1 : 0) + (cfg.esp_distance ? 1 : 0) +
+                                 (cfg.esp_filled_box ? 1 : 0) + (cfg.esp_alert ? 1 : 0) + (cfg.esp_threat_warn ? 1 : 0) +
+                                 (cfg.crosshair_fov ? 1 : 0);
+                draw_section_badge("Box Style & Tuning", vAct);
+
                 static const char* kBoxStyles[3] = { "Corner", "Full Box", "3D Box" };
                 DrawPillSegmentedBar("##v_bstyle", &cfg.esp_box_style, kBoxStyles, 3, rw, S, cfg, g_eng.scroll_r);
 
-                const int actCnt = (cfg.esp_box ? 1 : 0) + (cfg.esp_skeleton ? 1 : 0) + (cfg.esp_line ? 1 : 0) +
-                                   (cfg.esp_name ? 1 : 0) + (cfg.esp_distance ? 1 : 0) + (cfg.esp_hide_ai ? 1 : 0) +
-                                   (cfg.loot_items ? 1 : 0) + (cfg.loot_containers ? 1 : 0) + (cfg.loot_corpses ? 1 : 0) +
-                                   (cfg.loot_throwables ? 1 : 0) + (cfg.esp_alert ? 1 : 0) + (cfg.esp_threat_warn ? 1 : 0);
-                draw_details_header("ESP Details", actCnt);
-                chip_row("##ed_bx", "Player Box",  &cfg.esp_box,         "##ed_sk", "Skeleton",    &cfg.esp_skeleton);
-                chip_row("##ed_ln", "Snaplines",   &cfg.esp_line,        "##ed_nm", "Player Info", &cfg.esp_name);
-                chip_row("##ed_ds", "Distance",    &cfg.esp_distance,    "##ed_ha", "Hide Scavs",  &cfg.esp_hide_ai);
-                chip_row("##ed_gl", "Ground Loot", &cfg.loot_items,      "##ed_lc", "Loot Crates", &cfg.loot_containers);
-                chip_row("##ed_cp", "Death Boxes", &cfg.loot_corpses,    "##ed_th", "Grenades",    &cfg.loot_throwables);
-                chip_row("##ed_al", "Offscreen",   &cfg.esp_alert,       "##ed_tw", "Threat Warn", &cfg.esp_threat_warn);
-
-                ImGui::Dummy(ImVec2(1.0f, 4.0f * S));
                 DrawGlassSlider("##v_md", "Max Player Distance", &cfg.player_max_dist, 40.0f, 450.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##v_st", "Skeleton Thickness",  &cfg.skel_thick, 1.0f, 3.5f, "%.1f px", rw, S, cfg, g_eng.scroll_r);
+
+                {
+                    const ImVec2 sp = ImGui::GetCursorScreenPos();
+                    DrawUiText(rd, ImVec2(sp.x + 2.0f * S, sp.y), 12.2f * S, muted, "W2S Aspect Projection", true);
+                    ImGui::SetCursorScreenPos(ImVec2(sp.x, sp.y + 18.0f * S));
+                }
                 static const char* kAsp[3] = { "Auto", "XFOV", "YFOV 16:9" };
                 DrawPillSegmentedBar("##v_asp", &cfg.w2s_aspect_mode, kAsp, 3, rw, S, cfg, g_eng.scroll_r);
-                static const char* kAnc[3] = { "Line Top", "Center", "Bottom" };
+
+                {
+                    const ImVec2 sp = ImGui::GetCursorScreenPos();
+                    DrawUiText(rd, ImVec2(sp.x + 2.0f * S, sp.y), 12.2f * S, muted, "Snapline Anchor", true);
+                    ImGui::SetCursorScreenPos(ImVec2(sp.x, sp.y + 18.0f * S));
+                }
+                static const char* kAnc[3] = { "Top", "Center", "Bottom" };
                 DrawPillSegmentedBar("##v_anc", &cfg.esp_line_target, kAnc, 3, rw, S, cfg, g_eng.scroll_r);
+
                 if (cfg.esp_threat_warn) {
                     DrawGlassSlider("##v_td", "Threat Alert Distance", &cfg.threat_dist_m, 10.0f, 80.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
                 }
@@ -5202,33 +5285,34 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     DrawGlassSlider("##v_fr", "FOV Radius", &cfg.fov_radius, 40.0f, 400.0f, "%.0f px", rw, S, cfg, g_eng.scroll_r);
                 }
             } else if (cfg.active_page == 2) {
+                // LOOT RIGHT: Container Categories ("What to Open") + Loot Sliders ONLY (zero overlap with left!)
                 const int lAct = (cfg.loot_cat_safes ? 1 : 0) + (cfg.loot_cat_crates ? 1 : 0) +
                                  (cfg.loot_cat_pc_cash ? 1 : 0) + (cfg.loot_cat_bags ? 1 : 0) +
-                                 (cfg.loot_hide_ads ? 1 : 0) + (cfg.radar_show_loot ? 1 : 0) +
-                                 (cfg.loot_show_spawn_spots ? 1 : 0);
-                draw_details_header("What to Open", lAct);
+                                 (cfg.loot_hide_ads ? 1 : 0) + (cfg.loot_show_spawn_spots ? 1 : 0);
+                draw_section_badge("What to Open", lAct);
                 chip_row("##lc_sf", "Safes & Drops", &cfg.loot_cat_safes,        "##lc_cr", "Weapon Boxes", &cfg.loot_cat_crates);
                 chip_row("##lc_pc", "PC / Cash",     &cfg.loot_cat_pc_cash,      "##lc_bg", "Bags & Tools", &cfg.loot_cat_bags);
-                chip_row("##lc_ad", "Hide in ADS",   &cfg.loot_hide_ads,         "##lc_rd", "Radar Loot",   &cfg.radar_show_loot);
-                chip_row("##lc_sp", "Empty Spots",   &cfg.loot_show_spawn_spots, nullptr,   nullptr,        nullptr);
+                chip_row("##lc_ad", "Hide in ADS",   &cfg.loot_hide_ads,         "##lc_sp", "Empty Spots",  &cfg.loot_show_spawn_spots);
 
                 ImGui::Dummy(ImVec2(1.0f, 4.0f * S));
                 DrawGlassSlider("##l_md", "Max Loot Distance", &cfg.loot_max_dist, 10.0f, 120.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##l_mc", "Max Loot Labels",   &cfg.loot_max_shown, 4.0f, 40.0f, "%.0f items", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##l_ts", "Loot Text Size",    &cfg.loot_text_size, 11.0f, 20.0f, "%.0f px", rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 3) {
+                // RADAR RIGHT: Sizing & Range ONLY
                 const ImVec2 rp0 = ImGui::GetCursorScreenPos();
                 DrawCardHeader(rd, rp0, S, ink, muted, "Radar", "Sizing & Range", "Adjust radar coverage and diameter");
                 ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp0.y + 44.0f * S));
                 DrawGlassSlider("##r_rg", "Radar Range",    &cfg.radar_range, 40.0f, 350.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##r_sz", "Radar Diameter", &cfg.radar_size, 130.0f, 300.0f, "%.0f px", rw, S, cfg, g_eng.scroll_r);
             } else {
+                // SETTINGS RIGHT: Theme Palette + Reset / Exit ONLY (no Save/Debug duplicates!)
                 const ImVec2 rp0 = ImGui::GetCursorScreenPos();
-                DrawCardHeader(rd, rp0, S, ink, muted, "Theme", "Palette & Actions", "Light Glass default or Dark Glass themes");
+                DrawCardHeader(rd, rp0, S, ink, muted, "Theme", "Palette & System", "Light Glass default or Dark Glass themes");
                 ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp0.y + 44.0f * S));
 
                 static const char* kTh[THEME_COUNT] = { "Dawn", "Sky", "Night", "Amber", "Cyan", "Emerald", "Light Glass", "Sakura" };
-                const float tGap = 6.0f * S, thW = (rw - tGap) * 0.5f, thH = 30.0f * S;
+                const float tGap = 6.0f * S, thW = (rw - tGap) * 0.5f, thH = 32.0f * S;
                 for (int ti = 0; ti < THEME_COUNT; ti += 2) {
                     const ImVec2 r0 = ImGui::GetCursorScreenPos();
                     for (int k = 0; k < 2 && (ti + k) < THEME_COUNT; ++k) {
@@ -5252,21 +5336,10 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + thH + 6.0f * S));
                 }
 
-                ImGui::Dummy(ImVec2(1.0f, 6.0f * S));
-                const float ah = 38.0f * S;
-                const ImVec2 b0 = ImGui::GetCursorScreenPos();
-                if (DrawActionPill("##s_sav", "Save Config", chipW, ah, S,
-                                   mintBg, IM_COL32(18, 42, 26, 255), 0, dark, op, g_eng.scroll_r)) {
-                    SaveConfigToFile(cfg);
-                }
-                ImGui::SetCursorScreenPos(ImVec2(b0.x + chipW + chipGap, b0.y));
-                if (DrawActionPill("##s_dbg", "Dump Raid Debug", chipW, ah, S,
-                                   trackBg, ink, border, dark, op, g_eng.scroll_r)) {
-                    g_eng.dump_debug_req.store(true);
-                }
-                ImGui::SetCursorScreenPos(ImVec2(b0.x, b0.y + ah + 8.0f * S));
+                ImGui::Dummy(ImVec2(1.0f, 10.0f * S));
+                const float ah = 42.0f * S;
                 const ImVec2 b1 = ImGui::GetCursorScreenPos();
-                if (DrawActionPill("##s_rst", "Turn All OFF", chipW, ah, S,
+                if (DrawActionPill("##s_rst", "Reset Defaults", chipW, ah, S,
                                    trackBg, ink, border, dark, op, g_eng.scroll_r)) {
                     const int kt = cfg.theme_id, kr = cfg.touch_rot_override;
                     const float ka = cfg.ui_alpha;
@@ -5274,7 +5347,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     cfg.menu_open = true; cfg.active_page = 4;
                     cfg.theme_id = kt; cfg.ui_alpha = ka; cfg.touch_rot_override = kr;
                     ApplyStretchScreenState(false, 0);
-                    SetToast("All features OFF");
+                    SetToast("Defaults restored");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(b1.x + chipW + chipGap, b1.y));
                 if (DrawActionPill("##s_exit", "Exit Overlay", chipW, ah, S,
@@ -5292,7 +5365,6 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // =================================================================
         const float footMidY = bodyY1 + footerH * 0.5f;
 
-        // Left: 5 interactive page indicator dots (active tab elongates into blue pill!)
         {
             float dx = pos.x + 22.0f * S;
             for (int i = 0; i < 5; ++i) {
@@ -5308,7 +5380,6 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Center: Subtle BYTE Engineering footer label
         {
             const char* ft = "BYTE Engineering · 100% Read-Only";
             const ImVec2 fsz = CalcFontSz(ft, 11.0f * S, false);
@@ -5316,7 +5387,6 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                        WithAlphaU32(muted, 0.72f), ft, false);
         }
 
-        // Right: 3 functional macOS traffic-light dots (Red=Close, Yellow=Save, Green=Screenshot)
         {
             const float dotR = 5.5f * S, gap = 16.0f * S;
             const float rx = end.x - 24.0f * S;
