@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.12 Pure-External Visuals Overlay v2.8 (DummyItems TMap Real Ground Loot, Cam-Locked Distances, Zero Hidden/Animal Ghosts)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.13 Pure-External Visuals Overlay v2.9 (Zero Pooled Character Ghosts, Clean Weapon/Item Dedup, Full 311-Item DummyItems)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 118;
+static constexpr int kConfigVersion = 119;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -308,6 +308,7 @@ struct ActorSnap {
     ActorRole role = ROLE_SCAV;
     LootRarity rarity = RARITY_BLUE;
     LootCategory category = LCAT_GROUND;
+    uint8_t loot_prio = 2; // 4=Weapon/Safe, 3=Container/Gold, 2=Item, 1=GunAttachment
     std::string label;
     byte_mem::Vec3 pos{}; // UE4 world cm (X, Y, Z)
     float dist_m = 0.0f;
@@ -927,7 +928,8 @@ struct GlobalReflectionCache {
     uint32_t scene_attach_off = static_cast<uint32_t>(ab::kSceneAttachParent);
     bool     has_attach       = false;
     uint32_t char_mesh_off    = static_cast<uint32_t>(ab::kCharacterMesh);
-    uint32_t skel_mesh_asset_off = 0; // USkinnedMeshComponent::SkeletalMesh
+    uint32_t skel_mesh_asset_off = 0;
+    uint32_t pc_player_state_off = 0; // USkinnedMeshComponent::SkeletalMesh
 };
 
 struct CachedClassMeta {
@@ -1859,20 +1861,52 @@ static std::string FormatCleanLootName(const std::string& raw) {
     return pretty.empty() ? "Loot" : pretty;
 }
 
+static bool IsJunkOrPlaceDummyName(const std::string& nm) {
+    return nm.find("_Place") != std::string::npos ||
+           nm.find("Place_") != std::string::npos ||
+           nm.find("Pocket") != std::string::npos ||
+           nm.find("SecureContainer") != std::string::npos ||
+           nm.find("HuiLiuContainer") != std::string::npos ||
+           nm.find("EmptyHand") != std::string::npos ||
+           nm.find("MyContainer") != std::string::npos ||
+           nm.find("VestContainer") != std::string::npos ||
+           nm.find("SafeBox") != std::string::npos ||
+           nm.find("M9_Bayonet") != std::string::npos ||
+           nm.find("Throwable") != std::string::npos ||
+           nm.find("Key801") != std::string::npos ||
+           nm.find("MultiMap") != std::string::npos;
+}
+
 static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRarity& out_rarity) {
     std::string s = raw_mesh;
-    // Strip common UE4 mesh prefixes/suffixes (SM_Item_SilverBadge_01 -> Silver Badge)
+    // Strip UE4 blueprint instance suffixes FIRST: _C_0, _C_2147482100, _C, _0
+    {
+        const size_t cpos = s.rfind("_C_");
+        if (cpos != std::string::npos && cpos + 3 < s.size()) {
+            bool all_dig = true;
+            for (size_t i = cpos + 3; i < s.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(s[i]))) { all_dig = false; break; }
+            }
+            if (all_dig) s.resize(cpos);
+        }
+        if (s.size() > 2 && s.substr(s.size() - 2) == "_C") s.resize(s.size() - 2);
+    }
+
+    // Strip common UE4 mesh & blueprint prefixes
     for (int pass = 0; pass < 3; ++pass) {
         const char* pres[] = {
             "SM_Prop_", "SM_Item_", "SM_Loot_", "SM_Misc_", "SM_Food_", "SM_Med_", "SM_Drug_",
             "SM_Tool_", "SM_Key_", "SM_Armor_", "SM_Vest_", "SM_Helmet_", "SM_Weapon_", "SM_Bag_",
             "SK_Item_", "SK_Weapon_", "SK_Armor_", "SK_Vest_", "SK_Helmet_", "SK_Bag_",
-            "SM_", "SK_", "MI_", "Item_", "Prop_", "Loot_", "BP_", "Uam_", "SG_", "UA_"
+            "BP_Weapon_", "BP_MainWeapon_", "BP_MeleeWeapon_", "BP_Bag_", "BP_Vest_", "BP_Helmet_",
+            "BP_Armor_", "BP_Med_", "BP_Drug_", "BP_Food_", "BP_Drink_", "BP_Key_", "BP_Ammo_",
+            "BP_Stock_", "BP_Mount_", "BP_Mag_", "BP_Scope_", "BP_Sight_", "BP_Muzzle_", "BP_HandGuard_",
+            "Weapon_", "SM_", "SK_", "MI_", "Item_", "Prop_", "Loot_", "BP_", "BPC_", "Uam_", "SG_", "UA_"
         };
         bool stripped = false;
         for (const char* pre : pres) {
             const size_t pl = std::strlen(pre);
-            if (s.size() > pl + 2 && s.compare(0, pl, pre) == 0) {
+            if (s.size() > pl + 1 && s.compare(0, pl, pre) == 0) {
                 s = s.substr(pl);
                 stripped = true;
                 break;
@@ -1881,13 +1915,13 @@ static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRari
         if (!stripped) break;
     }
 
-    // Strip trailing _LOD0, _Mesh, _SM, _SK, _01, _02, _A, _B
+    // Strip trailing _LOD0, _Mesh, _SM, _SK, _Uam, _Base, _Std, _01, _02
     for (int pass = 0; pass < 3; ++pass) {
-        const char* sufs[] = { "_LOD0", "_LOD1", "_Mesh", "_SM", "_SK", "_Uam", "_Base", "_01", "_02", "_03", "_00" };
+        const char* sufs[] = { "_LOD0", "_LOD1", "_Mesh", "_SM", "_SK", "_Uam", "_Base", "_Std", "_01", "_02", "_03", "_00" };
         bool stripped = false;
         for (const char* suf : sufs) {
             const size_t sl = std::strlen(suf);
-            if (s.size() > sl + 2 && s.compare(s.size() - sl, sl, suf) == 0) {
+            if (s.size() > sl + 1 && s.compare(s.size() - sl, sl, suf) == 0) {
                 s.resize(s.size() - sl);
                 stripped = true;
                 break;
@@ -1904,6 +1938,7 @@ static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRari
         sl.find("secretdoc") != std::string::npos || sl.find("document_secret") != std::string::npos ||
         sl.find("thermal") != std::string::npos || sl.find("diamond") != std::string::npos ||
         sl.find("statue") != std::string::npos || sl.find("penguin") != std::string::npos ||
+        sl.find("hotpot") != std::string::npos || sl.find("redpot") != std::string::npos ||
         sl.find("key") != std::string::npos || sl.find("card") != std::string::npos ||
         sl.find("red_") != std::string::npos || sl.find("mythic") != std::string::npos) {
         out_rarity = RARITY_GOLD;
@@ -1916,31 +1951,37 @@ static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRari
                sl.find("armor") != std::string::npos || sl.find("vest") != std::string::npos ||
                sl.find("helmet") != std::string::npos || sl.find("scope") != std::string::npos ||
                sl.find("suppressor") != std::string::npos || sl.find("silencer") != std::string::npos ||
-               sl.find("rifle") != std::string::npos || sl.find("sniper") != std::string::npos ||
-               sl.find("smg") != std::string::npos || sl.find("pistol") != std::string::npos ||
-               sl.find("shotgun") != std::string::npos || sl.find("medkit") != std::string::npos ||
-               sl.find("firstaid") != std::string::npos || sl.find("surgical") != std::string::npos) {
+               sl.find("weapon") != std::string::npos || sl.find("rifle") != std::string::npos ||
+               sl.find("sniper") != std::string::npos || sl.find("smg") != std::string::npos ||
+               sl.find("pistol") != std::string::npos || sl.find("shotgun") != std::string::npos ||
+               sl.find("medkit") != std::string::npos || sl.find("firstaid") != std::string::npos ||
+               sl.find("surgical") != std::string::npos || sl.find("chemical") != std::string::npos) {
         out_rarity = RARITY_PURPLE;
     } else if (sl.find("canned") != std::string::npos || sl.find("stew") != std::string::npos ||
                sl.find("ration") != std::string::npos || sl.find("ribs") != std::string::npos ||
-               sl.find("biscuit") != std::string::npos || sl.find("cracker") != std::string::npos ||
-               sl.find("water") != std::string::npos || sl.find("juice") != std::string::npos ||
-               sl.find("drink") != std::string::npos || sl.find("soda") != std::string::npos ||
-               sl.find("cola") != std::string::npos || sl.find("milk") != std::string::npos ||
-               sl.find("food") != std::string::npos || sl.find("tape") != std::string::npos ||
-               sl.find("paper") != std::string::npos || sl.find("toilet") != std::string::npos ||
-               sl.find("soap") != std::string::npos || sl.find("match") != std::string::npos ||
-               sl.find("lighter") != std::string::npos || sl.find("fuse") != std::string::npos ||
-               sl.find("screw") != std::string::npos || sl.find("bolt") != std::string::npos ||
-               sl.find("nail") != std::string::npos || sl.find("wire") != std::string::npos ||
-               sl.find("bottle") != std::string::npos || sl.find("can_") != std::string::npos) {
+               sl.find("carp") != std::string::npos || sl.find("biscuit") != std::string::npos ||
+               sl.find("cracker") != std::string::npos || sl.find("water") != std::string::npos ||
+               sl.find("juice") != std::string::npos || sl.find("drink") != std::string::npos ||
+               sl.find("soda") != std::string::npos || sl.find("cola") != std::string::npos ||
+               sl.find("milk") != std::string::npos || sl.find("food") != std::string::npos ||
+               sl.find("tape") != std::string::npos || sl.find("paper") != std::string::npos ||
+               sl.find("toilet") != std::string::npos || sl.find("soap") != std::string::npos ||
+               sl.find("match") != std::string::npos || sl.find("lighter") != std::string::npos ||
+               sl.find("fuse") != std::string::npos || sl.find("screw") != std::string::npos ||
+               sl.find("bolt") != std::string::npos || sl.find("nail") != std::string::npos ||
+               sl.find("wire") != std::string::npos || sl.find("bottle") != std::string::npos ||
+               sl.find("can_") != std::string::npos) {
         out_rarity = RARITY_WHITE;
     } else {
         out_rarity = RARITY_BLUE;
     }
 
+    // Friendly aliases for long/awkward asset names
+    if (sl.find("antichemical") != std::string::npos || sl.find("chemicalcloth") != std::string::npos) return "Hazmat Suit";
+    if (sl.find("hotpot") != std::string::npos) return "Red Hot Pot";
+
     std::string pretty = SplitCamelCase(s);
-    if (pretty.size() > 18) pretty.resize(18);
+    if (pretty.size() > 20) pretty.resize(20);
     return pretty.empty() ? "Ground Item" : pretty;
 }
 
@@ -2080,6 +2121,8 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         // Detect static map spawn-point markers FIRST (LootLoose_*, *Piecemeal*, *SpecialDrop*)
         // so empty spawn points NEVER masquerade as real containers or mislabel a Fuse as HIGH LOOT!
         const bool is_loose_spawn = (clsl.find("lootloose") != std::string::npos ||
+                                     clsl.find("looseweapon") != std::string::npos ||
+                                     clsl.find("looseitem") != std::string::npos ||
                                      clsl.find("piecemeal") != std::string::npos ||
                                      clsl.find("specialdrop") != std::string::npos ||
                                      clsl.find("militarysuppl") != std::string::npos ||
@@ -2415,8 +2458,9 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
         if (!IsValidPtr(hdr.data) || hdr.num <= 0 || hdr.num > 4096) return;
         const uint64_t base = byte_mem::Client::UntagUserPtr(hdr.data);
 
-        // Read up to min(hdr.num * 96, max_bytes) in safe 2KB slices (stops cleanly at first unmapped page)
-        const size_t want_b = std::min<size_t>(static_cast<size_t>(hdr.num) * 96U, max_bytes);
+        // Read full TMap allocation (max(num, max_cap) * 160B up to max_bytes) in safe 2KB slices
+        const int32_t elem_span = std::max(hdr.num, std::min(hdr.max_cap, 2048));
+        const size_t want_b = std::min<size_t>(static_cast<size_t>(elem_span) * 160U, max_bytes);
         std::vector<uint8_t> raw(want_b, 0U);
         size_t got = 0;
         while (got < want_b) {
@@ -2426,12 +2470,12 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
         }
         if (got < 24U) return;
 
-        // Collect unique candidate user pointers in 8-byte slots
+        // Collect unique candidate user pointers in 8-byte slots (up to 2560 ptrs -> covers all 311+ items!)
         std::vector<uint64_t> cand_ptrs;
         std::vector<size_t> cand_offs;
-        cand_ptrs.reserve(512);
-        cand_offs.reserve(512);
-        for (size_t o = 0; o + 8U <= got && cand_ptrs.size() < 1024U; o += 8U) {
+        cand_ptrs.reserve(1024);
+        cand_offs.reserve(1024);
+        for (size_t o = 0; o + 8U <= got && cand_ptrs.size() < 2560U; o += 8U) {
             uint64_t p = 0;
             std::memcpy(&p, raw.data() + o, 8);
             if (!IsValidPtr(p)) continue;
@@ -2512,10 +2556,19 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                 }
             } else if (cnm.find("BP_") == 0 || cnm.find("SGInventory") != std::string::npos || cnm.find("Item") != std::string::npos) {
                 // Live AActor* / SGInventory* pointer inside RuntimeIDToInventory
+                if (IsJunkOrPlaceDummyName(cnm)) continue;
+                if (gr.has_owner) {
+                    uint64_t own = 0;
+                    if (cli.Read<uint64_t>(obj + gr.actor_owner_off, own) && IsValidPtr(own)) continue; // skip owned/worn gear!
+                }
                 uint64_t rt = 0;
                 if (!cli.Read<uint64_t>(obj + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
                 byte_mem::Vec3 pos{};
-                if (!ReadSceneWorldPos(cli, rt, loc_off, gr, ro, pos)) continue;
+                uint64_t att_own = 0ULL;
+                if (!ReadSceneWorldPos(cli, rt, loc_off, gr, ro, pos, &att_own)) continue;
+                // Skip weapon attachments still bolted onto a gun (show the gun, not 6 individual parts!)
+                const bool is_adapter = (cnm.find("Adapter") != std::string::npos);
+                if (is_adapter && att_own != 0ULL) continue;
                 const float dx = pos.x - local_pos.x, dy = pos.y - local_pos.y, dz = pos.z - local_pos.z;
                 const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                 if (dm < 0.15f || dm > max_dist_m) continue;
@@ -2526,10 +2579,13 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                 uint32_t af = 0; std::string raw_nm;
                 if (cli.Read<uint32_t>(obj + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
                 if (raw_nm.empty() || raw_nm == "None") raw_nm = cnm;
+                if (IsJunkOrPlaceDummyName(raw_nm)) continue;
                 LootRarity rar = RARITY_BLUE;
                 std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
+                const bool is_weapon = (cnm.find("MainWeapon") != std::string::npos || raw_nm.find("BP_Weapon_") == 0);
                 ActorSnap s{};
                 s.actor = obj; s.kind = ACTOR_LOOT_ITEM; s.rarity = rar; s.category = LCAT_GROUND;
+                s.loot_prio = is_weapon ? 4U : (is_adapter ? 1U : 2U);
                 s.label = std::move(lbl); s.pos = pos; s.dist_m = dm;
                 out_items.push_back(std::move(s));
             }
@@ -2537,8 +2593,8 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
     };
 
     // 1. Scan active DummyItems TMap (+0x310) & RuntimeIDToInventory TMap (+0x380)
-    scan_tmap_objects(dc.dummy_items_off, 65536U);
-    scan_tmap_objects(dc.rt_to_inv_off, 32768U);
+    scan_tmap_objects(dc.dummy_items_off, 196608U);
+    scan_tmap_objects(dc.rt_to_inv_off, 65536U);
 
     // 2. Also scan ReUseStaticMeshComponents (+0x360) & ReUseSKMeshComponents (+0x370) if non-empty
     auto scan_mesh_array = [&](uint32_t arr_off, bool is_skeletal) {
@@ -2568,7 +2624,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v2.8 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v2.9 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -2655,7 +2711,14 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                 std::fprintf(f, "    %4.1fm Rar=%d Label='%s' Pos=(%.1f,%.1f,%.1f)\n",
                              it.dist_m, static_cast<int>(it.rarity), it.label.c_str(), it.pos.x, it.pos.y, it.pos.z);
             }
+        } else {
+            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx (NULL/invalid at local_ps=0x%llx + 0x%llX)\n",
+                         static_cast<unsigned long long>(dmgr),
+                         static_cast<unsigned long long>(local_ps),
+                         static_cast<unsigned long long>(ro.sgps_dummy_inv_mgr));
         }
+    } else {
+        std::fprintf(f, "DummyNet  : local_ps=0x0 (PlayerState unresolved)\n");
     }
 
     // Per-Class Character Reflection Table
@@ -3002,6 +3065,7 @@ static void ReaderThreadMain() {
     uint64_t cached_ue4 = 0;
     uint64_t cached_gworld = 0;
     uint64_t cached_cam_mgr = 0;
+    uint64_t cached_local_ps = 0;
     Ue4Camera last_good_cam{};
     int cam_miss_ticks = 0;
     int gw_miss_ticks = 0;
@@ -3041,6 +3105,7 @@ static void ReaderThreadMain() {
                 cached_ue4 = 0;
                 cached_gworld = 0;
                 cached_cam_mgr = 0;
+                cached_local_ps = 0;
                 last_good_cam = Ue4Camera{};
                 cam_miss_ticks = 0;
                 gw_miss_ticks = 0;
@@ -3105,6 +3170,7 @@ static void ReaderThreadMain() {
                 } else if (++gw_miss_ticks > 25) {
                     cached_gworld = 0;
                     cached_cam_mgr = 0;
+                cached_local_ps = 0;
                     last_good_cam = Ue4Camera{};
                     static_loot_cache.clear();
                     ws.gw_diag = "EXPIRED";
@@ -3141,6 +3207,17 @@ static void ReaderThreadMain() {
                                 }
                                 if (cli.Read<uint64_t>(pc + ro.pc_cam_mgr, cam_mgr) && IsValidPtr(cam_mgr)) {
                                     cached_cam_mgr = byte_mem::Client::UntagUserPtr(cam_mgr);
+                                }
+                                if (gr.pc_player_state_off == 0) {
+                                    uint64_t pc_cls = 0;
+                                    if (cli.Read<uint64_t>(pc + ab::kUObjectClassPrivate, pc_cls) && IsValidPtr(pc_cls)) {
+                                        ScanClassFFields(cli, fnames, byte_mem::Client::UntagUserPtr(pc_cls), 5,
+                                            [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
+                                                if (gr.pc_player_state_off == 0 && pnm == "PlayerState" && ptp == "ObjectProperty") {
+                                                    gr.pc_player_state_off = off;
+                                                }
+                                            });
+                                    }
                                 }
                             }
                         }
@@ -3257,6 +3334,15 @@ static void ReaderThreadMain() {
                             }
                         }
                     }
+                    // Fallback: read PlayerState directly from LocalPlayerController if GameState lookup missed!
+                    if (local_ps == 0 && pc != 0 && gr.pc_player_state_off != 0) {
+                        uint64_t direct_ps = 0;
+                        if (cli.Read<uint64_t>(pc + gr.pc_player_state_off, direct_ps) && IsValidPtr(direct_ps)) {
+                            local_ps = byte_mem::Client::UntagUserPtr(direct_ps);
+                        }
+                    }
+                    if (IsValidPtr(local_ps)) cached_local_ps = local_ps;
+                    else if (IsValidPtr(cached_local_ps)) local_ps = cached_local_ps;
                 }
 
                 // 3. FAST HOT PASS (~100Hz): Batch-read ONLY PersistentLevel (Characters, Throwables, Dynamic Drops!)
@@ -3394,6 +3480,7 @@ static void ReaderThreadMain() {
                             BatchReadClassPtrs(cli, aptrs, cls_ptrs);
 
                             std::unordered_set<uint64_t> all_char_ptrs;
+                            std::unordered_set<uint64_t> all_weapon_ptrs;
                             if (ws.local_pawn != 0) all_char_ptrs.insert(ws.local_pawn);
                             std::vector<byte_mem::Vec3> char_positions;
                             struct PendingLootItem { ActorSnap snap; uint64_t owner; uint64_t attach_owner; };
@@ -3473,18 +3560,25 @@ static void ReaderThreadMain() {
                                             label = (cfg.esp_show_ai_names && !pit->second.name.empty()) ? pit->second.name : "BOT PMC";
                                         }
                                     } else if (cm.is_ai_char) {
+                                        uint8_t safe_keeper = 0, sq_type = 0, b_act = 0;
+                                        cli.Read<uint8_t>(ap + ro.sgai_safe_keeper, safe_keeper);
+                                        cli.Read<uint8_t>(ap + ro.sgai_squad_type, sq_type);
+                                        if (ro.sgai_active != 0) cli.Read<uint8_t>(ap + ro.sgai_active, b_act);
+                                        std::string aname = ReadUe4FString(cli, ap + ro.sgai_name, 22);
+
+                                        // Skip unspawned pooled AI pawns parked in actor-pool holding point!
+                                        // (ab_live_debug_15.txt: pooled AI have SqType=0, bAct=0, AIName='BP_UamAICharacter_C_'!)
+                                        if (sq_type == 0U || aname.rfind("BP_", 0) == 0 || (b_act == 0U && aname.empty())) {
+                                            continue;
+                                        }
+
                                         int32_t ai_team = -1;
                                         cli.Read<int32_t>(ap + ro.sgai_team_index, ai_team);
                                         if (local_team_idx >= 0 && ai_team == local_team_idx) continue;
 
-                                        uint8_t safe_keeper = 0, sq_type = 1;
-                                        cli.Read<uint8_t>(ap + ro.sgai_safe_keeper, safe_keeper);
-                                        cli.Read<uint8_t>(ap + ro.sgai_squad_type, sq_type);
-                                        std::string aname = ReadUe4FString(cli, ap + ro.sgai_name, 22);
-
                                         const bool is_boss = (cm.name.find("Boss") != std::string::npos || safe_keeper != 0U);
                                         const bool is_bot_pmc = !is_boss && (
-                                            (sq_type != 0U && sq_type != 1U) ||
+                                            (sq_type != 1U) ||
                                             cm.name.find("PMC") != std::string::npos ||
                                             (!aname.empty() && !LooksLikeScavGuardName(aname)));
 
@@ -3499,8 +3593,14 @@ static void ReaderThreadMain() {
                                             label = "SCAV";
                                         }
                                     } else {
+                                        // Non-AI BP_UamCharacter_C NOT in GameState::PlayerArray = unpossessed pooled player slot!
+                                        // Only keep explicit Shooting Range / Training dummy targets.
+                                        if (cm.name.find("Range") == std::string::npos &&
+                                            cm.name.find("TargetDummy") == std::string::npos) {
+                                            continue;
+                                        }
                                         role = ROLE_SCAV;
-                                        label = (cm.name.find("Range") != std::string::npos) ? "RangeBot" : cm.clean_label;
+                                        label = "RangeBot";
                                     }
 
                                     if (!is_dead) {
@@ -3563,7 +3663,7 @@ static void ReaderThreadMain() {
                                             if (!inst.empty() && inst != "Container") clbl = inst;
                                         }
                                     }
-                                    ActorSnap cs{}; cs.actor = ap; cs.kind = ACTOR_CONTAINER; cs.rarity = cm.rarity; cs.category = cm.category; cs.label = std::move(clbl); cs.pos = pos; cs.dist_m = dist_m;
+                                    ActorSnap cs{}; cs.actor = ap; cs.kind = ACTOR_CONTAINER; cs.rarity = cm.rarity; cs.category = cm.category; cs.loot_prio = (cm.rarity == RARITY_GOLD) ? 4U : 3U; cs.label = std::move(clbl); cs.pos = pos; cs.dist_m = dist_m;
                                     pending_loot.push_back(PendingLootItem{ std::move(cs), own, attach_owner });
                                     continue;
                                 }
@@ -3583,15 +3683,27 @@ static void ReaderThreadMain() {
                                         cli.Read<uint64_t>(ap + gr.actor_owner_off, own);
                                         own = byte_mem::Client::UntagUserPtr(own);
                                     }
+                                    const bool is_main_wpn = (cm.name.find("MainWeapon") != std::string::npos || cm.name.find("SGWeapon") != std::string::npos);
+                                    const bool is_adapter  = (cm.name.find("Adapter") != std::string::npos);
+                                    if (is_main_wpn) all_weapon_ptrs.insert(ap);
+                                    if (is_adapter && attach_owner != 0ULL) continue; // Skip parts bolted onto a gun!
+                                    if (cm.name.find("MeleeWeapon") != std::string::npos && (own != 0ULL || attach_owner != 0ULL)) continue;
+
                                     std::string llbl = cm.clean_label;
-                                    if (llbl == "Adapter" || llbl == "Item" || llbl == "PickUp" || llbl == "Loot" || llbl == "LootBox" || llbl == "Med" || llbl == "Food" || llbl == "Misc") {
+                                    LootRarity lrar = cm.rarity;
+                                    if (is_main_wpn || llbl == "Adapter" || llbl == "Item" || llbl == "PickUp" ||
+                                        llbl == "Loot" || llbl == "LootBox" || llbl == "Med" || llbl == "Food" || llbl == "Misc") {
                                         uint32_t af = 0;
                                         if (cli.Read<uint32_t>(ap + ab::kUObjectNamePrivate, af)) {
-                                            std::string inst = CleanInstanceLabel(fnames.Get(cli, af));
-                                            if (!inst.empty() && inst != "None") llbl = inst;
+                                            std::string raw_i = fnames.Get(cli, af);
+                                            if (IsJunkOrPlaceDummyName(raw_i)) continue;
+                                            std::string inst = FormatDummyMeshItemName(raw_i, lrar);
+                                            if (!inst.empty() && inst != "Ground Item") llbl = inst;
                                         }
                                     }
-                                    ActorSnap ls{}; ls.actor = ap; ls.kind = ACTOR_LOOT_ITEM; ls.rarity = cm.rarity; ls.category = LCAT_GROUND; ls.label = std::move(llbl); ls.pos = pos; ls.dist_m = dist_m;
+                                    ActorSnap ls{}; ls.actor = ap; ls.kind = ACTOR_LOOT_ITEM; ls.rarity = lrar; ls.category = LCAT_GROUND;
+                                    ls.loot_prio = is_main_wpn ? 4U : (is_adapter ? 1U : 2U);
+                                    ls.label = std::move(llbl); ls.pos = pos; ls.dist_m = dist_m;
                                     pending_loot.push_back(PendingLootItem{ std::move(ls), own, attach_owner });
                                 }
                             }
@@ -3639,9 +3751,38 @@ static void ReaderThreadMain() {
                             // Filter & sort loot by distance + spatially deduplicate (1.2m) + cap to closest N!
                             std::vector<ActorSnap> clean_loot;
                             clean_loot.reserve(pending_loot.size());
+                            // Holding-point pile guard: suppress any >=3 characters stacked within 50cm (inactive actor pool!)
+                            if (ws.count_chars >= 3) {
+                                std::vector<bool> drop_c(ws.entities.size(), false);
+                                for (size_t i = 0; i < ws.entities.size(); ++i) {
+                                    if (ws.entities[i].kind != ACTOR_CHARACTER) continue;
+                                    int cluster = 1;
+                                    for (size_t j = 0; j < ws.entities.size(); ++j) {
+                                        if (i == j || ws.entities[j].kind != ACTOR_CHARACTER) continue;
+                                        const float dx = ws.entities[i].pos.x - ws.entities[j].pos.x;
+                                        const float dy = ws.entities[i].pos.y - ws.entities[j].pos.y;
+                                        const float dz = ws.entities[i].pos.z - ws.entities[j].pos.z;
+                                        if ((dx*dx + dy*dy + dz*dz) < (50.0f * 50.0f)) cluster++;
+                                    }
+                                    if (cluster >= 3) drop_c[i] = true;
+                                }
+                                std::vector<ActorSnap> kept_e;
+                                kept_e.reserve(ws.entities.size());
+                                ws.count_chars = 0; ws.count_pmcs = 0;
+                                for (size_t i = 0; i < ws.entities.size(); ++i) {
+                                    if (drop_c[i]) continue;
+                                    if (ws.entities[i].kind == ACTOR_CHARACTER) {
+                                        ws.count_chars++;
+                                        if (ws.entities[i].role == ROLE_PMC || ws.entities[i].role == ROLE_AI_PMC) ws.count_pmcs++;
+                                    }
+                                    kept_e.push_back(std::move(ws.entities[i]));
+                                }
+                                ws.entities.swap(kept_e);
+                            }
+
                             for (auto& pl : pending_loot) {
                                 if (pl.owner != 0ULL && all_char_ptrs.count(pl.owner)) continue;
-                                if (pl.attach_owner != 0ULL && all_char_ptrs.count(pl.attach_owner)) continue;
+                                if (pl.attach_owner != 0ULL && (all_char_ptrs.count(pl.attach_owner) || all_weapon_ptrs.count(pl.attach_owner))) continue;
                                 if (pl.snap.label != "Corpse") {
                                     bool on_body = false;
                                     for (const auto& cp : char_positions) {
@@ -3652,8 +3793,14 @@ static void ReaderThreadMain() {
                                 }
                                 clean_loot.push_back(std::move(pl.snap));
                             }
+                            // Sort by distance; when within 45cm, higher loot_prio (Weapon > Container > Item > Attachment) wins!
                             std::sort(clean_loot.begin(), clean_loot.end(),
-                                      [](const ActorSnap& a, const ActorSnap& b) { return a.dist_m < b.dist_m; });
+                                      [](const ActorSnap& a, const ActorSnap& b) {
+                                          if (std::fabs(a.dist_m - b.dist_m) < 0.45f && a.loot_prio != b.loot_prio) {
+                                              return a.loot_prio > b.loot_prio;
+                                          }
+                                          return a.dist_m < b.dist_m;
+                                      });
 
                             const size_t max_keep = static_cast<size_t>(std::clamp(static_cast<int>(cfg.loot_max_shown), 4, 48));
                             std::vector<byte_mem::Vec3> kept_pos;
@@ -3662,7 +3809,7 @@ static void ReaderThreadMain() {
                                 bool dup = false;
                                 for (const auto& kp : kept_pos) {
                                     const float dx = lt.pos.x - kp.x, dy = lt.pos.y - kp.y, dz = lt.pos.z - kp.z;
-                                    if ((dx*dx + dy*dy + dz*dz) < (35.0f * 35.0f)) { dup = true; break; }
+                                    if ((dx*dx + dy*dy + dz*dz) < (40.0f * 40.0f)) { dup = true; break; }
                                 }
                                 if (dup) continue;
                                 kept_pos.push_back(lt.pos);
@@ -4624,7 +4771,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.8", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.9", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "PID:%d | %s | Lvls:%d | Cam:%s",
                               ws.pid, ws.map_name.c_str(), ws.level_count, ws.cam.valid ? "OK" : "WAIT");
@@ -4703,7 +4850,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 two_col("##lr_g", "Red / Gold Tier", "Safes, Keys, High Loot", &cfg.loot_rarity_gold,
                         "##lr_p", "Purple Tier", "Cases, PCs, Rare Loot", &cfg.loot_rarity_purple);
                 two_col("##lr_b", "Blue Tier", "Bags, Tools, Corpses", &cfg.loot_rarity_blue,
-                        "##lr_w", "White / Junk Tier", "Food, Paper, Low Loot", &cfg.loot_rarity_white);
+                        "##lr_w", "White / Food & Junk", "Canned food, tape, fuse", &cfg.loot_rarity_white);
                 // Container Category Picker ("What to Open")
                 {
                     const ImVec2 sp = ImGui::GetCursorScreenPos();

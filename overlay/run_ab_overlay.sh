@@ -42,5 +42,5 @@ command -v app_process64 >/dev/null 2>&1 || APP_PROC="app_process"
 
 echo "[*] SELinux mode: $(getenforce 2>/dev/null || echo unknown)"
 echo "[*] libab_overlay.so: $(ls -lh "${TMP_DIR}/libab_overlay.so" 2>/dev/null)"
-echo "[*] Launching Arena Breakout v2.8 Read-Only Overlay as system_helper..."
+echo "[*] Launching Arena Breakout v2.9 Read-Only Overlay as system_helper..."
 CLASSPATH="${TMP_DIR}/byte_overlay.dex" "${APP_PROC}" "${TMP_DIR}" --nice-name=system_helper ByteOverlayHost "/dev/${DEV_NAME}" "${TMP_DIR}/libab_overlay.so"
