@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.11 Pure-External Visuals Overlay v2.7 (Live ClientDummyInventoryMgr Real Ground Loot, Zero Empty Spawn Spots, PiP ADS)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.12 Pure-External Visuals Overlay v2.8 (DummyItems TMap Real Ground Loot, Cam-Locked Distances, Zero Hidden/Animal Ghosts)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 117;
+static constexpr int kConfigVersion = 118;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -2025,7 +2025,11 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         cls.find("Climate") != std::string::npos ||
         cls.find("Sky") != std::string::npos ||
         cls.find("Light") != std::string::npos ||
-        cls.find("Audio") != std::string::npos) {
+        cls.find("Audio") != std::string::npos ||
+        cls.find("Animal") != std::string::npos ||
+        cls.find("Pigeon") != std::string::npos ||
+        cls.find("Bird") != std::string::npos ||
+        cls.find("Crow") != std::string::npos) {
         m.rejected = true;
         return m;
     }
@@ -2286,14 +2290,28 @@ struct CachedStaticLoot {
 struct DummyInvMgrCache {
     bool mgr_reflected = false;
     bool sm_reflected  = false;
-    uint32_t inv_count_off = 0x0308U;
-    uint32_t reuse_sm_off  = 0x0360U;
-    uint32_t reuse_sk_off  = 0x0370U;
-    uint32_t sm_asset_off  = 0U; // Reflected UStaticMeshComponent::StaticMesh
-    uint32_t sc_vis_off    = 0U; // Reflected USceneComponent::bVisible
-    uint8_t  sc_vis_mask   = 0U;
-    uint32_t sc_hid_off    = 0U; // Reflected USceneComponent::bHiddenInGame
-    uint8_t  sc_hid_mask   = 0U;
+    uint32_t inv_count_off   = 0x0308U;
+    uint32_t dummy_items_off = 0x0310U; // MapProperty DummyItems (TMap<Key, FDummyItem>)
+    uint32_t reuse_sm_off    = 0x0360U;
+    uint32_t reuse_sk_off    = 0x0370U;
+    uint32_t rt_to_inv_off   = 0x0380U; // MapProperty RuntimeIDToInventory
+    uint32_t sm_asset_off    = 0U;      // Reflected UStaticMeshComponent::StaticMesh
+    uint32_t sc_vis_off      = 0U;      // Reflected USceneComponent::bVisible
+    uint8_t  sc_vis_mask     = 0U;
+    uint32_t sc_hid_off      = 0U;      // Reflected USceneComponent::bHiddenInGame
+    uint8_t  sc_hid_mask     = 0U;
+};
+
+struct Ue4TMapHeader {
+    uint64_t data;
+    int32_t  num;
+    int32_t  max_cap;
+    uint32_t inline_bits[4];
+    uint64_t secondary_bits;
+    int32_t  num_bits;
+    int32_t  max_bits;
+    int32_t  first_free;
+    int32_t  num_free;
 };
 
 static void ReflectDummyInvMgrOnce(const byte_mem::Client& cli, CachedFNamePool& fn,
@@ -2306,8 +2324,10 @@ static void ReflectDummyInvMgrOnce(const byte_mem::Client& cli, CachedFNamePool&
         [&](const std::string&, const std::string& pn, const std::string& pt, uint32_t po, uint8_t) {
             seen++;
             if (pn == "InventoryCount" && pt == "IntProperty") dc.inv_count_off = po;
+            else if (pn == "DummyItems" && pt == "MapProperty") dc.dummy_items_off = po;
             else if (pn == "ReUseStaticMeshComponents" && pt == "ArrayProperty") dc.reuse_sm_off = po;
             else if (pn == "ReUseSKMeshComponents" && pt == "ArrayProperty") dc.reuse_sk_off = po;
+            else if (pn == "RuntimeIDToInventory" && pt == "MapProperty") dc.rt_to_inv_off = po;
         });
     if (seen >= 3) dc.mgr_reflected = true;
 }
@@ -2332,8 +2352,8 @@ static void ReflectStaticMeshCompOnce(const byte_mem::Client& cli, CachedFNamePo
     if (seen >= 8 && dc.sm_asset_off != 0) dc.sm_reflected = true;
 }
 
-// Reads EVERY real spawned ground/desk item (Silver Badge, Canned Stew, Braised Ribs, Portable Jack, WPR Tape, Keys, Gold Lion!)
-// directly from SGClientDummyInventoryMgr::ReUseStaticMeshComponents (+0x360) & ReUseSKMeshComponents (+0x370)!
+// Reads EVERY live loose ground/desk item (Silver Badge, Canned Carp, Canned Stew, Portable Jack, Gold Lion, Keys!)
+// directly from SGClientDummyInventoryMgr::DummyItems (+0x310 TMap) & RuntimeIDToInventory (+0x380 TMap)!
 static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNamePool& fn,
                                          uint64_t local_ps, const GlobalReflectionCache& gr,
                                          const RuntimeOffsets& ro, uint32_t loc_off,
@@ -2346,6 +2366,181 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
 
     ReflectDummyInvMgrOnce(cli, fn, dmgr, dc);
 
+    std::unordered_set<uint64_t> seen_objs;
+    seen_objs.reserve(512);
+
+    auto inspect_mesh_comp = [&](uint64_t comp, bool is_skeletal) -> bool {
+        if (!is_skeletal && !dc.sm_reflected) ReflectStaticMeshCompOnce(cli, fn, comp, dc);
+        const uint32_t asset_off = is_skeletal ? gr.skel_mesh_asset_off : dc.sm_asset_off;
+        if (asset_off == 0) return false;
+
+        if (dc.sc_vis_off != 0) {
+            uint8_t vb = 0;
+            if (cli.Read<uint8_t>(comp + dc.sc_vis_off, vb) && (vb & dc.sc_vis_mask) == 0U) return false;
+        }
+        if (dc.sc_hid_off != 0) {
+            uint8_t hb = 0;
+            if (cli.Read<uint8_t>(comp + dc.sc_hid_off, hb) && (hb & dc.sc_hid_mask) != 0U) return false;
+        }
+
+        uint64_t asset = 0;
+        if (!cli.Read<uint64_t>(comp + asset_off, asset) || !IsValidPtr(asset)) return false;
+        asset = byte_mem::Client::UntagUserPtr(asset);
+
+        byte_mem::Vec3 pos{};
+        if (!ReadSceneWorldPos(cli, comp, loc_off, gr, ro, pos)) return false;
+        const float dx = pos.x - local_pos.x, dy = pos.y - local_pos.y, dz = pos.z - local_pos.z;
+        const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+        if (dm < 0.15f || dm > max_dist_m) return false;
+
+        uint32_t af = 0;
+        std::string raw_nm;
+        if (cli.Read<uint32_t>(asset + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
+        if (raw_nm.empty() || raw_nm == "None") return false;
+
+        LootRarity rar = RARITY_BLUE;
+        std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
+        ActorSnap s{};
+        s.actor = comp; s.kind = ACTOR_LOOT_ITEM; s.rarity = rar; s.category = LCAT_GROUND;
+        s.label = std::move(lbl); s.pos = pos; s.dist_m = dm;
+        out_items.push_back(std::move(s));
+        return true;
+    };
+
+    // Generic TMap scanner: scans valid UObject* pointers inside DummyItems (+0x310) & RuntimeIDToInventory (+0x380)
+    // Supports BOTH UStaticMeshComponent*/USkeletalMeshComponent*, direct UStaticMesh* + inline FVector, AND AActor*!
+    auto scan_tmap_objects = [&](uint32_t map_off, size_t max_bytes) {
+        Ue4TMapHeader hdr{};
+        if (!cli.Read(dmgr + map_off, hdr)) return;
+        if (!IsValidPtr(hdr.data) || hdr.num <= 0 || hdr.num > 4096) return;
+        const uint64_t base = byte_mem::Client::UntagUserPtr(hdr.data);
+
+        // Read up to min(hdr.num * 96, max_bytes) in safe 2KB slices (stops cleanly at first unmapped page)
+        const size_t want_b = std::min<size_t>(static_cast<size_t>(hdr.num) * 96U, max_bytes);
+        std::vector<uint8_t> raw(want_b, 0U);
+        size_t got = 0;
+        while (got < want_b) {
+            const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(2048U, want_b - got));
+            if (!cli.ReadRaw(base + got, raw.data() + got, chunk)) break;
+            got += chunk;
+        }
+        if (got < 24U) return;
+
+        // Collect unique candidate user pointers in 8-byte slots
+        std::vector<uint64_t> cand_ptrs;
+        std::vector<size_t> cand_offs;
+        cand_ptrs.reserve(512);
+        cand_offs.reserve(512);
+        for (size_t o = 0; o + 8U <= got && cand_ptrs.size() < 1024U; o += 8U) {
+            uint64_t p = 0;
+            std::memcpy(&p, raw.data() + o, 8);
+            if (!IsValidPtr(p)) continue;
+            p = byte_mem::Client::UntagUserPtr(p);
+            if ((p & 7ULL) != 0ULL) continue; // UObjects are always >= 8-byte aligned
+            if (seen_objs.insert(p).second) {
+                cand_ptrs.push_back(p);
+                cand_offs.push_back(o);
+            }
+        }
+        if (cand_ptrs.empty()) return;
+
+        // Batch-read ClassPrivate (+0x10) for all candidates in ~1-2 ioctls!
+        std::vector<uint64_t> cls_ptrs(cand_ptrs.size(), 0ULL);
+        std::vector<byte_batch_item> batch;
+        batch.reserve(BYTE_MAX_BATCH_OPS);
+        for (size_t b0 = 0; b0 < cand_ptrs.size(); b0 += BYTE_MAX_BATCH_OPS) {
+            const size_t n = std::min<size_t>(BYTE_MAX_BATCH_OPS, cand_ptrs.size() - b0);
+            batch.clear();
+            for (size_t i = 0; i < n; ++i) {
+                byte_batch_item it{};
+                it.target_addr = cand_ptrs[b0 + i] + ab::kUObjectClassPrivate;
+                it.user_buf = reinterpret_cast<uint64_t>(&cls_ptrs[b0 + i]);
+                it.size = 8U;
+                batch.push_back(it);
+            }
+            if (cli.BatchRead(batch)) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (batch[i].status != 0) cls_ptrs[b0 + i] = 0ULL;
+                    else cls_ptrs[b0 + i] = byte_mem::Client::UntagUserPtr(cls_ptrs[b0 + i]);
+                }
+            }
+        }
+
+        // Resolve each valid UObject by its Class name
+        std::unordered_map<uint64_t, std::string> cls_names;
+        for (size_t i = 0; i < cand_ptrs.size(); ++i) {
+            const uint64_t cp = cls_ptrs[i];
+            if (!IsValidPtr(cp)) continue;
+            auto it = cls_names.find(cp);
+            if (it == cls_names.end()) {
+                uint32_t fi = 0; std::string nm;
+                if (cli.Read<uint32_t>(cp + ab::kUObjectNamePrivate, fi)) nm = fn.Get(cli, fi);
+                it = cls_names.emplace(cp, std::move(nm)).first;
+            }
+            const std::string& cnm = it->second;
+            if (cnm.empty() || cnm == "None") continue;
+
+            const uint64_t obj = cand_ptrs[i];
+            if (cnm.find("StaticMeshComponent") != std::string::npos) {
+                inspect_mesh_comp(obj, false);
+            } else if (cnm.find("SkeletalMeshComponent") != std::string::npos) {
+                inspect_mesh_comp(obj, true);
+            } else if (cnm == "StaticMesh" || cnm == "SkeletalMesh") {
+                // Direct UStaticMesh* inside DummyItem struct -> find nearby world FVector within +/-0x40 bytes!
+                const size_t my_off = cand_offs[i];
+                const size_t lo = (my_off > 0x40U) ? (my_off - 0x40U) : 0U;
+                const size_t hi = std::min<size_t>(got, my_off + 0x40U);
+                for (size_t vo = lo; vo + 12U <= hi; vo += 4U) {
+                    float v[3] = {}; std::memcpy(v, raw.data() + vo, 12);
+                    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) continue;
+                    const float mag = std::fabs(v[0]) + std::fabs(v[1]) + std::fabs(v[2]);
+                    if (mag < 50.0f || mag > 2000000.0f) continue;
+                    const float dx = v[0] - local_pos.x, dy = v[1] - local_pos.y, dz = v[2] - local_pos.z;
+                    const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                    if (dm < 0.15f || dm > max_dist_m) continue;
+
+                    uint32_t af = 0; std::string raw_nm;
+                    if (cli.Read<uint32_t>(obj + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
+                    if (raw_nm.empty() || raw_nm == "None") break;
+                    LootRarity rar = RARITY_BLUE;
+                    std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
+                    ActorSnap s{};
+                    s.actor = obj; s.kind = ACTOR_LOOT_ITEM; s.rarity = rar; s.category = LCAT_GROUND;
+                    s.label = std::move(lbl); s.pos = { v[0], v[1], v[2] }; s.dist_m = dm;
+                    out_items.push_back(std::move(s));
+                    break;
+                }
+            } else if (cnm.find("BP_") == 0 || cnm.find("SGInventory") != std::string::npos || cnm.find("Item") != std::string::npos) {
+                // Live AActor* / SGInventory* pointer inside RuntimeIDToInventory
+                uint64_t rt = 0;
+                if (!cli.Read<uint64_t>(obj + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
+                byte_mem::Vec3 pos{};
+                if (!ReadSceneWorldPos(cli, rt, loc_off, gr, ro, pos)) continue;
+                const float dx = pos.x - local_pos.x, dy = pos.y - local_pos.y, dz = pos.z - local_pos.z;
+                const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                if (dm < 0.15f || dm > max_dist_m) continue;
+                if (gr.actor_hidden_off != 0) {
+                    uint8_t hb = 0;
+                    if (cli.Read<uint8_t>(obj + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) continue;
+                }
+                uint32_t af = 0; std::string raw_nm;
+                if (cli.Read<uint32_t>(obj + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
+                if (raw_nm.empty() || raw_nm == "None") raw_nm = cnm;
+                LootRarity rar = RARITY_BLUE;
+                std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
+                ActorSnap s{};
+                s.actor = obj; s.kind = ACTOR_LOOT_ITEM; s.rarity = rar; s.category = LCAT_GROUND;
+                s.label = std::move(lbl); s.pos = pos; s.dist_m = dm;
+                out_items.push_back(std::move(s));
+            }
+        }
+    };
+
+    // 1. Scan active DummyItems TMap (+0x310) & RuntimeIDToInventory TMap (+0x380)
+    scan_tmap_objects(dc.dummy_items_off, 65536U);
+    scan_tmap_objects(dc.rt_to_inv_off, 32768U);
+
+    // 2. Also scan ReUseStaticMeshComponents (+0x360) & ReUseSKMeshComponents (+0x370) if non-empty
     auto scan_mesh_array = [&](uint32_t arr_off, bool is_skeletal) {
         struct { uint64_t data; int32_t cnt; int32_t mx; } arr{};
         if (!cli.Read(dmgr + arr_off, arr) || !IsValidPtr(arr.data) || arr.cnt <= 0 || arr.cnt > 2048) return;
@@ -2353,57 +2548,12 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
         std::vector<uint64_t> comps(static_cast<size_t>(n), 0ULL);
         if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(arr.data), comps.data(),
                          static_cast<uint32_t>(comps.size() * 8U))) return;
-
         for (uint64_t raw_c : comps) {
             const uint64_t comp = byte_mem::Client::UntagUserPtr(raw_c);
-            if (!IsValidPtr(comp)) continue;
-
-            if (!is_skeletal && !dc.sm_reflected) {
-                ReflectStaticMeshCompOnce(cli, fn, comp, dc);
-            }
-            const uint32_t asset_off = is_skeletal ? gr.skel_mesh_asset_off : dc.sm_asset_off;
-            if (asset_off == 0) continue;
-
-            // Skip inactive / looted / hidden pooled mesh components!
-            if (dc.sc_vis_off != 0) {
-                uint8_t vb = 0;
-                if (cli.Read<uint8_t>(comp + dc.sc_vis_off, vb) && (vb & dc.sc_vis_mask) == 0U) continue;
-            }
-            if (dc.sc_hid_off != 0) {
-                uint8_t hb = 0;
-                if (cli.Read<uint8_t>(comp + dc.sc_hid_off, hb) && (hb & dc.sc_hid_mask) != 0U) continue;
-            }
-
-            uint64_t asset = 0;
-            if (!cli.Read<uint64_t>(comp + asset_off, asset) || !IsValidPtr(asset)) continue;
-            asset = byte_mem::Client::UntagUserPtr(asset);
-
-            byte_mem::Vec3 pos{};
-            if (!ReadSceneWorldPos(cli, comp, loc_off, gr, ro, pos)) continue;
-            const float dx = pos.x - local_pos.x, dy = pos.y - local_pos.y, dz = pos.z - local_pos.z;
-            const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
-            if (dm < 0.15f || dm > max_dist_m) continue;
-
-            uint32_t af = 0;
-            std::string raw_nm;
-            if (cli.Read<uint32_t>(asset + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
-            if (raw_nm.empty() || raw_nm == "None") continue;
-
-            LootRarity rar = RARITY_BLUE;
-            std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
-
-            ActorSnap s{};
-            s.actor = comp;
-            s.kind = ACTOR_LOOT_ITEM;
-            s.rarity = rar;
-            s.category = LCAT_GROUND;
-            s.label = std::move(lbl);
-            s.pos = pos;
-            s.dist_m = dm;
-            out_items.push_back(std::move(s));
+            if (!IsValidPtr(comp) || !seen_objs.insert(comp).second) continue;
+            inspect_mesh_comp(comp, is_skeletal);
         }
     };
-
     scan_mesh_array(dc.reuse_sm_off, false);
     scan_mesh_array(dc.reuse_sk_off, true);
 }
@@ -2418,7 +2568,9 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v2.7 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v2.8 Live Raid Debug ===\n");
+    std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
+                 ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cam.aspect_constraint, ws.root_loc_off);
     std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X\n",
@@ -2460,10 +2612,42 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             cli.Read(dmgr + dbg_dc.reuse_sk_off, sk_arr);
             std::vector<ActorSnap> live_mesh_items;
             ReadClientDummyInventoryLoot(cli, fn, local_ps, gr, ro, ws.root_loc_off, ws.local_pos, 40.0f, dbg_dc, live_mesh_items);
-            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx InvCnt=%d ReUseSM=%d ReUseSK=%d (sm=+0x%X vis=+0x%X/0x%02X hid=+0x%X/0x%02X) Active<=40m=%zu\n",
-                         static_cast<unsigned long long>(dmgr), inv_cnt, sm_arr.c, sk_arr.c,
-                         dbg_dc.sm_asset_off, dbg_dc.sc_vis_off, dbg_dc.sc_vis_mask,
-                         dbg_dc.sc_hid_off, dbg_dc.sc_hid_mask, live_mesh_items.size());
+            Ue4TMapHeader dm_hdr{}, rt_hdr{};
+            cli.Read(dmgr + dbg_dc.dummy_items_off, dm_hdr);
+            cli.Read(dmgr + dbg_dc.rt_to_inv_off, rt_hdr);
+            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx InvCnt=%d DummyItems(num=%d,max=%d,free=%d,data=0x%llx) RTToInv(num=%d,max=%d,data=0x%llx) ReUseSM=%d ReUseSK=%d Active<=40m=%zu\n",
+                         static_cast<unsigned long long>(dmgr), inv_cnt,
+                         dm_hdr.num, dm_hdr.max_cap, dm_hdr.num_free, static_cast<unsigned long long>(dm_hdr.data),
+                         rt_hdr.num, rt_hdr.max_cap, static_cast<unsigned long long>(rt_hdr.data),
+                         sm_arr.c, sk_arr.c, live_mesh_items.size());
+            auto dump_map_sample = [&](const char* tag, const Ue4TMapHeader& h) {
+                if (h.num <= 0 || !IsValidPtr(h.data)) return;
+                uint8_t mb[0xA0] = {};
+                if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(h.data), mb, sizeof(mb))) return;
+                std::fprintf(f, "  %s sample (+0x00..+0x98):\n", tag);
+                for (size_t o = 0; o < sizeof(mb); o += 16) {
+                    uint64_t q[2] = {}; float fl[4] = {};
+                    std::memcpy(q, mb + o, 16); std::memcpy(fl, mb + o, 16);
+                    std::string pnote;
+                    for (int k = 0; k < 2; ++k) {
+                        if (IsValidPtr(q[k]) && (q[k] & 7ULL) == 0ULL) {
+                            uint64_t uc = 0; uint32_t cf = 0, of = 0;
+                            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(q[k]) + ab::kUObjectClassPrivate, uc) && IsValidPtr(uc)) {
+                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(uc) + ab::kUObjectNamePrivate, cf);
+                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(q[k]) + ab::kUObjectNamePrivate, of);
+                                pnote += " [" + fn.Get(cli, cf) + ":" + fn.Get(cli, of) + "]";
+                            }
+                        }
+                    }
+                    std::fprintf(f, "    +0x%02zX: %016llx %016llx | f=(%.1f,%.1f,%.1f,%.1f)%s\n",
+                                 o, static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]),
+                                 std::isfinite(fl[0]) ? fl[0] : 0.0f, std::isfinite(fl[1]) ? fl[1] : 0.0f,
+                                 std::isfinite(fl[2]) ? fl[2] : 0.0f, std::isfinite(fl[3]) ? fl[3] : 0.0f,
+                                 pnote.c_str());
+                }
+            };
+            dump_map_sample("DummyItems", dm_hdr);
+            dump_map_sample("RTToInv", rt_hdr);
             std::sort(live_mesh_items.begin(), live_mesh_items.end(),
                       [](const ActorSnap& a, const ActorSnap& b) { return a.dist_m < b.dist_m; });
             for (size_t li = 0; li < std::min<size_t>(live_mesh_items.size(), 15U); ++li) {
@@ -3009,7 +3193,14 @@ static void ReaderThreadMain() {
                         byte_mem::Vec3 lpos{};
                         if (cli.Read<byte_mem::Vec3>(lroot + verified_loc_off, lpos) &&
                             std::isfinite(lpos.x) && std::isfinite(lpos.y) && std::isfinite(lpos.z)) {
-                            ws.local_pos = lpos; ws.has_local_pos = true;
+                            const float cdx = lpos.x - ws.cam.loc.x;
+                            const float cdy = lpos.y - ws.cam.loc.y;
+                            const float cdz = lpos.z - ws.cam.loc.z;
+                            const float cam_err = std::sqrt(cdx*cdx + cdy*cdy + cdz*cdz);
+                            // In first-person Arena Breakout, LocalPawn root is always within ~3.5m of camera eye!
+                            if (cam_err <= 350.0f) {
+                                ws.local_pos = lpos; ws.has_local_pos = true;
+                            }
                         }
                     }
                 }
@@ -3259,6 +3450,10 @@ static void ReaderThreadMain() {
 
                                 // --- 2. Characters (PMC / BOSS / BOT PMC / SCAV) ---
                                 if (cm.is_character) {
+                                    if (gr.actor_hidden_off != 0) {
+                                        uint8_t hb = 0;
+                                        if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) continue;
+                                    }
                                     all_char_ptrs.insert(ap);
                                     char_positions.push_back(pos);
 
@@ -4429,7 +4624,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.7", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v2.8", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "PID:%d | %s | Lvls:%d | Cam:%s",
                               ws.pid, ws.map_name.c_str(), ws.level_count, ws.cam.valid ? "OK" : "WAIT");
