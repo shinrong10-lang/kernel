@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.12 Pure-External Visuals Overlay v3.12 (1ms Batched Root+0x310 Fast-Catcher, Exact Skeleton Base Shift, Zero-Pop-In Remote PMCs)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.13 Pure-External Visuals Overlay v3.13 (0.8ms CharMove+0xF4 Velocity Fast-Catch, Prone-Safe Ragdoll Guard, Live Yaw Skeletons)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 133;
+static constexpr int kConfigVersion = 134;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -2766,6 +2766,7 @@ struct RemotePlayerHold {
     bool has_foot_bone = false;
     byte_mem::Vec3 foot_pos{};
     std::chrono::steady_clock::time_point last_skel_tp{};
+    int flat_ticks = 0; // consecutive stationary <28cm collapsed-skeleton ticks (prone-safe!)
 };
 
 static void UpdateRemoteHoldOnLive(std::unordered_map<uint64_t, RemotePlayerHold>& cache,
@@ -2802,6 +2803,7 @@ static void UpdateRemoteHoldOnLive(std::unordered_map<uint64_t, RemotePlayerHold
         for (int k = 0; k < 4; ++k) h.quat[k] = live_q[k];
         h.has_quat = true;
     }
+    if ((h.vel.x*h.vel.x + h.vel.y*h.vel.y) > (45.0f * 45.0f)) h.flat_ticks = 0;
     h.ever_r320 = true;
     h.last_live_tp = now;
     h.last_step_tp = now;
@@ -2895,104 +2897,174 @@ static void SyncOrApplyHeldSkeleton(std::unordered_map<uint64_t, RemotePlayerHol
 }
 
 
+static bool IsConfirmedFlatRagdoll(std::unordered_map<uint64_t, RemotePlayerHold>& cache,
+                                   uint64_t ap, const ActorSnap& es) {
+    if (!es.has_head_bone || !es.has_foot_bone || es.bone_seg_count < 4) return false;
+    const float dz = std::fabs(es.head_pos.z - es.foot_pos.z);
+    const float hspd2 = es.vel.x * es.vel.x + es.vel.y * es.vel.y;
+    auto it = cache.find(ap);
+    if (dz < 28.0f && hspd2 < (40.0f * 40.0f)) {
+        if (it != cache.end()) {
+            if (++it->second.flat_ticks >= 5) return true;
+        }
+        return false;
+    }
+    if (it != cache.end()) it->second.flat_ticks = 0;
+    return false;
+}
+
 struct FastCatchTarget {
     uint64_t pawn = 0;
     uint64_t root = 0;
+    uint64_t char_move = 0;
     byte_mem::Vec3 raw_r154{};
 };
 
-// Sub-millisecond batched catcher for ACE's brief un-wiped Root+0x310 (ComponentToWorld) window:
-// Issues ONE single BYTE_IOC_BATCH_READ (~0.03ms for 8-12 remote human PMCs), updates remote_hold_cache
-// AND patches live g_eng.snap in-place the exact millisecond an enemy's Root+0x310 becomes valid!
+// Sub-millisecond (0.8ms) batched catcher for ACE's brief un-wiped Root+0x310 window:
+// Issues ONE single BYTE_IOC_BATCH_READ (~0.035ms) reading Root+0x310 + CharMove+0xF4 Vel + RepMove+0x0C Vel.
+// 1) Updates hold_cache & patches live g_eng.snap immediately on every R320 hit.
+// 2) Continuously steps velocity-held enemies in g_eng.snap even during scrubbed slices (zero sprint lag!).
+// 3) Sets out_new_target_caught=true if a brand-new enemy not yet in g_eng.snap wakes up -> immediate full-pass!
 static int FastCatchRemoteR320Batch(const byte_mem::Client& cli,
                                     const std::vector<FastCatchTarget>& targets,
-                                    uint64_t c2w_off, uint32_t rep_move_off,
+                                    uint64_t c2w_off, uint32_t move_vel_off, uint32_t rep_move_off,
                                     const byte_mem::Vec3& local_pos, float max_dist_m,
                                     std::unordered_map<uint64_t, RemotePlayerHold>& hold_cache,
                                     DecoyZoneTracker& decoy,
-                                    const std::chrono::steady_clock::time_point& now) {
+                                    const std::chrono::steady_clock::time_point& now,
+                                    bool& out_new_target_caught) {
+    out_new_target_caught = false;
     if (targets.empty() || c2w_off < 0x80ULL || c2w_off > 0x6F0ULL) return 0;
     const size_t n = std::min<size_t>(targets.size(), 16U);
     FTransform48 c2ws[16]{};
-    byte_mem::Vec3 vels[16]{};
-    const bool want_vel = (rep_move_off != 0);
+    byte_mem::Vec3 cm_vels[16]{};
+    byte_mem::Vec3 rep_vels[16]{};
+    int cm_idx[16];
+    int rep_idx[16];
+    int c2w_idx[16];
 
     std::vector<byte_batch_item> batch;
-    batch.reserve(n * (want_vel ? 2U : 1U));
+    batch.reserve(n * 3U);
     for (size_t i = 0; i < n; ++i) {
+        c2w_idx[i] = static_cast<int>(batch.size());
         byte_batch_item it{};
         it.target_addr = targets[i].root + c2w_off;
         it.user_buf = reinterpret_cast<uint64_t>(&c2ws[i]);
         it.size = sizeof(FTransform48);
         batch.push_back(it);
-        if (want_vel) {
-            byte_batch_item vit{};
-            vit.target_addr = targets[i].pawn + rep_move_off + 0x0CULL;
-            vit.user_buf = reinterpret_cast<uint64_t>(&vels[i]);
-            vit.size = sizeof(byte_mem::Vec3);
-            batch.push_back(vit);
+
+        cm_idx[i] = -1;
+        if (move_vel_off != 0 && IsValidPtr(targets[i].char_move)) {
+            cm_idx[i] = static_cast<int>(batch.size());
+            byte_batch_item cv{};
+            cv.target_addr = targets[i].char_move + move_vel_off;
+            cv.user_buf = reinterpret_cast<uint64_t>(&cm_vels[i]);
+            cv.size = sizeof(byte_mem::Vec3);
+            batch.push_back(cv);
+        }
+
+        rep_idx[i] = -1;
+        if (rep_move_off != 0) {
+            rep_idx[i] = static_cast<int>(batch.size());
+            byte_batch_item rv{};
+            rv.target_addr = targets[i].pawn + rep_move_off + 0x0CULL;
+            rv.user_buf = reinterpret_cast<uint64_t>(&rep_vels[i]);
+            rv.size = sizeof(byte_mem::Vec3);
+            batch.push_back(rv);
         }
     }
     if (!cli.BatchRead(batch)) return 0;
 
-    struct LivePatch { uint64_t pawn; byte_mem::Vec3 pos; byte_mem::Vec3 vel; float dist_m; };
+    struct LivePatch { uint64_t pawn; byte_mem::Vec3 pos; byte_mem::Vec3 vel; float dist_m; bool from_r320; };
     LivePatch patches[16]{};
     int patch_cnt = 0;
+    int r320_hits = 0;
+
+    auto extract_vel = [&](size_t i, byte_mem::Vec3& out_v) -> bool {
+        // Prefer live SGCharacterMovementComponent::Velocity (+0xF4), fallback to RepMove+0x0C
+        auto ok_v = [&](const byte_mem::Vec3& v, bool require_nz) -> bool {
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
+            const float s2 = v.x*v.x + v.y*v.y + v.z*v.z;
+            if (s2 >= (1600.0f * 1600.0f)) return false;
+            return !require_nz || s2 > 4.0f;
+        };
+        if (cm_idx[i] >= 0 && batch[static_cast<size_t>(cm_idx[i])].status == 0 && ok_v(cm_vels[i], true)) {
+            out_v = cm_vels[i]; return true;
+        }
+        if (rep_idx[i] >= 0 && batch[static_cast<size_t>(rep_idx[i])].status == 0 && ok_v(rep_vels[i], true)) {
+            out_v = rep_vels[i]; return true;
+        }
+        if (cm_idx[i] >= 0 && batch[static_cast<size_t>(cm_idx[i])].status == 0 && ok_v(cm_vels[i], false)) {
+            out_v = cm_vels[i]; return true;
+        }
+        if (rep_idx[i] >= 0 && batch[static_cast<size_t>(rep_idx[i])].status == 0 && ok_v(rep_vels[i], false)) {
+            out_v = rep_vels[i]; return true;
+        }
+        return false;
+    };
 
     for (size_t i = 0; i < n; ++i) {
-        const size_t bi = want_vel ? (i * 2U) : i;
-        if (batch[bi].status != 0) continue;
-        const FTransform48& rt = c2ws[i];
-        if (!std::isfinite(rt.tx) || !std::isfinite(rt.ty) || !std::isfinite(rt.tz)) continue;
-        if (std::fabs(rt.tx) > 1000000.0f || std::fabs(rt.ty) > 1000000.0f || std::fabs(rt.tz) > 1000000.0f) continue;
-        const float mag = std::fabs(rt.tx) + std::fabs(rt.ty) + std::fabs(rt.tz);
-        if (mag < 50.0f || mag > 2000000.0f) continue;
-
-        const byte_mem::Vec3 cp{ rt.tx, rt.ty, rt.tz };
-        if (decoy.IsNear(cp)) continue;
-
-        const float qn = rt.qx*rt.qx + rt.qy*rt.qy + rt.qz*rt.qz + rt.qw*rt.qw;
-        const bool q_ok = std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.20f;
-        const float dr = std::sqrt((cp.x - targets[i].raw_r154.x)*(cp.x - targets[i].raw_r154.x) +
-                                   (cp.y - targets[i].raw_r154.y)*(cp.y - targets[i].raw_r154.y) +
-                                   (cp.z - targets[i].raw_r154.z)*(cp.z - targets[i].raw_r154.z));
-        if (!q_ok && dr < 250.0f) continue;
-
-        const float dx = cp.x - local_pos.x, dy = cp.y - local_pos.y, dz = cp.z - local_pos.z;
-        const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
-        if (dm < 0.60f || dm > max_dist_m) continue;
-
-        if (dr > 5000.0f && (std::fabs(targets[i].raw_r154.x) + std::fabs(targets[i].raw_r154.y)) > 50.0f) {
-            decoy.Learn(targets[i].raw_r154);
-        }
-
-        bool has_v = false;
         byte_mem::Vec3 lv{};
-        if (want_vel && batch[bi + 1U].status == 0) {
-            const byte_mem::Vec3& rv = vels[i];
-            if (std::isfinite(rv.x) && std::isfinite(rv.y) && std::isfinite(rv.z) &&
-                (rv.x*rv.x + rv.y*rv.y + rv.z*rv.z) < (1600.0f * 1600.0f)) {
-                lv = rv; has_v = true;
+        const bool has_v = extract_vel(i, lv);
+
+        bool caught_r320 = false;
+        if (batch[static_cast<size_t>(c2w_idx[i])].status == 0) {
+            const FTransform48& rt = c2ws[i];
+            if (std::isfinite(rt.tx) && std::isfinite(rt.ty) && std::isfinite(rt.tz) &&
+                std::fabs(rt.tx) <= 1000000.0f && std::fabs(rt.ty) <= 1000000.0f && std::fabs(rt.tz) <= 1000000.0f) {
+                const float mag = std::fabs(rt.tx) + std::fabs(rt.ty) + std::fabs(rt.tz);
+                const byte_mem::Vec3 cp{ rt.tx, rt.ty, rt.tz };
+                if (mag >= 50.0f && mag <= 2000000.0f && !decoy.IsNear(cp)) {
+                    const float qn = rt.qx*rt.qx + rt.qy*rt.qy + rt.qz*rt.qz + rt.qw*rt.qw;
+                    const bool q_ok = std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.20f;
+                    const float dr = std::sqrt((cp.x - targets[i].raw_r154.x)*(cp.x - targets[i].raw_r154.x) +
+                                               (cp.y - targets[i].raw_r154.y)*(cp.y - targets[i].raw_r154.y) +
+                                               (cp.z - targets[i].raw_r154.z)*(cp.z - targets[i].raw_r154.z));
+                    if (q_ok || dr >= 250.0f) {
+                        const float dx = cp.x - local_pos.x, dy = cp.y - local_pos.y, dz = cp.z - local_pos.z;
+                        const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                        if (dm >= 0.60f && dm <= max_dist_m) {
+                            if (dr > 5000.0f && (std::fabs(targets[i].raw_r154.x) + std::fabs(targets[i].raw_r154.y)) > 50.0f) {
+                                decoy.Learn(targets[i].raw_r154);
+                            }
+                            const float qarr[4] = { rt.qx, rt.qy, rt.qz, rt.qw };
+                            UpdateRemoteHoldOnLive(hold_cache, targets[i].pawn, cp, qarr, q_ok, &lv, has_v, now);
+                            patches[patch_cnt++] = LivePatch{ targets[i].pawn, cp, has_v ? lv : hold_cache[targets[i].pawn].vel, dm, true };
+                            caught_r320 = true;
+                            r320_hits++;
+                        }
+                    }
+                }
             }
         }
-        const float qarr[4] = { rt.qx, rt.qy, rt.qz, rt.qw };
-        UpdateRemoteHoldOnLive(hold_cache, targets[i].pawn, cp, qarr, q_ok, &lv, has_v, now);
-        patches[patch_cnt++] = LivePatch{ targets[i].pawn, cp, has_v ? lv : hold_cache[targets[i].pawn].vel, dm };
+
+        // Even while R320 is scrubbed on this 0.8ms slice, step held enemies smoothly with fresh live velocity!
+        if (!caught_r320 && has_v) {
+            byte_mem::Vec3 hp{}; const float* hq = nullptr; const RemotePlayerHold* hent = nullptr;
+            if (TryHoldRemotePlayer(hold_cache, targets[i].pawn, now, &lv, true, nullptr, false, hp, hq, hent)) {
+                const float dx = hp.x - local_pos.x, dy = hp.y - local_pos.y, dz = hp.z - local_pos.z;
+                const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                if (dm >= 0.60f && dm <= max_dist_m) {
+                    patches[patch_cnt++] = LivePatch{ targets[i].pawn, hp, lv, dm, false };
+                }
+            }
+        }
     }
 
     if (patch_cnt > 0) {
         std::lock_guard<std::mutex> lk(g_eng.snap_mtx);
         for (int pi = 0; pi < patch_cnt; ++pi) {
+            bool found_in_snap = false;
             for (auto& e : g_eng.snap.entities) {
                 if (e.kind == ACTOR_CHARACTER && e.actor == patches[pi].pawn) {
+                    found_in_snap = true;
                     const float ox = patches[pi].pos.x - e.pos.x;
                     const float oy = patches[pi].pos.y - e.pos.y;
                     const float oz = patches[pi].pos.z - e.pos.z;
                     e.pos = patches[pi].pos;
                     e.vel = patches[pi].vel;
                     e.dist_m = patches[pi].dist_m;
-                    // Shift live skeleton in lockstep if displacement is sane (<4m)
-                    if ((ox*ox + oy*oy + oz*oz) < (400.0f * 400.0f)) {
+                    if ((ox*ox + oy*oy + oz*oz) < (450.0f * 450.0f)) {
                         if (e.has_head_bone) { e.head_pos.x += ox; e.head_pos.y += oy; e.head_pos.z += oz; }
                         if (e.has_foot_bone) { e.foot_pos.x += ox; e.foot_pos.y += oy; e.foot_pos.z += oz; }
                         for (int bi = 0; bi < e.bone_seg_count; ++bi) {
@@ -3003,10 +3075,13 @@ static int FastCatchRemoteR320Batch(const byte_mem::Client& cli,
                     break;
                 }
             }
+            if (!found_in_snap && patches[pi].from_r320) {
+                out_new_target_caught = true;
+            }
         }
         g_eng.snap.snap_tp = now;
     }
-    return patch_cnt;
+    return r320_hits;
 }
 
 struct CachedStaticLoot {
@@ -3373,7 +3448,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.12 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.13 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -4881,13 +4956,22 @@ static void ReaderThreadMain() {
                                     const byte_mem::Vec3 raw_r154 = pos;
                                     bool got_live_r320 = false;
                                     bool used_hold = false;
+                                    float live_yaw_q[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                                    bool has_live_yaw_q = false;
                                     const float* hold_quat = nullptr;
                                     const RemotePlayerHold* hold_entry = nullptr;
                                     if (!cm.is_ai_char && ws.has_local_pos) {
                                         const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
                                         byte_mem::Vec3 live_mp{}, live_v{};
                                         float live_q[4] = {}; bool has_lq = false, has_lv = false;
-                                        if (fast_catch_targets.size() < 16U) fast_catch_targets.push_back(FastCatchTarget{ ap, root, raw_r154 });
+                                        if (fast_catch_targets.size() < 16U) {
+                                            uint64_t cm_ptr = 0;
+                                            if (gr.char_move_comp_off != 0) {
+                                                cli.Read<uint64_t>(ap + gr.char_move_comp_off, cm_ptr);
+                                                cm_ptr = byte_mem::Client::UntagUserPtr(cm_ptr);
+                                            }
+                                            fast_catch_targets.push_back(FastCatchTarget{ ap, root, cm_ptr, raw_r154 });
+                                        }
                                         if (TryReadLiveMeshWorldPos(cli, ap, root, m_off, gr, ro, skel, raw_r154, ws.local_pos, live_mp, live_q, &has_lq, &live_v, &has_lv, &decoy_zone)) {
                                             const float dr = std::sqrt((live_mp.x - raw_r154.x)*(live_mp.x - raw_r154.x) +
                                                                        (live_mp.y - raw_r154.y)*(live_mp.y - raw_r154.y) +
@@ -4911,6 +4995,10 @@ static void ReaderThreadMain() {
                                             used_hold = true;
                                             const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                             dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                        }
+                                        if (has_lq) {
+                                            for (int k = 0; k < 4; ++k) live_yaw_q[k] = live_q[k];
+                                            has_live_yaw_q = true;
                                         }
                                     }
                                     all_char_ptrs.insert(ap);
@@ -5051,10 +5139,10 @@ static void ReaderThreadMain() {
                                     }
 
                                     if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f) {
-                                        ReadCharacterSkeleton(cli, fnames, ap, root, cm, gr, ro, verified_loc_off, skel, es, hold_quat);
-                                        // Instant Deathmatch ragdoll filter: dead body collapses flat (head - foot < 52cm)!
-                                        if (es.has_head_bone && es.has_foot_bone && es.bone_seg_count >= 4 &&
-                                            std::fabs(es.head_pos.z - es.foot_pos.z) < 52.0f) {
+                                        const float* skel_q = has_live_yaw_q ? live_yaw_q : hold_quat;
+                                        ReadCharacterSkeleton(cli, fnames, ap, root, cm, gr, ro, verified_loc_off, skel, es, skel_q);
+                                        // Prone-safe two-factor ragdoll filter: requires stationary flat <28cm for >=5 ticks!
+                                        if (IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
                                             remote_hold_cache.erase(ap);
                                             ws.count_dead_filtered++;
                                             continue;
@@ -5112,13 +5200,22 @@ static void ReaderThreadMain() {
                                 byte_mem::Vec3 pos = raw_r154;
                                 bool got_live_r320 = false;
                                 bool used_hold = false;
+                                float live_yaw_q[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                                bool has_live_yaw_q = false;
                                 const float* hold_quat = nullptr;
                                 const RemotePlayerHold* hold_entry = nullptr;
                                 if (ws.has_local_pos) {
                                     const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
                                     byte_mem::Vec3 live_mp{}, live_v{};
                                     float live_q[4] = {}; bool has_lq = false, has_lv = false;
-                                    if (fast_catch_targets.size() < 16U) fast_catch_targets.push_back(FastCatchTarget{ ap, rt, raw_r154 });
+                                    if (fast_catch_targets.size() < 16U) {
+                                        uint64_t cm_ptr = 0;
+                                        if (gr.char_move_comp_off != 0) {
+                                            cli.Read<uint64_t>(ap + gr.char_move_comp_off, cm_ptr);
+                                            cm_ptr = byte_mem::Client::UntagUserPtr(cm_ptr);
+                                        }
+                                        fast_catch_targets.push_back(FastCatchTarget{ ap, rt, cm_ptr, raw_r154 });
+                                    }
                                     if (TryReadLiveMeshWorldPos(cli, ap, rt, m_off, gr, ro, skel, raw_r154, ws.local_pos, live_mp, live_q, &has_lq, &live_v, &has_lv, &decoy_zone)) {
                                         const float dr = std::sqrt((live_mp.x - raw_r154.x)*(live_mp.x - raw_r154.x) +
                                                                    (live_mp.y - raw_r154.y)*(live_mp.y - raw_r154.y) +
@@ -5138,6 +5235,10 @@ static void ReaderThreadMain() {
                                         used_hold = true;
                                     } else if (!has_r154 || remote_hold_cache.count(ap) != 0 || decoy_zone.IsNear(raw_r154)) {
                                         continue;
+                                    }
+                                    if (has_lq) {
+                                        for (int k = 0; k < 4; ++k) live_yaw_q[k] = live_q[k];
+                                        has_live_yaw_q = true;
                                     }
                                 }
 
@@ -5166,9 +5267,9 @@ static void ReaderThreadMain() {
                                     }
                                 }
                                 if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f) {
-                                    ReadCharacterSkeleton(cli, fnames, ap, rt, cm, gr, ro, verified_loc_off, skel, es, hold_quat);
-                                    if (es.has_head_bone && es.has_foot_bone && es.bone_seg_count >= 4 &&
-                                        std::fabs(es.head_pos.z - es.foot_pos.z) < 52.0f) {
+                                    const float* skel_q = has_live_yaw_q ? live_yaw_q : hold_quat;
+                                    ReadCharacterSkeleton(cli, fnames, ap, rt, cm, gr, ro, verified_loc_off, skel, es, skel_q);
+                                    if (IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
                                         remote_hold_cache.erase(ap);
                                         ws.count_dead_filtered++;
                                         continue;
@@ -5352,6 +5453,8 @@ static void ReaderThreadMain() {
                             }
 
                             if (g_eng.dump_debug_req.exchange(false)) {
+                                ws.fast_catch_hits = fast_catch_total_hits;
+                                ws.fast_catch_targets = static_cast<int>(fast_catch_targets.size());
                                 DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, active_net_ps, live_dummy_mgr, verified_levels_off, aptrs, static_loot_cache);
                             }
                         }
@@ -5372,24 +5475,30 @@ static void ReaderThreadMain() {
             g_eng.snap = std::move(ws);
         }
 
-        const int target_ms = (cached_pid <= 0 || cached_gworld == 0) ? 100 : (want_chars ? 7 : 20);
+        const int target_ms = (cached_pid <= 0 || cached_gworld == 0) ? 100 : (want_chars ? 10 : 20);
         const auto wake_tp = loop_start + std::chrono::milliseconds(target_ms);
+        bool fast_wake_new = false;
         if (want_chars && cached_pid > 0 && cached_gworld != 0 && !fast_catch_targets.empty()) {
-            // 1ms batched Root+0x310 window-catcher (~0.03ms/slice): grabs ACE's brief un-wiped frame window immediately!
+            // 0.8ms batched Root+0x310 + CharMove+0xF4 Velocity catcher (~800Hz enemy polling, >=4 slices/tick):
+            // Catches ACE's 1-3ms un-wiped window on every 60FPS frame AND continuously steps held enemies!
             byte_mem::Vec3 cur_lpos{};
             { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); cur_lpos = g_eng.snap.local_pos; }
-            while (g_eng.running.load(std::memory_order_relaxed)) {
+            int slices = 0;
+            while (g_eng.running.load(std::memory_order_relaxed) && slices < 10) {
                 const auto sub_now = std::chrono::steady_clock::now();
-                if (sub_now + std::chrono::milliseconds(1) >= wake_tp) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (slices >= 4 && sub_now + std::chrono::microseconds(800) >= wake_tp) break;
+                std::this_thread::sleep_for(std::chrono::microseconds(800));
+                ++slices;
                 const auto catch_now = std::chrono::steady_clock::now();
+                bool new_caught = false;
                 const int hits = FastCatchRemoteR320Batch(
-                    cli, fast_catch_targets, ro.mesh_comp_to_world, gr.actor_rep_move_off,
-                    cur_lpos, cfg.player_max_dist, remote_hold_cache, decoy_zone, catch_now);
+                    cli, fast_catch_targets, ro.mesh_comp_to_world, gr.move_vel_off, gr.actor_rep_move_off,
+                    cur_lpos, cfg.player_max_dist, remote_hold_cache, decoy_zone, catch_now, new_caught);
                 fast_catch_total_hits += static_cast<uint64_t>(hits);
+                if (new_caught) { fast_wake_new = true; break; }
             }
         }
-        if (std::chrono::steady_clock::now() < wake_tp) {
+        if (!fast_wake_new && std::chrono::steady_clock::now() < wake_tp) {
             std::this_thread::sleep_until(wake_tp);
         }
     }
@@ -6409,9 +6518,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.12")
+        // Right: Brand Signature ("BYTE UE4 · v3.13")
         {
-            const char* brand = "BYTE UE4 · v3.12";
+            const char* brand = "BYTE UE4 · v3.13";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
