@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.3 Pure-External Visuals Overlay v3.3 (Fixed DType=3 Killing All Live PMCs, Direct PlayerArray PMC Pass, Clean Names)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.4 Pure-External Visuals Overlay v3.4 (Live Mesh/Gear Remote PMC Pos, FastRepProxy Support, Zero 131m Sky Cluster)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 124;
+static constexpr int kConfigVersion = 125;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -947,6 +947,7 @@ struct CachedClassMeta {
     bool is_throwable   = false;
     bool is_spawn_point = false; // Static LootLoose_* map spawn-point placeholder
     bool is_dummy_inv_mgr = false; // SGClientDummyInventoryMgr actor in PersistentLevel
+    bool is_char_proxy    = false; // SGCharacterFastRepProxy / SGCharacterProxy
     LootRarity rarity   = RARITY_BLUE;
     LootCategory category = LCAT_GROUND;
     bool rejected       = false;
@@ -2086,7 +2087,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         cls.find("PlayerState") != std::string::npos ||
         cls.find("Camera") != std::string::npos ||
         cls.find("Preview") != std::string::npos ||
-        cls.find("Proxy") != std::string::npos ||
+        (cls.find("Proxy") != std::string::npos && cls.find("SGCharacter") == std::string::npos) ||
         cls.find("CaptureActor") != std::string::npos ||
         cls.find("SharedSecure") != std::string::npos ||
         cls.find("Pooled") != std::string::npos ||
@@ -2160,6 +2161,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         m.is_throwable = true; m.clean_label = CleanClassLabel(cls);
     } else if (m.is_character || cls.find("Character") != std::string::npos || cls.find("TargetDummy") != std::string::npos || cls.find("RangeDummy") != std::string::npos) {
         m.is_character = true;
+        if (cls.find("Proxy") != std::string::npos) m.is_char_proxy = true;
         if (cls.find("AI") != std::string::npos || cls.find("Bot") != std::string::npos || cls.find("Scav") != std::string::npos) {
             m.is_ai_char = true;
         }
@@ -2362,6 +2364,64 @@ static bool ReadSceneWorldPos(const byte_mem::Client& cli, uint64_t root,
             } else {
                 out_pos = ppos;
             }
+            return true;
+        }
+    }
+    return false;
+}
+
+
+// Checks Mesh->Bounds.Origin (+0x138), Mesh->ComponentToWorld (+0x320 / sc.c2w_off+0x10), and Root->Bounds.Origin (+0x138).
+// When remote human players (BP_PersonalBattleCharacter_C / BP_UamCharacter_C) have a frozen/decoy RootComponent+0x154
+// in a distant sky staging box (~131m), UE4's active rendered Mesh still carries live ground world coordinates!
+static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, uint64_t root,
+                                    uint32_t mesh_off, const RuntimeOffsets& ro, const SkeletonCalib& sc,
+                                    const byte_mem::Vec3& root_pos, const byte_mem::Vec3& local_pos,
+                                    byte_mem::Vec3& out_pos) {
+    auto valid_live_candidate = [&](const byte_mem::Vec3& cand) -> bool {
+        if (!std::isfinite(cand.x) || !std::isfinite(cand.y) || !std::isfinite(cand.z)) return false;
+        const float mag = std::fabs(cand.x) + std::fabs(cand.y) + std::fabs(cand.z);
+        if (mag < 25.0f || mag > 2000000.0f) return false;
+        const float dr = std::sqrt((cand.x - root_pos.x)*(cand.x - root_pos.x) +
+                                   (cand.y - root_pos.y)*(cand.y - root_pos.y) +
+                                   (cand.z - root_pos.z)*(cand.z - root_pos.z));
+        // Only override when candidate diverges > 3.0m from stale root_pos AND is closer/reasonable vs local_pos
+        if (dr < 300.0f) return false;
+        const float dl = std::sqrt((cand.x - local_pos.x)*(cand.x - local_pos.x) +
+                                   (cand.y - local_pos.y)*(cand.y - local_pos.y) +
+                                   (cand.z - local_pos.z)*(cand.z - local_pos.z));
+        return dl >= 75.0f && dl <= 45000.0f;
+    };
+
+    uint64_t mesh = 0;
+    if (mesh_off != 0 && cli.Read<uint64_t>(pawn + mesh_off, mesh) && IsValidPtr(mesh)) {
+        mesh = byte_mem::Client::UntagUserPtr(mesh);
+        // 1. Mesh->Bounds.Origin (+0x138 — updated every render frame for frustum culling!)
+        byte_mem::Vec3 mb{};
+        if (cli.Read<byte_mem::Vec3>(mesh + 0x138ULL, mb) && valid_live_candidate(mb)) {
+            out_pos = mb;
+            return true;
+        }
+        // 2. Mesh->ComponentToWorld.Translation
+        const uint64_t c2w_off = (sc.c2w_off != 0) ? sc.c2w_off : ro.mesh_comp_to_world;
+        if (c2w_off >= 0x80ULL && c2w_off <= 0x6F0ULL) {
+            FTransform48 t{};
+            if (cli.Read(mesh + c2w_off, t)) {
+                const float qn = t.qx*t.qx + t.qy*t.qy + t.qz*t.qz + t.qw*t.qw;
+                byte_mem::Vec3 ct{ t.tx, t.ty, t.tz + 88.0f };
+                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f && valid_live_candidate(ct)) {
+                    out_pos = ct;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Root->Bounds.Origin (+0x138)
+    if (IsValidPtr(root)) {
+        byte_mem::Vec3 rb{};
+        if (cli.Read<byte_mem::Vec3>(root + 0x138ULL, rb) && valid_live_candidate(rb)) {
+            out_pos = rb;
             return true;
         }
     }
@@ -2732,7 +2792,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.3 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.4 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -3065,6 +3125,102 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                 }
             }
             break;
+        }
+    }
+
+    // Deep Remote-Player Forensic Probe (proves exact live position source for BP_PersonalBattleCharacter_C / BP_UamCharacter_C!)
+    {
+        std::fprintf(f, "\n--- Remote Player Position Forensics (Dogtags / Proxies / Pawn+Root+Mesh <110m FVectors) ---\n");
+        // 1. Worn Dogtags & MainWeapons (<80m, Own=1) with exact Owner pointer & Class!
+        int dg_n = 0;
+        for (uint64_t ap : aptrs) {
+            if (!IsValidPtr(ap) || dg_n >= 16) continue;
+            ap = byte_mem::Client::UntagUserPtr(ap);
+            uint64_t cls = 0, rt = 0;
+            if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cls) || !IsValidPtr(cls)) continue;
+            uint32_t cf = 0; std::string cnm;
+            if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(cls) + ab::kUObjectNamePrivate, cf)) cnm = fn.Get(cli, cf);
+            const bool is_proxy = (cnm.find("Proxy") != std::string::npos && cnm.find("Character") != std::string::npos);
+            const bool is_gear  = (cnm.find("Dogtag") != std::string::npos || cnm.find("MainWeapon") != std::string::npos);
+            if (!is_proxy && !is_gear) continue;
+            if (!cli.Read<uint64_t>(ap + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
+            byte_mem::Vec3 p{}; uint64_t att_own = 0;
+            if (!ReadSceneWorldPos(cli, rt, ws.root_loc_off, gr, ro, p, &att_own)) continue;
+            const float dm = std::sqrt((p.x - ws.local_pos.x)*(p.x - ws.local_pos.x) +
+                                       (p.y - ws.local_pos.y)*(p.y - ws.local_pos.y) +
+                                       (p.z - ws.local_pos.z)*(p.z - ws.local_pos.z)) * 0.01f;
+            if (!is_proxy && (dm < 2.0f || dm > 85.0f)) continue;
+            uint64_t own = 0;
+            if (gr.has_owner) { cli.Read<uint64_t>(ap + gr.actor_owner_off, own); own = byte_mem::Client::UntagUserPtr(own); }
+            std::string own_cls = "NULL";
+            if (IsValidPtr(own)) {
+                uint64_t ocp = 0; uint32_t ocf = 0;
+                if (cli.Read<uint64_t>(own + ab::kUObjectClassPrivate, ocp) && IsValidPtr(ocp) &&
+                    cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ocp) + ab::kUObjectNamePrivate, ocf)) {
+                    own_cls = fn.Get(cli, ocf);
+                }
+            }
+            std::fprintf(f, "  %5.1fm Class=%-28s Ptr=0x%llx Owner=0x%llx(%s) AttOwn=0x%llx Pos=(%.0f,%.0f,%.0f)\n",
+                         dm, cnm.c_str(), static_cast<unsigned long long>(ap),
+                         static_cast<unsigned long long>(own), own_cls.c_str(),
+                         static_cast<unsigned long long>(att_own), p.x, p.y, p.z);
+            dg_n++;
+        }
+
+        // 2. Inspect first enemy non-AI PlayerArray pawn's Root, Mesh, Bounds, C2W & any <110m FVector!
+        uint64_t gs = 0;
+        if (ws.gworld != 0 && cli.Read<uint64_t>(ws.gworld + ro.world_game_state, gs) && IsValidPtr(gs)) {
+            struct { uint64_t data; int32_t cnt; int32_t max; } pa{};
+            if (cli.Read(byte_mem::Client::UntagUserPtr(gs) + ro.gs_player_array, pa) && IsValidPtr(pa.data) && pa.cnt > 0 && pa.cnt <= 128) {
+                std::vector<uint64_t> ps_ptrs(static_cast<size_t>(std::min<int32_t>(pa.cnt, 16)), 0ULL);
+                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(pa.data), ps_ptrs.data(), static_cast<uint32_t>(ps_ptrs.size() * 8U))) {
+                    for (uint64_t raw_ps : ps_ptrs) {
+                        uint64_t ps = byte_mem::Client::UntagUserPtr(raw_ps);
+                        if (!IsValidPtr(ps) || ps == local_ps) continue;
+                        uint64_t ep = 0;
+                        cli.Read<uint64_t>(ps + ro.ps_pawn_private, ep);
+                        ep = byte_mem::Client::UntagUserPtr(ep);
+                        if (!IsValidPtr(ep) || ep == ws.local_pawn) continue;
+
+                        uint64_t ert = 0, emesh = 0;
+                        cli.Read<uint64_t>(ep + ro.actor_root_comp, ert); ert = byte_mem::Client::UntagUserPtr(ert);
+                        cli.Read<uint64_t>(ep + gr.char_mesh_off, emesh); emesh = byte_mem::Client::UntagUserPtr(emesh);
+                        byte_mem::Vec3 r154{}, r138{}, m138{}, m320{};
+                        if (IsValidPtr(ert)) { cli.Read(ert + ws.root_loc_off, r154); cli.Read(ert + 0x138ULL, r138); }
+                        if (IsValidPtr(emesh)) { cli.Read(emesh + 0x138ULL, m138); cli.Read(emesh + ro.mesh_comp_to_world + 0x10ULL, m320); }
+                        std::fprintf(f, "  EnemyPawn=0x%llx Root=0x%llx Mesh=0x%llx\n",
+                                     static_cast<unsigned long long>(ep), static_cast<unsigned long long>(ert), static_cast<unsigned long long>(emesh));
+                        std::fprintf(f, "    Root+0x%X=(%.1f,%.1f,%.1f) RootBounds+0x138=(%.1f,%.1f,%.1f)\n",
+                                     ws.root_loc_off, r154.x, r154.y, r154.z, r138.x, r138.y, r138.z);
+                        std::fprintf(f, "    MeshBounds+0x138=(%.1f,%.1f,%.1f) MeshC2W+0x320=(%.1f,%.1f,%.1f)\n",
+                                     m138.x, m138.y, m138.z, m320.x, m320.y, m320.z);
+
+                        auto scan_near_vecs = [&](const char* tag, uint64_t base_ptr, size_t len) {
+                            if (!IsValidPtr(base_ptr)) return;
+                            std::vector<uint8_t> buf(len, 0U);
+                            for (size_t o = 0; o < len; o += 0x200) {
+                                cli.ReadRaw(base_ptr + o, buf.data() + o, static_cast<uint32_t>(std::min<size_t>(0x200, len - o)));
+                            }
+                            int hits = 0;
+                            for (size_t o = 0x28; o + 12 <= len && hits < 8; o += 4) {
+                                float v[3] = {}; std::memcpy(v, buf.data() + o, 12);
+                                if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) continue;
+                                const float dm = std::sqrt((v[0]-ws.local_pos.x)*(v[0]-ws.local_pos.x) +
+                                                           (v[1]-ws.local_pos.y)*(v[1]-ws.local_pos.y) +
+                                                           (v[2]-ws.local_pos.z)*(v[2]-ws.local_pos.z)) * 0.01f;
+                                if (dm >= 2.0f && dm <= 115.0f) {
+                                    std::fprintf(f, "    %s+0x%03zX: (%.1f,%.1f,%.1f) Dist=%.1fm\n", tag, o, v[0], v[1], v[2], dm);
+                                    hits++;
+                                }
+                            }
+                        };
+                        scan_near_vecs("Pawn", ep, 0x600);
+                        scan_near_vecs("Root", ert, 0x380);
+                        scan_near_vecs("Mesh", emesh, 0x380);
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -3727,6 +3883,8 @@ static void ReaderThreadMain() {
                             std::unordered_set<uint64_t> all_weapon_ptrs;
                             if (ws.local_pawn != 0) all_char_ptrs.insert(ws.local_pawn);
                             std::vector<byte_mem::Vec3> char_positions;
+                            struct OwnerGearPos { byte_mem::Vec3 pos{}; uint8_t prio = 0; };
+                            std::unordered_map<uint64_t, OwnerGearPos> owner_live_pos_map;
                             struct PendingLootItem { ActorSnap snap; uint64_t owner; uint64_t attach_owner; };
                             std::vector<PendingLootItem> pending_loot;
                             ws.entities.reserve(128);
@@ -3780,6 +3938,30 @@ static void ReaderThreadMain() {
                                 if (dist_m < 0.20f) continue;
                                 if (cm.is_character && dist_m < 0.75f) continue;
 
+                                // Record live world position of worn player gear (Dogtag/Weapon/Vest -> Owner pawn!)
+                                // Used to recover remote human PMC positions if RootComponent+0x154 is stuck in sky staging!
+                                if (!cm.is_character && gr.has_owner) {
+                                    uint8_t gprio = 0;
+                                    if (cm.name.find("Dogtag") != std::string::npos) gprio = 4;
+                                    else if (cm.name.find("MainWeapon") != std::string::npos) gprio = 3;
+                                    else if (cm.name.find("Vest") != std::string::npos || cm.name.find("Helmet") != std::string::npos) gprio = 2;
+                                    else if (cm.name.find("MeleeWeapon") != std::string::npos) gprio = 1;
+                                    if (gprio > 0) {
+                                        uint64_t g_own = 0;
+                                        if (cli.Read<uint64_t>(ap + gr.actor_owner_off, g_own) && IsValidPtr(g_own)) {
+                                            g_own = byte_mem::Client::UntagUserPtr(g_own);
+                                            if (g_own != ws.local_pawn) {
+                                                auto& slot = owner_live_pos_map[g_own];
+                                                if (gprio >= slot.prio) { slot.pos = pos; slot.prio = gprio; }
+                                            }
+                                        }
+                                        if (attach_owner != 0ULL && attach_owner != ws.local_pawn) {
+                                            auto& slot = owner_live_pos_map[attach_owner];
+                                            if (gprio >= slot.prio) { slot.pos = pos; slot.prio = gprio; }
+                                        }
+                                    }
+                                }
+
                                 // --- 1. Throwables / Grenades ---
                                 if (cm.is_throwable) {
                                     if (!cfg.loot_throwables) continue;
@@ -3789,11 +3971,21 @@ static void ReaderThreadMain() {
                                     continue;
                                 }
 
-                                // --- 2. Characters (PMC / BOSS / BOT PMC / SCAV) ---
+                                // --- 2. Characters (PMC / BOSS / BOT PMC / SCAV / FastRepProxy) ---
                                 if (cm.is_character) {
                                     if (gr.actor_hidden_off != 0) {
                                         uint8_t hb = 0;
                                         if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) continue;
+                                    }
+                                    // For remote non-AI players, verify live Mesh Bounds/C2W in case Root+0x154 is stuck in staging!
+                                    if (!cm.is_ai_char && ws.has_local_pos) {
+                                        const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
+                                        byte_mem::Vec3 live_mp{};
+                                        if (TryReadLiveMeshWorldPos(cli, ap, root, m_off, ro, skel, pos, ws.local_pos, live_mp)) {
+                                            pos = live_mp;
+                                            const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
+                                            dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                        }
                                     }
                                     all_char_ptrs.insert(ap);
                                     char_positions.push_back(pos);
@@ -4028,6 +4220,13 @@ static void ReaderThreadMain() {
                                 rt = byte_mem::Client::UntagUserPtr(rt);
                                 byte_mem::Vec3 pos{};
                                 if (!ReadSceneWorldPos(cli, rt, verified_loc_off, gr, ro, pos)) continue;
+                                if (ws.has_local_pos) {
+                                    const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
+                                    byte_mem::Vec3 live_mp{};
+                                    if (TryReadLiveMeshWorldPos(cli, ap, rt, m_off, ro, skel, pos, ws.local_pos, live_mp)) {
+                                        pos = live_mp;
+                                    }
+                                }
 
                                 float dist_m = 0.0f;
                                 if (ws.has_local_pos) {
@@ -4118,31 +4317,59 @@ static void ReaderThreadMain() {
                             // Filter & sort loot by distance + spatially deduplicate (1.2m) + cap to closest N!
                             std::vector<ActorSnap> clean_loot;
                             clean_loot.reserve(pending_loot.size());
-                            // Holding-point pile guard: suppress any >=3 characters stacked within 50cm (inactive actor pool!)
+                            // Sky Staging-Box & Holding-Point Cluster Guard:
+                            // 1) Detect >=3 characters packed within 4.0m (>35m away) OR 0.5m anywhere (inactive/staging box!)
+                            // 2) For any clustered PMC, recover live ground position from worn Dogtag/Weapon (owner_live_pos_map)!
+                            // 3) Drop unrecovered sky-cluster phantoms so 6 fake names never pile up in the sky!
                             if (ws.count_chars >= 3) {
-                                std::vector<bool> drop_c(ws.entities.size(), false);
+                                std::vector<bool> in_cluster(ws.entities.size(), false);
                                 for (size_t i = 0; i < ws.entities.size(); ++i) {
                                     if (ws.entities[i].kind != ACTOR_CHARACTER) continue;
+                                    const float rad = (ws.entities[i].dist_m > 35.0f) ? 400.0f : 50.0f;
+                                    const float rad2 = rad * rad;
                                     int cluster = 1;
                                     for (size_t j = 0; j < ws.entities.size(); ++j) {
                                         if (i == j || ws.entities[j].kind != ACTOR_CHARACTER) continue;
                                         const float dx = ws.entities[i].pos.x - ws.entities[j].pos.x;
                                         const float dy = ws.entities[i].pos.y - ws.entities[j].pos.y;
                                         const float dz = ws.entities[i].pos.z - ws.entities[j].pos.z;
-                                        if ((dx*dx + dy*dy + dz*dz) < (50.0f * 50.0f)) cluster++;
+                                        if ((dx*dx + dy*dy + dz*dz) < rad2) cluster++;
                                     }
-                                    if (cluster >= 3) drop_c[i] = true;
+                                    if (cluster >= 3) in_cluster[i] = true;
                                 }
                                 std::vector<ActorSnap> kept_e;
                                 kept_e.reserve(ws.entities.size());
                                 ws.count_chars = 0; ws.count_pmcs = 0;
                                 for (size_t i = 0; i < ws.entities.size(); ++i) {
-                                    if (drop_c[i]) continue;
-                                    if (ws.entities[i].kind == ACTOR_CHARACTER) {
-                                        ws.count_chars++;
-                                        if (ws.entities[i].role == ROLE_PMC || ws.entities[i].role == ROLE_AI_PMC) ws.count_pmcs++;
+                                    auto& ent = ws.entities[i];
+                                    if (in_cluster[i]) {
+                                        // Attempt live ground-position recovery from worn Dogtag / Weapon owned by this pawn!
+                                        auto git = owner_live_pos_map.find(ent.actor);
+                                        bool recovered = false;
+                                        if (git != owner_live_pos_map.end() && ws.has_local_pos) {
+                                            const byte_mem::Vec3& gp = git->second.pos;
+                                            const float d_old = std::sqrt((gp.x - ent.pos.x)*(gp.x - ent.pos.x) +
+                                                                          (gp.y - ent.pos.y)*(gp.y - ent.pos.y) +
+                                                                          (gp.z - ent.pos.z)*(gp.z - ent.pos.z));
+                                            const float d_loc = std::sqrt((gp.x - ws.local_pos.x)*(gp.x - ws.local_pos.x) +
+                                                                          (gp.y - ws.local_pos.y)*(gp.y - ws.local_pos.y) +
+                                                                          (gp.z - ws.local_pos.z)*(gp.z - ws.local_pos.z)) * 0.01f;
+                                            if (d_old > 450.0f && d_loc >= 0.75f && d_loc <= cfg.player_max_dist) {
+                                                ent.pos = gp;
+                                                ent.dist_m = d_loc;
+                                                ent.bone_seg_count = 0;
+                                                ent.has_head_bone = false;
+                                                ent.has_foot_bone = false;
+                                                recovered = true;
+                                            }
+                                        }
+                                        if (!recovered) continue;
                                     }
-                                    kept_e.push_back(std::move(ws.entities[i]));
+                                    if (ent.kind == ACTOR_CHARACTER) {
+                                        ws.count_chars++;
+                                        if (ent.role == ROLE_PMC || ent.role == ROLE_AI_PMC) ws.count_pmcs++;
+                                    }
+                                    kept_e.push_back(std::move(ent));
                                 }
                                 ws.entities.swap(kept_e);
                             }
@@ -5222,9 +5449,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.3")
+        // Right: Brand Signature ("BYTE UE4 · v3.4")
         {
-            const char* brand = "BYTE UE4 · v3.3";
+            const char* brand = "BYTE UE4 · v3.4";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
