@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.1 Pure-External Visuals Overlay v3.1 (Clickable Top Tabs, Zero Duplicate UI, Direct Pawn->PlayerState PMC Detection)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.2 Pure-External Visuals Overlay v3.2 (Fixed Real Player/PMC Detection in Solo, Squad & FFA WarCity)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 122;
+static constexpr int kConfigVersion = 123;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -2700,7 +2700,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.1 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.2 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -2808,6 +2808,43 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         std::fprintf(f, "DummyNet  : local_ps=0x0 (PlayerState unresolved)\n");
     }
 
+    // GameState::PlayerArray live player dump
+    {
+        uint64_t gs = 0;
+        if (ws.gworld != 0 && cli.Read<uint64_t>(ws.gworld + ro.world_game_state, gs) && IsValidPtr(gs)) {
+            gs = byte_mem::Client::UntagUserPtr(gs);
+            struct { uint64_t data; int32_t cnt; int32_t max; } pa{};
+            if (cli.Read(gs + ro.gs_player_array, pa)) {
+                std::fprintf(f, "\n--- GameState::PlayerArray (cnt=%d, max=%d, local_pawn=0x%llx, local_ps=0x%llx) ---\n",
+                             pa.cnt, pa.max, static_cast<unsigned long long>(ws.local_pawn), static_cast<unsigned long long>(local_ps));
+                if (IsValidPtr(pa.data) && pa.cnt > 0 && pa.cnt <= 256) {
+                    const int32_t pn = std::min<int32_t>(pa.cnt, 20);
+                    std::vector<uint64_t> ps_ptrs(static_cast<size_t>(pn), 0ULL);
+                    if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(pa.data), ps_ptrs.data(), static_cast<uint32_t>(ps_ptrs.size() * 8U))) {
+                        for (int32_t i = 0; i < pn; ++i) {
+                            uint64_t ps = byte_mem::Client::UntagUserPtr(ps_ptrs[static_cast<size_t>(i)]);
+                            if (!IsValidPtr(ps)) continue;
+                            uint64_t pp = 0, sgc = 0; int32_t tm = -1; uint8_t dt = 0, bf = 0;
+                            cli.Read<uint64_t>(ps + ro.ps_pawn_private, pp);
+                            cli.Read<uint64_t>(ps + ro.sgps_character, sgc);
+                            cli.Read<int32_t>(ps + ro.sgps_team_index, tm);
+                            cli.Read<uint8_t>(ps + ro.sgps_death_type, dt);
+                            cli.Read<uint8_t>(ps + ro.ps_bot_flags, bf);
+                            std::string nm = ReadUe4FString(cli, ps + ro.sgps_zone_name, 20);
+                            if (nm.empty()) nm = ReadUe4FString(cli, ps + ro.ps_player_name, 20);
+                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx SGChar=0x%llx Team=%d Bot=%u DType=%u Name='%s'%s\n",
+                                         i, static_cast<unsigned long long>(ps),
+                                         static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(pp)),
+                                         static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(sgc)),
+                                         tm, (bf & ro.ps_bot_mask) != 0U ? 1U : 0U, dt, nm.c_str(),
+                                         (ps == local_ps) ? " <-- LOCAL" : "");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Per-Class Character Reflection Table
     std::fprintf(f, "\n--- Per-Class Character Reflection ---\n");
     for (const auto& kv : cm_cache) {
@@ -2869,8 +2906,28 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                     cli.Read<float>(byte_mem::Client::UntagUserPtr(as) + 0x7E4ULL, chp);
                 }
             }
-            std::fprintf(f, "  %5.1fm Class=%-26s AIName='%s' Tag='%s' Dir='%s' SqType=%u Lvl=%d SK=%u bAct=%u cRdy=%u HP=(%.0f,%.0f)\n",
-                         dm, cm.name.c_str(), aname.c_str(), stag.c_str(), dname.c_str(), sqt, ailvl, sk, b_act, crdy, hhp, chp);
+            uint64_t dps = 0; int32_t pteam = -1; uint8_t pbot = 255, pdt = 255, phid = 0; std::string pname;
+            if (gr.actor_hidden_off != 0) {
+                uint8_t hb = 0;
+                if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) phid = 1;
+            }
+            if (!cm.is_ai_char && gr.pawn_player_state_off != 0 &&
+                cli.Read<uint64_t>(ap + gr.pawn_player_state_off, dps) && IsValidPtr(dps)) {
+                dps = byte_mem::Client::UntagUserPtr(dps);
+                cli.Read<int32_t>(dps + ro.sgps_team_index, pteam);
+                cli.Read<uint8_t>(dps + ro.sgps_death_type, pdt);
+                uint8_t bf = 0; cli.Read<uint8_t>(dps + ro.ps_bot_flags, bf);
+                pbot = (bf & ro.ps_bot_mask) != 0U ? 1 : 0;
+                pname = ReadUe4FString(cli, dps + ro.sgps_zone_name, 20);
+                if (pname.empty()) pname = ReadUe4FString(cli, dps + ro.ps_player_name, 20);
+            }
+            if (!cm.is_ai_char) {
+                std::fprintf(f, "  %5.1fm Class=%-28s PS=0x%llx Team=%d Bot=%u DType=%u Hid=%u cRdy=%u Name='%s' Pos=(%.0f,%.0f,%.0f)\n",
+                             dm, cm.name.c_str(), static_cast<unsigned long long>(dps), pteam, pbot, pdt, phid, crdy, pname.c_str(), p.x, p.y, p.z);
+            } else {
+                std::fprintf(f, "  %5.1fm Class=%-26s AIName='%s' Tag='%s' SqType=%u SK=%u bAct=%u Hid=%u cRdy=%u\n",
+                             dm, cm.name.c_str(), aname.c_str(), stag.c_str(), sqt, sk, b_act, phid, crdy);
+            }
             chars_p++;
         } else if ((cm.is_container || cm.is_inventory || cm.is_pickup) && loot_p < 25 && dm <= 60.0f) {
             uint64_t own = 0, att = 0;
@@ -3307,7 +3364,7 @@ static void ReaderThreadMain() {
                                 if (gr.pc_player_state_off == 0) {
                                     uint64_t pc_cls = 0;
                                     if (cli.Read<uint64_t>(pc + ab::kUObjectClassPrivate, pc_cls) && IsValidPtr(pc_cls)) {
-                                        ScanClassFFields(cli, fnames, byte_mem::Client::UntagUserPtr(pc_cls), 5,
+                                        ScanClassFFields(cli, fnames, byte_mem::Client::UntagUserPtr(pc_cls), 10,
                                             [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
                                                 if (gr.pc_player_state_off == 0 && pnm == "PlayerState" && ptp == "ObjectProperty") {
                                                     gr.pc_player_state_off = off;
@@ -3388,10 +3445,17 @@ static void ReaderThreadMain() {
                 };
                 std::unordered_map<uint64_t, PsEntry> pawn_ps_map;
                 int32_t local_team_idx = -1;
+                int32_t same_team_count = 0;
+                int32_t total_ps_pawns = 0;
                 uint64_t local_ps = 0;
                 uint64_t live_dummy_mgr = 0;
                 uint64_t dummy_net_ps = 0;
+                const std::string map_low = ToLowerStr(ws.map_name);
+                bool is_ffa_mode = (map_low.find("warcity") != std::string::npos ||
+                                    map_low.find("personalbattle") != std::string::npos ||
+                                    map_low.find("freeforall") != std::string::npos);
                 {
+                    std::vector<int32_t> ps_teams;
                     uint64_t gs = 0;
                     if (cli.Read<uint64_t>(gworld + ro.world_game_state, gs) && IsValidPtr(gs)) {
                         gs = byte_mem::Client::UntagUserPtr(gs);
@@ -3417,7 +3481,7 @@ static void ReaderThreadMain() {
                                     uint8_t death_type = 0, bot_flags = 0;
                                     cli.Read<uint8_t>(ps + ro.sgps_death_type, death_type);
                                     cli.Read<uint8_t>(ps + ro.ps_bot_flags, bot_flags);
-                                    pe.is_dead = (death_type != 0U);
+                                    pe.is_dead = (!is_ffa_mode && death_type != 0U);
                                     pe.is_bot  = (bot_flags & ro.ps_bot_mask) != 0U;
                                     pe.name = ReadUe4FString(cli, ps + ro.sgps_zone_name, 24);
                                     if (pe.name.empty()) pe.name = ReadUe4FString(cli, ps + ro.ps_player_name, 24);
@@ -3438,22 +3502,40 @@ static void ReaderThreadMain() {
                                             dummy_net_ps = ps;
                                         }
                                     }
+                                    total_ps_pawns++;
+                                    ps_teams.push_back(pe.team_idx);
                                     pawn_ps_map[key_pawn] = pe;
                                     if (IsValidPtr(pp) && pp != key_pawn) pawn_ps_map[pp] = pe;
                                 }
                             }
                         }
                     }
-                    // Fallback: read PlayerState directly from LocalPlayerController if GameState lookup missed!
+                    // Fallback: read PlayerState directly from LocalPawn or LocalPlayerController if GameState lookup missed!
+                    if (local_ps == 0 && ws.local_pawn != 0 && gr.pawn_player_state_off != 0) {
+                        uint64_t direct_ps = 0;
+                        if (cli.Read<uint64_t>(ws.local_pawn + gr.pawn_player_state_off, direct_ps) && IsValidPtr(direct_ps)) {
+                            local_ps = byte_mem::Client::UntagUserPtr(direct_ps);
+                            if (local_team_idx < 0) cli.Read<int32_t>(local_ps + ro.sgps_team_index, local_team_idx);
+                        }
+                    }
                     if (local_ps == 0 && pc != 0 && gr.pc_player_state_off != 0) {
                         uint64_t direct_ps = 0;
                         if (cli.Read<uint64_t>(pc + gr.pc_player_state_off, direct_ps) && IsValidPtr(direct_ps)) {
                             local_ps = byte_mem::Client::UntagUserPtr(direct_ps);
+                            if (local_team_idx < 0) cli.Read<int32_t>(local_ps + ro.sgps_team_index, local_team_idx);
                         }
                     }
                     if (IsValidPtr(local_ps)) cached_local_ps = local_ps;
                     else if (IsValidPtr(cached_local_ps)) local_ps = cached_local_ps;
+
+                    for (int32_t t : ps_teams) {
+                        if (t == local_team_idx) same_team_count++;
+                    }
                 }
+                // Bulletproof teammate filter: ONLY active when NOT FFA, TeamIndex > 0, squad size 2..6, and NOT shared by everyone!
+                const bool team_filter_valid = (!is_ffa_mode) && (local_team_idx > 0) &&
+                                               (same_team_count > 1) && (same_team_count <= 6) &&
+                                               (total_ps_pawns == 0 || same_team_count < total_ps_pawns);
 
                 // 3. FAST HOT PASS (~100Hz): Batch-read ONLY PersistentLevel (Characters, Throwables, Dynamic Drops!)
                 const bool need_actors = cfg.esp_enabled || cfg.loot_containers || cfg.loot_items ||
@@ -3669,8 +3751,11 @@ static void ReaderThreadMain() {
                                     ActorRole role = ROLE_SCAV;
                                     std::string label = "SCAV";
 
+                                    const bool is_personal_battle = (cm.name.find("PersonalBattle") != std::string::npos);
+                                    const bool eff_team_filter = team_filter_valid && !is_personal_battle;
+
                                     if (pit != pawn_ps_map.end()) {
-                                        if (local_team_idx >= 0 && pit->second.team_idx == local_team_idx) continue;
+                                        if (eff_team_filter && pit->second.team_idx == local_team_idx) continue;
                                         is_dead = pit->second.is_dead;
                                         if (!pit->second.is_bot) {
                                             role = ROLE_PMC;
@@ -3687,14 +3772,13 @@ static void ReaderThreadMain() {
                                         std::string aname = ReadUe4FString(cli, ap + ro.sgai_name, 22);
 
                                         // Skip unspawned pooled AI pawns parked in actor-pool holding point!
-                                        // (ab_live_debug_15.txt: pooled AI have SqType=0, bAct=0, AIName='BP_UamAICharacter_C_'!)
                                         if (sq_type == 0U || aname.rfind("BP_", 0) == 0 || (b_act == 0U && aname.empty())) {
                                             continue;
                                         }
 
                                         int32_t ai_team = -1;
                                         cli.Read<int32_t>(ap + ro.sgai_team_index, ai_team);
-                                        if (local_team_idx >= 0 && ai_team == local_team_idx) continue;
+                                        if (eff_team_filter && ai_team == local_team_idx) continue;
 
                                         const bool is_boss = (cm.name.find("Boss") != std::string::npos || safe_keeper != 0U);
                                         const bool is_bot_pmc = !is_boss && (
@@ -3713,8 +3797,9 @@ static void ReaderThreadMain() {
                                             label = "SCAV";
                                         }
                                     } else {
-                                        // Non-AI BP_UamCharacter_C not indexed in GameState::PlayerArray:
-                                        // Read APawn::PlayerState DIRECTLY on the pawn so real enemy PMCs are NEVER dropped!
+                                        // Non-AI real player pawn (BP_UamCharacter_C / BP_PersonalBattleCharacter_C):
+                                        // Read APawn::PlayerState DIRECTLY; even if PS is transiently NULL on a live replicated
+                                        // player pawn, NEVER drop it here (bHidden + valid Mesh + Holding-Point Pile Guard filter ghosts!)
                                         uint64_t direct_ps = 0;
                                         if (gr.pawn_player_state_off != 0) {
                                             cli.Read<uint64_t>(ap + gr.pawn_player_state_off, direct_ps);
@@ -3723,11 +3808,11 @@ static void ReaderThreadMain() {
                                         if (IsValidPtr(direct_ps)) {
                                             int32_t p_team = -1;
                                             cli.Read<int32_t>(direct_ps + ro.sgps_team_index, p_team);
-                                            if (local_team_idx >= 0 && p_team == local_team_idx) continue; // Teammate
+                                            if (eff_team_filter && p_team == local_team_idx) continue;
                                             uint8_t d_type = 0, b_flags = 0;
                                             cli.Read<uint8_t>(direct_ps + ro.sgps_death_type, d_type);
                                             cli.Read<uint8_t>(direct_ps + ro.ps_bot_flags, b_flags);
-                                            is_dead = (d_type != 0U);
+                                            is_dead = (!is_ffa_mode && !is_personal_battle && d_type != 0U);
                                             const bool is_bot = (b_flags & ro.ps_bot_mask) != 0U;
                                             std::string pname = ReadUe4FString(cli, direct_ps + ro.sgps_zone_name, 24);
                                             if (pname.empty()) pname = ReadUe4FString(cli, direct_ps + ro.ps_player_name, 24);
@@ -3743,8 +3828,14 @@ static void ReaderThreadMain() {
                                             role = ROLE_SCAV;
                                             label = "RangeBot";
                                         } else {
-                                            // Truly unpossessed pooled BP_UamCharacter_C slot (PlayerState == NULL)
-                                            continue;
+                                            // Require valid SkeletalMeshComponent so dead/uninitialized pool husks stay out
+                                            uint64_t pmesh = 0;
+                                            const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
+                                            if (m_off == 0 || !cli.Read<uint64_t>(ap + m_off, pmesh) || !IsValidPtr(pmesh)) {
+                                                continue;
+                                            }
+                                            role = ROLE_PMC;
+                                            label = "PMC";
                                         }
                                     }
 
@@ -5016,9 +5107,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.1")
+        // Right: Brand Signature ("BYTE UE4 · v3.2")
         {
-            const char* brand = "BYTE UE4 · v3.1";
+            const char* brand = "BYTE UE4 · v3.2";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
