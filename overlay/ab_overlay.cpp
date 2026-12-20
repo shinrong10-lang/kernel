@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.2 Pure-External Visuals Overlay v3.2 (Fixed Real Player/PMC Detection in Solo, Squad & FFA WarCity)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.3 Pure-External Visuals Overlay v3.3 (Fixed DType=3 Killing All Live PMCs, Direct PlayerArray PMC Pass, Clean Names)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 123;
+static constexpr int kConfigVersion = 124;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -1744,6 +1744,37 @@ static std::string ReadUe4FString(const byte_mem::Client& cli, uint64_t fstr_add
     return out;
 }
 
+
+// Converts UTF-8 player names to crisp ASCII for our Latin StudioFonts atlas (prevents '??????' boxes!)
+static std::string SanitizeDisplayName(const std::string& utf8, const char* fallback) {
+    std::string out;
+    out.reserve(std::min<size_t>(utf8.size(), 20U));
+    size_t non_ascii_bytes = 0;
+    size_t alnum_cnt = 0;
+    bool prev_space = true;
+    for (unsigned char c : utf8) {
+        if (c >= 0x20 && c <= 0x7E) {
+            if (c == ' ') {
+                if (!prev_space && !out.empty()) { out.push_back(' '); prev_space = true; }
+            } else {
+                out.push_back(static_cast<char>(c));
+                if (std::isalnum(c)) alnum_cnt++;
+                prev_space = false;
+            }
+        } else {
+            non_ascii_bytes++;
+            if (!prev_space && !out.empty()) { out.push_back(' '); prev_space = true; }
+        }
+        if (out.size() >= 18U) break;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    (void)non_ascii_bytes;
+    if (alnum_cnt < 2) {
+        return std::string(fallback);
+    }
+    return out;
+}
+
 static std::string CleanClassLabel(const std::string& cls) {
     std::string s = cls;
     if (s.rfind("BP_", 0) == 0) s = s.substr(3);
@@ -1882,7 +1913,8 @@ static bool IsJunkOrPlaceDummyName(const std::string& nm) {
            nm.find("M9_Bayonet") != std::string::npos ||
            nm.find("Throwable") != std::string::npos ||
            nm.find("Key801") != std::string::npos ||
-           nm.find("MultiMap") != std::string::npos;
+           nm.find("MultiMap") != std::string::npos ||
+           nm.find("Dogtag") != std::string::npos;
 }
 
 static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRarity& out_rarity) {
@@ -2700,7 +2732,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.2 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.3 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -2832,11 +2864,26 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                             cli.Read<uint8_t>(ps + ro.ps_bot_flags, bf);
                             std::string nm = ReadUe4FString(cli, ps + ro.sgps_zone_name, 20);
                             if (nm.empty()) nm = ReadUe4FString(cli, ps + ro.ps_player_name, 20);
-                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx SGChar=0x%llx Team=%d Bot=%u DType=%u Name='%s'%s\n",
+                            const uint64_t up = byte_mem::Client::UntagUserPtr(pp);
+                            const uint64_t us = byte_mem::Client::UntagUserPtr(sgc);
+                            const uint64_t lp = IsValidPtr(up) ? up : us;
+                            float pdm = -1.0f; uint8_t ph = 0;
+                            if (IsValidPtr(lp)) {
+                                if (gr.actor_hidden_off != 0) {
+                                    uint8_t hb = 0;
+                                    if (cli.Read<uint8_t>(lp + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) ph = 1;
+                                }
+                                uint64_t prt = 0; byte_mem::Vec3 pp3{};
+                                if (cli.Read<uint64_t>(lp + ro.actor_root_comp, prt) && IsValidPtr(prt) &&
+                                    ReadSceneWorldPos(cli, prt, ws.root_loc_off, gr, ro, pp3)) {
+                                    const float dx = pp3.x - ws.local_pos.x, dy = pp3.y - ws.local_pos.y, dz = pp3.z - ws.local_pos.z;
+                                    pdm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                }
+                            }
+                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx SGChar=0x%llx Dist=%.1fm Hid=%u Team=%d Bot=%u DType=%u Name='%s'%s\n",
                                          i, static_cast<unsigned long long>(ps),
-                                         static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(pp)),
-                                         static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(sgc)),
-                                         tm, (bf & ro.ps_bot_mask) != 0U ? 1U : 0U, dt, nm.c_str(),
+                                         static_cast<unsigned long long>(up), static_cast<unsigned long long>(us),
+                                         pdm, ph, tm, (bf & ro.ps_bot_mask) != 0U ? 1U : 0U, dt, nm.c_str(),
                                          (ps == local_ps) ? " <-- LOCAL" : "");
                         }
                     }
@@ -3438,6 +3485,7 @@ static void ReaderThreadMain() {
 
                 // 2.5 Build Pawn -> SGPlayerState lookup
                 struct PsEntry {
+                    uint64_t pawn = 0;
                     int32_t team_idx = -1;
                     bool is_dead = false;
                     bool is_bot  = false;
@@ -3473,18 +3521,22 @@ static void ReaderThreadMain() {
                                     cli.Read<uint64_t>(ps + ro.sgps_character, sgc);
                                     pp = byte_mem::Client::UntagUserPtr(pp);
                                     sgc = byte_mem::Client::UntagUserPtr(sgc);
-                                    const uint64_t key_pawn = IsValidPtr(sgc) ? sgc : (IsValidPtr(pp) ? pp : 0ULL);
+                                    // Prefer active PawnPrivate (pp) over SGCharacter (sgc can lag after FFA respawn!)
+                                    const uint64_t key_pawn = IsValidPtr(pp) ? pp : (IsValidPtr(sgc) ? sgc : 0ULL);
                                     if (key_pawn == 0ULL) continue;
 
                                     PsEntry pe{};
+                                    pe.pawn = key_pawn;
                                     cli.Read<int32_t>(ps + ro.sgps_team_index, pe.team_idx);
-                                    uint8_t death_type = 0, bot_flags = 0;
-                                    cli.Read<uint8_t>(ps + ro.sgps_death_type, death_type);
+                                    uint8_t bot_flags = 0;
                                     cli.Read<uint8_t>(ps + ro.ps_bot_flags, bot_flags);
-                                    pe.is_dead = (!is_ffa_mode && death_type != 0U);
+                                    // CRITICAL FIX: SGPlayerState+0xB50 (DType) is 2/3 on LIVE players (ab_live_debug_19.txt)!
+                                    // Never mark players dead from +0xB50 — use real per-pawn CorpseComp/DeathComp checks!
+                                    pe.is_dead = false;
                                     pe.is_bot  = (bot_flags & ro.ps_bot_mask) != 0U;
-                                    pe.name = ReadUe4FString(cli, ps + ro.sgps_zone_name, 24);
-                                    if (pe.name.empty()) pe.name = ReadUe4FString(cli, ps + ro.ps_player_name, 24);
+                                    std::string raw_nm = ReadUe4FString(cli, ps + ro.sgps_zone_name, 24);
+                                    if (raw_nm.empty()) raw_nm = ReadUe4FString(cli, ps + ro.ps_player_name, 24);
+                                    pe.name = SanitizeDisplayName(raw_nm, pe.is_bot ? "BOT PMC" : "PMC");
 
                                     if (key_pawn == ws.local_pawn || pp == ws.local_pawn) {
                                         local_team_idx = pe.team_idx;
@@ -3505,7 +3557,7 @@ static void ReaderThreadMain() {
                                     total_ps_pawns++;
                                     ps_teams.push_back(pe.team_idx);
                                     pawn_ps_map[key_pawn] = pe;
-                                    if (IsValidPtr(pp) && pp != key_pawn) pawn_ps_map[pp] = pe;
+                                    if (IsValidPtr(sgc) && sgc != key_pawn) pawn_ps_map[sgc] = pe;
                                 }
                             }
                         }
@@ -3809,13 +3861,13 @@ static void ReaderThreadMain() {
                                             int32_t p_team = -1;
                                             cli.Read<int32_t>(direct_ps + ro.sgps_team_index, p_team);
                                             if (eff_team_filter && p_team == local_team_idx) continue;
-                                            uint8_t d_type = 0, b_flags = 0;
-                                            cli.Read<uint8_t>(direct_ps + ro.sgps_death_type, d_type);
+                                            uint8_t b_flags = 0;
                                             cli.Read<uint8_t>(direct_ps + ro.ps_bot_flags, b_flags);
-                                            is_dead = (!is_ffa_mode && !is_personal_battle && d_type != 0U);
+                                            is_dead = false; // Real per-pawn CorpseComp/DeathComp runs right below
                                             const bool is_bot = (b_flags & ro.ps_bot_mask) != 0U;
-                                            std::string pname = ReadUe4FString(cli, direct_ps + ro.sgps_zone_name, 24);
-                                            if (pname.empty()) pname = ReadUe4FString(cli, direct_ps + ro.ps_player_name, 24);
+                                            std::string raw_p = ReadUe4FString(cli, direct_ps + ro.sgps_zone_name, 24);
+                                            if (raw_p.empty()) raw_p = ReadUe4FString(cli, direct_ps + ro.ps_player_name, 24);
+                                            std::string pname = SanitizeDisplayName(raw_p, is_bot ? "BOT PMC" : "PMC");
                                             if (!is_bot) {
                                                 role = ROLE_PMC;
                                                 label = pname.empty() ? "PMC" : pname;
@@ -3942,6 +3994,69 @@ static void ReaderThreadMain() {
                                     ls.label = std::move(llbl); ls.pos = pos; ls.dist_m = dist_m;
                                     pending_loot.push_back(PendingLootItem{ std::move(ls), own, attach_owner });
                                 }
+                            }
+
+                            // 3b-2. Direct GameState::PlayerArray PMC Pass:
+                            // Ensures 100% of real enemy human players in PlayerArray are detected even if their Pawn
+                            // sits past PersistentLevel index 4096 or inside a streamed sub-level!
+                            for (const auto& kv : pawn_ps_map) {
+                                const PsEntry& pe = kv.second;
+                                const uint64_t ap = pe.pawn;
+                                if (!IsValidPtr(ap) || ap == ws.local_pawn || kv.first != ap) continue;
+                                if (all_char_ptrs.count(ap)) continue; // Already processed in PersistentLevel
+                                if (team_filter_valid && pe.team_idx == local_team_idx) continue;
+
+                                if (gr.actor_hidden_off != 0) {
+                                    uint8_t hb = 0;
+                                    if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) continue;
+                                }
+
+                                uint64_t cp = 0;
+                                if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cp) || !IsValidPtr(cp)) continue;
+                                cp = byte_mem::Client::UntagUserPtr(cp);
+                                auto cit = class_meta_cache.find(cp);
+                                if (cit == class_meta_cache.end()) {
+                                    auto meta = InspectClassHierarchyCached(cli, fnames, cp);
+                                    if (class_meta_cache.size() < 8192U) cit = class_meta_cache.emplace(cp, std::move(meta)).first;
+                                    else continue;
+                                }
+                                CachedClassMeta& cm = cit->second;
+                                if (!cm.char_refl_done) ReflectCharacterClassOnce(cli, fnames, cp, ap, gr, ro, cm);
+
+                                uint64_t rt = 0;
+                                if (!cli.Read<uint64_t>(ap + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
+                                rt = byte_mem::Client::UntagUserPtr(rt);
+                                byte_mem::Vec3 pos{};
+                                if (!ReadSceneWorldPos(cli, rt, verified_loc_off, gr, ro, pos)) continue;
+
+                                float dist_m = 0.0f;
+                                if (ws.has_local_pos) {
+                                    const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
+                                    dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                }
+                                if (dist_m < 0.75f || dist_m > cfg.player_max_dist) continue;
+
+                                all_char_ptrs.insert(ap);
+                                char_positions.push_back(pos);
+
+                                if (IsCharacterDeadPerClass(cli, ap, cm, ro, ai_bactive_seen_one)) {
+                                    ws.count_dead_filtered++;
+                                    continue;
+                                }
+
+                                ActorSnap es{};
+                                es.actor = ap;
+                                es.kind = ACTOR_CHARACTER;
+                                es.role = pe.is_bot ? ROLE_AI_PMC : ROLE_PMC;
+                                es.label = pe.is_bot ? (cfg.esp_show_ai_names ? pe.name : "BOT PMC") : pe.name;
+                                es.pos = pos;
+                                es.dist_m = dist_m;
+                                if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f) {
+                                    ReadCharacterSkeleton(cli, fnames, ap, rt, cm, gr, ro, verified_loc_off, skel, es);
+                                }
+                                ws.count_chars++;
+                                ws.count_pmcs++;
+                                ws.entities.push_back(std::move(es));
                             }
 
                             // 3c. Merge Cold Static Sub-Level Loot (pure RAM — zero syscalls!)
@@ -5107,9 +5222,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.2")
+        // Right: Brand Signature ("BYTE UE4 · v3.3")
         {
-            const char* brand = "BYTE UE4 · v3.2";
+            const char* brand = "BYTE UE4 · v3.3";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
