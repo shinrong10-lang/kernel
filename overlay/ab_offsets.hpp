@@ -6,7 +6,7 @@
 // Package      : com.proximabeta.mf.uamo (libUE4.so)
 // Game Version : 1.0.516.516 (versionCode=516)
 // Map Verified : SelfTest_v1.1
-// Generated At : 2026-12-20 05:16:40 UTC (100% Read-Only Auto-Updater v1.7)
+// Generated At : 2026-12-20 04:41:49 UTC (100% Read-Only Auto-Updater v1.6)
 // Drop directly into: overlay/ab_offsets.hpp
 // =========================================================================
 
@@ -52,9 +52,9 @@ inline constexpr uint64_t kPovRotationOff          = 0x0000000CULL; // [VERIFIED
 inline constexpr uint64_t kPovFovOff               = 0x00000018ULL; // [FALLBACK] FMinimalViewInfo::FOV
 
 // Actor / SceneComponent / Character
-inline constexpr uint64_t kActorOwner              = 0x00000108ULL; // [FALLBACK] AActor::Owner
+inline constexpr uint64_t kActorOwner              = 0x00000120ULL; // [FALLBACK] AActor::Owner
 inline constexpr uint64_t kActorRootComponent      = 0x00000158ULL; // [FALLBACK] AActor::RootComponent
-inline constexpr uint64_t kSceneAttachParent       = 0x000000F0ULL; // [FALLBACK] USceneComponent::AttachParent
+inline constexpr uint64_t kSceneAttachParent       = 0x00000120ULL; // [FALLBACK] USceneComponent::AttachParent
 inline constexpr uint64_t kSceneRelLocation        = 0x00000154ULL; // [FALLBACK] USceneComponent::RelativeLocation
 inline constexpr uint64_t kSceneRelRotation        = 0x00000160ULL; // [FALLBACK] USceneComponent::RelativeRotation
 inline constexpr uint64_t kCharacterMesh           = 0x00000370ULL; // [FALLBACK] ACharacter::Mesh
@@ -85,7 +85,7 @@ inline constexpr uint8_t  kSGCharIsDeadMask        = 0xFFU;
 
 // Live Skeleton Offsets (USkeletalMeshComponent)
 inline constexpr uint64_t kMeshSkeletalMesh        = 0x000006D0ULL; // [FALLBACK] USkinnedMeshComponent::SkeletalMesh
-inline constexpr uint64_t kMeshComponentToWorld    = 0x00000310ULL; // [FALLBACK] USceneComponent::ComponentToWorld (FTransform)
+inline constexpr uint64_t kMeshComponentToWorld    = 0x00000000ULL; // [FALLBACK] USceneComponent::ComponentToWorld (FTransform)
 inline constexpr uint64_t kMeshBoneArray           = 0x00000700ULL; // [FALLBACK] USkinnedMeshComponent::BoneArray (TArray<FTransform>)
 
 } // namespace ab

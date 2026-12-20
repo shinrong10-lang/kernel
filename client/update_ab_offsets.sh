@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# BYTE Engineering — Arena Breakout Global Root Auto-Offset Updater v1.7
+# BYTE Engineering — Arena Breakout Global Root Auto-Offset Updater v1.6
 # Strictly 100% READ-ONLY (Zero Memory Writes, Zero .text Patches).
 #
 # Usage (run as root while inside Shooting Range or a Raid):
@@ -44,7 +44,7 @@ mkdir -p "$OUT_DIR"
 chown 0:0 "$BIN" 2>/dev/null || true
 chmod 755 "$BIN" 2>/dev/null || true
 
-echo "[BYTE] Arena Breakout Global Auto-Offset Updater v1.7 (100% Read-Only)"
+echo "[BYTE] Arena Breakout Global Auto-Offset Updater v1.6 (100% Read-Only)"
 echo "[BYTE] Detected Package: $PKG | Version: $VER_NAME (code $VER_CODE)"
 echo "[BYTE] Driver Node     : /dev/$DEV_NAME"
 
@@ -74,7 +74,7 @@ case "$ARG1" in
         echo "[BYTE] Ready Bundle -> $OUT_DIR/"
         echo "       - ab_offsets.hpp  (drop into overlay/ab_offsets.hpp)"
         echo "       - ab_offsets.cpp  (separate-TU source file)"
-        echo "       - ab_offsets.ini  (auto-loaded live by libab_overlay.so v2.1!)"
+        echo "       - ab_offsets.ini  (auto-loaded live by libab_overlay.so v2.0!)"
         echo "       - ab_update_report.txt"
         ;;
     *.hpp|*.h|*.hh)

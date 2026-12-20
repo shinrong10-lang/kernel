@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.7
+// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.6
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only — zero writes).
 // Fixes v1.0 chunk-stride alignment (4096 % 24) and resolves ALL struct fields via UE4 FField + SuperStruct
 // reflection so future game updates produce 100% [VERIFIED LIVE] .hpp / .cpp / .ini files.
@@ -110,9 +110,9 @@ struct DiscoveredOffsets {
     FieldVal pov_fov               { 0x018ULL, false, "FMinimalViewInfo::FOV" };
 
     // Actor / SceneComponent / Character (resolved via UE4 FField reflection!)
-    FieldVal actor_owner           { 0x0108ULL, false, "AActor::Owner" };
+    FieldVal actor_owner           { 0x0120ULL, false, "AActor::Owner" };
     FieldVal actor_root_comp       { 0x0158ULL, false, "AActor::RootComponent" };
-    FieldVal scene_attach_parent   { 0x00F0ULL, false, "USceneComponent::AttachParent" };
+    FieldVal scene_attach_parent   { 0x0120ULL, false, "USceneComponent::AttachParent" };
     FieldVal scene_rel_loc         { 0x0154ULL, false, "USceneComponent::RelativeLocation" };
     FieldVal scene_rel_rot         { 0x0160ULL, false, "USceneComponent::RelativeRotation" };
     FieldVal char_mesh             { 0x0370ULL, false, "ACharacter::Mesh" };
@@ -143,7 +143,7 @@ struct DiscoveredOffsets {
 
     // Live Skeleton Offsets
     FieldVal mesh_skel_asset       { 0x06D0ULL, false, "USkinnedMeshComponent::SkeletalMesh" };
-    FieldVal mesh_comp_to_world    { 0x0310ULL, false, "USceneComponent::ComponentToWorld (FTransform)" };
+    FieldVal mesh_comp_to_world    { 0x0000ULL, false, "USceneComponent::ComponentToWorld (FTransform)" };
     FieldVal mesh_bone_array       { 0x0700ULL, false, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
 
     // Reflection layout
@@ -179,7 +179,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.7)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.6)\n", o.timestamp.c_str());
     std::fprintf(f, "// Drop directly into: overlay/ab_offsets.hpp\n");
     std::fprintf(f, "// =========================================================================\n\n");
 
@@ -279,7 +279,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.7)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.6)\n", o.timestamp.c_str());
     std::fprintf(f, "// =========================================================================\n\n");
     std::fprintf(f, "#include <cstdint>\n\n");
     std::fprintf(f, "namespace ab_offsets {\n\n");
@@ -365,7 +365,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     auto kv = [&](const char* k, uint64_t v) {
         std::fprintf(f, "%s=0x%llX\n", k, static_cast<unsigned long long>(v));
     };
-    std::fprintf(f, "updater_ver=17\n");
+    std::fprintf(f, "updater_ver=16\n");
     std::fprintf(f, "game_version=%s\n", o.game_version.c_str());
     kv("kRvaFNamePoolCurBlock", o.rva_fname_cur_block.val);
     kv("kRvaFNamePoolBlocks",   o.rva_fname_blocks.val);
@@ -535,72 +535,39 @@ static bool ResolveRealModuleCluster(const std::vector<MapSegment>& all_maps,
     return out_real.base != 0;
 }
 
-static void AttachElfPtLoadBss(const byte_mem::Client& cli,
-                               const std::vector<MapSegment>& all_maps,
-                               uint32_t page_size,
-                               ModuleCluster& mc,
-                               DualLog& log) {
-    bool attached_any = false;
+static void AttachElfPtLoadBss(const byte_mem::Client& cli, uint32_t page_size, ModuleCluster& mc, DualLog& log) {
     Elf64_Ehdr ehdr{};
-    const bool ehdr_ok = (cli.Read<Elf64_Ehdr>(mc.base, ehdr) ||
-                          cli.ReadTextPatch(mc.base, &ehdr, sizeof(ehdr))) &&
-                         std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
-                         ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
-                         ehdr.e_phnum > 0 && ehdr.e_phnum <= 32 &&
-                         ehdr.e_phentsize == sizeof(Elf64_Phdr);
-
-    if (ehdr_ok) {
-        std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
-        const uint32_t pbytes = static_cast<uint32_t>(phdrs.size() * sizeof(Elf64_Phdr));
-        if (cli.ReadRaw(mc.base + ehdr.e_phoff, phdrs.data(), pbytes) ||
-            cli.ReadTextPatch(mc.base + ehdr.e_phoff, phdrs.data(), pbytes)) {
-            const uint64_t pg = (page_size >= 4096U) ? static_cast<uint64_t>(page_size) : 4096ULL;
-            const uint64_t mask = pg - 1ULL;
-            for (size_t i = 0; i < phdrs.size(); ++i) {
-                const auto& ph = phdrs[i];
-                if (ph.p_type != PT_LOAD || ph.p_memsz <= ph.p_filesz) continue;
-                const uint64_t s = (mc.base + ph.p_vaddr + ph.p_filesz + mask) & ~mask;
-                const uint64_t e = (mc.base + ph.p_vaddr + ph.p_memsz  + mask) & ~mask;
-                if (e <= s || (e - s) > (128ULL << 20)) continue;
-
-                bool covered = false;
-                for (const auto& ex : mc.writable_segs) {
-                    if (ex.start <= s && ex.end >= e) { covered = true; break; }
-                }
-                if (!covered) {
-                    mc.writable_segs.push_back(MapSegment{ s, e, 0, "rw-p", "[elf:PT_LOAD.bss]" });
-                    if (e > mc.bss_end) mc.bss_end = e;
-                    attached_any = true;
-                    log.Printf("  [ELF .bss] PT_LOAD[%zu]: 0x%016llx - 0x%016llx (%.2f MB)\n",
-                               i, static_cast<unsigned long long>(s), static_cast<unsigned long long>(e),
-                               static_cast<double>(e - s) / 1048576.0);
-                }
-            }
-        }
+    if (!cli.Read<Elf64_Ehdr>(mc.base, ehdr) ||
+        std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_phnum == 0 || ehdr.e_phnum > 32 || ehdr.e_phentsize != sizeof(Elf64_Phdr)) {
+        return;
     }
+    std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
+    if (!cli.ReadRaw(mc.base + ehdr.e_phoff, phdrs.data(),
+                     static_cast<uint32_t>(phdrs.size() * sizeof(Elf64_Phdr)))) {
+        return;
+    }
+    const uint64_t pg = (page_size >= 4096U) ? static_cast<uint64_t>(page_size) : 4096ULL;
+    const uint64_t mask = pg - 1ULL;
 
-    // Fallback when ELF header page is cold/paged out: scan /proc/<pid>/maps immediately after file_end
-    // including write-only `-w-p` [anon:.bss] vaults!
-    if (!attached_any) {
-        uint64_t cursor = mc.file_end;
-        uint64_t added = 0;
-        for (const auto& m : all_maps) {
-            if (m.start < cursor) continue;
-            if ((m.start - cursor) > (64ULL << 10)) break;
-            if (!m.IsWritable() || m.IsExec()) break; // accepts BOTH `rw-p` and `-w-p`!
-            const bool is_bss = m.path.empty() || m.path == "[anon]" || m.path.find("[anon:.bss") == 0;
-            if (!is_bss) break;
-            if (added + m.Size() > (128ULL << 20)) break;
-            mc.writable_segs.push_back(MapSegment{ m.start, m.end, 0, m.perms, "[maps:anon.bss]" });
-            cursor = m.end;
-            if (m.end > mc.bss_end) mc.bss_end = m.end;
-            added += m.Size();
-            log.Printf("  [MAPS .bss FALLBACK] %s 0x%016llx - 0x%016llx (%.2f MB) %s\n",
-                       m.perms.c_str(),
-                       static_cast<unsigned long long>(m.start),
-                       static_cast<unsigned long long>(m.end),
-                       static_cast<double>(m.Size()) / 1048576.0,
-                       m.path.empty() ? "<anon>" : m.path.c_str());
+    for (size_t i = 0; i < phdrs.size(); ++i) {
+        const auto& ph = phdrs[i];
+        if (ph.p_type != PT_LOAD || ph.p_memsz <= ph.p_filesz) continue;
+        const uint64_t s = (mc.base + ph.p_vaddr + ph.p_filesz + mask) & ~mask;
+        const uint64_t e = (mc.base + ph.p_vaddr + ph.p_memsz  + mask) & ~mask;
+        if (e <= s || (e - s) > (128ULL << 20)) continue;
+
+        bool covered = false;
+        for (const auto& ex : mc.writable_segs) {
+            if (ex.start <= s && ex.end >= e) { covered = true; break; }
+        }
+        if (!covered) {
+            mc.writable_segs.push_back(MapSegment{ s, e, 0, "rw-p", "[elf:PT_LOAD.bss]" });
+            if (e > mc.bss_end) mc.bss_end = e;
+            log.Printf("  [ELF .bss] PT_LOAD[%zu]: 0x%016llx - 0x%016llx (%.2f MB)\n",
+                       i, static_cast<unsigned long long>(s), static_cast<unsigned long long>(e),
+                       static_cast<double>(e - s) / 1048576.0);
         }
     }
 }
@@ -1588,7 +1555,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.7 (100%% RO)\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.6 (100%% RO)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -1620,7 +1587,7 @@ int main(int argc, char** argv) {
     }
     log.Printf("REAL libUE4.so: 0x%016llx - 0x%016llx\n",
                static_cast<unsigned long long>(ue4.base), static_cast<unsigned long long>(ue4.file_end));
-    AttachElfPtLoadBss(cli, maps, info.page_size, ue4, log);
+    AttachElfPtLoadBss(cli, info.page_size, ue4, log);
 
     std::vector<MemoryRegionBuf> rw_regs;
     for (const auto& seg : ue4.writable_segs) {
@@ -1702,7 +1669,7 @@ int main(int argc, char** argv) {
     if (!out_ini.empty() && WriteOffsetsIni(out_ini, out)) { log.Printf("[EMITTED INI] %s\n", out_ini.c_str()); emitted++; }
 
     log.Printf("========================================================================\n");
-    log.Printf("  Auto-Update v1.7 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
+    log.Printf("  Auto-Update v1.6 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
     log.Printf("========================================================================\n");
     return (emitted > 0) ? 0 : 1;
 }
