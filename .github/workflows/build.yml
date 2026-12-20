@@ -76,7 +76,7 @@ jobs:
           ls -lh out_ab_overlay/
       - uses: actions/upload-artifact@v4
         with:
-          name: ab_overlay-arm64-v3_11
+          name: ab_overlay-arm64-v3_12
           path: out_ab_overlay/
 
   build_ab_auto_update:
