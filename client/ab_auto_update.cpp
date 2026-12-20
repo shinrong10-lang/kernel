@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.3
+// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.4
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only — zero writes).
 // Fixes v1.0 chunk-stride alignment (4096 % 24) and resolves ALL struct fields via UE4 FField + SuperStruct
 // reflection so future game updates produce 100% [VERIFIED LIVE] .hpp / .cpp / .ini files.
@@ -177,7 +177,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.3)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.4)\n", o.timestamp.c_str());
     std::fprintf(f, "// Drop directly into: overlay/ab_offsets.hpp\n");
     std::fprintf(f, "// =========================================================================\n\n");
 
@@ -275,7 +275,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.3)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.4)\n", o.timestamp.c_str());
     std::fprintf(f, "// =========================================================================\n\n");
     std::fprintf(f, "#include <cstdint>\n\n");
     std::fprintf(f, "namespace ab_offsets {\n\n");
@@ -359,7 +359,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     auto kv = [&](const char* k, uint64_t v) {
         std::fprintf(f, "%s=0x%llX\n", k, static_cast<unsigned long long>(v));
     };
-    std::fprintf(f, "updater_ver=13\n");
+    std::fprintf(f, "updater_ver=14\n");
     std::fprintf(f, "game_version=%s\n", o.game_version.c_str());
     kv("kRvaFNamePoolCurBlock", o.rva_fname_cur_block.val);
     kv("kRvaFNamePoolBlocks",   o.rva_fname_blocks.val);
@@ -1417,13 +1417,23 @@ static void DiscoverLiveSkeleton(const byte_mem::Client& cli, uint64_t pawn, con
         cli.ReadRaw(mesh + off, mbuf.data() + off, sz);
     }
 
+    // Support BOTH Non-Vectorized FTransform (Scale @ +0x1C,+0x20,+0x24; verified in ab_live_debug_3.txt!)
+    // and SIMD FTransform (Scale @ +0x20,+0x24,+0x28).
+    auto scale_ok = [](const float* f) -> bool {
+        const bool nonvec = std::isfinite(f[7]) && std::isfinite(f[8]) && std::isfinite(f[9]) &&
+                            std::fabs(f[7] - 1.0f) < 0.4f && std::fabs(f[8] - 1.0f) < 0.4f && std::fabs(f[9] - 1.0f) < 0.4f;
+        const bool simd   = std::isfinite(f[8]) && std::isfinite(f[9]) && std::isfinite(f[10]) &&
+                            std::fabs(f[8] - 1.0f) < 0.4f && std::fabs(f[9] - 1.0f) < 0.4f && std::fabs(f[10] - 1.0f) < 0.4f;
+        return nonvec || simd;
+    };
+
     if (!out_c2w.verified) {
-        for (size_t off = 0x100; off + 0x30 <= 0x3A0; off += 0x08) {
+        for (size_t off = 0x080; off + 0x30 <= 0x3E0; off += 0x04) {
             float f[12] = {}; std::memcpy(f, mbuf.data() + off, sizeof(f));
             const float qn = f[0]*f[0] + f[1]*f[1] + f[2]*f[2] + f[3]*f[3];
             if (!std::isfinite(qn) || std::fabs(qn - 1.0f) > 0.08f) continue;
             if (!std::isfinite(f[4]) || !std::isfinite(f[5]) || !std::isfinite(f[6])) continue;
-            if (std::fabs(f[8] - 1.0f) > 0.35f || std::fabs(f[9] - 1.0f) > 0.35f || std::fabs(f[10] - 1.0f) > 0.35f) continue;
+            if (!scale_ok(f)) continue;
             if (has_ref && (std::hypot(f[4] - ref[0], f[5] - ref[1]) > 260.0f || std::fabs(f[6] - ref[2]) > 260.0f)) continue;
             out_c2w = { off, true, "USceneComponent::ComponentToWorld (FTransform)" };
             break;
@@ -1443,8 +1453,7 @@ static void DiscoverLiveSkeleton(const byte_mem::Client& cli, uint64_t pawn, con
             for (int k = 0; k < 6; ++k) {
                 const float* q = b + k * 12;
                 const float qn = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
-                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
-                    std::fabs(q[8] - 1.0f) < 0.45f && std::fabs(q[9] - 1.0f) < 0.45f && std::fabs(q[10] - 1.0f) < 0.45f) good++;
+                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f && scale_ok(q)) good++;
             }
             if (good >= 3) {
                 out_bones = { off, true, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
@@ -1519,7 +1528,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.3 (100%% RO)\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.4 (100%% RO)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -1633,7 +1642,7 @@ int main(int argc, char** argv) {
     if (!out_ini.empty() && WriteOffsetsIni(out_ini, out)) { log.Printf("[EMITTED INI] %s\n", out_ini.c_str()); emitted++; }
 
     log.Printf("========================================================================\n");
-    log.Printf("  Auto-Update v1.3 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
+    log.Printf("  Auto-Update v1.4 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
     log.Printf("========================================================================\n");
     return (emitted > 0) ? 0 : 1;
 }
