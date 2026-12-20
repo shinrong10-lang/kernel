@@ -47,6 +47,11 @@ public final class ByteOverlayHost {
         int layerStack = 0;
     }
 
+    private static boolean sDmgInitDone = false;
+    private static Object sDmgInstance = null;
+    private static Method sDmgGetInfo = null;
+    private static Field sDiWidth = null, sDiHeight = null, sDiRot = null, sDiLayerStack = null;
+
     private static DisplayMetricsInfo queryDisplayInfo(DisplayMetricsInfo fallback) {
         DisplayMetricsInfo info = new DisplayMetricsInfo();
         if (fallback != null) {
@@ -56,22 +61,29 @@ public final class ByteOverlayHost {
             info.layerStack = fallback.layerStack;
         }
         try {
-            Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
-            Method getInst = dmgCls.getDeclaredMethod("getInstance");
-            Object dmg = getInst.invoke(null);
-            if (dmg != null) {
-                Method getInfo = dmgCls.getDeclaredMethod("getDisplayInfo", int.class);
-                Object di = getInfo.invoke(dmg, 0);
+            if (!sDmgInitDone) {
+                sDmgInitDone = true;
+                Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+                Method getInst = dmgCls.getDeclaredMethod("getInstance");
+                sDmgInstance = getInst.invoke(null);
+                if (sDmgInstance != null) {
+                    sDmgGetInfo = dmgCls.getDeclaredMethod("getDisplayInfo", int.class);
+                }
+            }
+            if (sDmgInstance != null && sDmgGetInfo != null) {
+                Object di = sDmgGetInfo.invoke(sDmgInstance, 0);
                 if (di != null) {
-                    Class<?> diCls = di.getClass();
-                    int lw = diCls.getField("logicalWidth").getInt(di);
-                    int lh = diCls.getField("logicalHeight").getInt(di);
-                    int rot = diCls.getField("rotation").getInt(di);
-                    int ls = 0;
-                    try {
-                        Field fLs = diCls.getField("layerStack");
-                        ls = fLs.getInt(di);
-                    } catch (Throwable ignored) {}
+                    if (sDiWidth == null) {
+                        Class<?> diCls = di.getClass();
+                        sDiWidth  = diCls.getField("logicalWidth");
+                        sDiHeight = diCls.getField("logicalHeight");
+                        sDiRot    = diCls.getField("rotation");
+                        try { sDiLayerStack = diCls.getField("layerStack"); } catch (Throwable ignored) {}
+                    }
+                    int lw  = sDiWidth.getInt(di);
+                    int lh  = sDiHeight.getInt(di);
+                    int rot = sDiRot.getInt(di);
+                    int ls  = (sDiLayerStack != null) ? sDiLayerStack.getInt(di) : 0;
                     if (lw > 100 && lh > 100) {
                         info.width = lw;
                         info.height = lh;
@@ -509,10 +521,12 @@ public final class ByteOverlayHost {
                 destroySurfaceControl(surface, sc);
                 return;
             }
-            System.out.println("[HOST] Running (Enforcing-safe). Tap the left pill to open menu.");
+            System.out.println("[HOST] Running (Enforcing-safe). Tap the top pill to open menu.");
 
+            int loopTick = 0;
             while (nativeIsRunning()) {
                 Thread.sleep(80);
+                loopTick++;
 
                 byte[] ovFrame = nativeTakeOverlayFrame(shotMeta);
                 if (ovFrame != null) {
@@ -534,7 +548,7 @@ public final class ByteOverlayHost {
                     } catch (Throwable ignored) {}
                 }
 
-                DisplayMetricsInfo next = queryDisplayInfo(cur);
+                DisplayMetricsInfo next = ((loopTick % 5) == 0) ? queryDisplayInfo(cur) : cur;
                 if (next.width != cur.width || next.height != cur.height || next.rotation != cur.rotation) {
                     SurfaceControl oldSc = sc;
                     Surface oldSurface = surface;

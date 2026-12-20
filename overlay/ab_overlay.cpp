@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.6 Pure-External Visuals Overlay v3.6 (Zero-Blink RemotePlayerHoldCache, DecoyZone Kill, Smooth Skeleton Hold)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.7 Pure-External Visuals Overlay v3.7 (Zero-Background Idle Mode, Per-Feature Gating, 4Hz DummyLoot Cache, Lock-Free Touch & Idle GPU)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 127;
+static constexpr int kConfigVersion = 128;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -382,6 +382,9 @@ struct EngineState {
     std::atomic<int> screen_w{2712};
     std::atomic<int> screen_h{1220};
     std::atomic<int> display_rot{1};
+    std::atomic<int> touch_rot_override{-1};
+    std::atomic<bool> touch_dirty{false};
+    std::atomic<bool> cfg_dirty{true};
 
     std::string dev_path = "/dev/diag_ipc0";
 
@@ -761,20 +764,21 @@ static void TouchThreadMain() {
                 const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
                 const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
                 int rot = g_eng.display_rot.load(std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
-                    if (g_eng.cfg.touch_rot_override >= 0 && g_eng.cfg.touch_rot_override <= 3) rot = g_eng.cfg.touch_rot_override;
-                }
+                const int rot_ov = g_eng.touch_rot_override.load(std::memory_order_relaxed);
+                if (rot_ov >= 0 && rot_ov <= 3) rot = rot_ov;
                 float sx = nx * sw, sy = ny * sh;
                 if (rot == 1) { sx = ny * sw; sy = (1.0f - nx) * sh; }
                 else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
                 else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
 
-                std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-                if (g_eng.touch_queue.size() < 64) g_eng.touch_queue.push_back(TouchEvent{ sx, sy, slot0_down });
-                g_eng.touch_active = slot0_down;
-                g_eng.last_touch_x = sx;
-                g_eng.last_touch_y = sy;
+                {
+                    std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+                    if (g_eng.touch_queue.size() < 64) g_eng.touch_queue.push_back(TouchEvent{ sx, sy, slot0_down });
+                    g_eng.touch_active = slot0_down;
+                    g_eng.last_touch_x = sx;
+                    g_eng.last_touch_y = sy;
+                }
+                g_eng.touch_dirty.store(true, std::memory_order_release);
             }
         }
     }
@@ -2970,7 +2974,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.6 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.7 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -3469,16 +3473,17 @@ static bool PassesLootFilters(const OverlayConfig& cfg, ActorKind kind, LootRari
     if (r == RARITY_BLUE   && !cfg.loot_rarity_blue)   return false;
     if (r == RARITY_WHITE  && !cfg.loot_rarity_white)  return false;
     // Category ("What to Open") filter
+    const bool radar_loot = cfg.radar_enabled && cfg.radar_show_loot;
     if (kind == ACTOR_CONTAINER) {
-        if (cat == LCAT_CORPSES)    return cfg.loot_corpses && (cfg.loot_containers || cfg.radar_show_loot);
-        if (!cfg.loot_containers && !cfg.radar_show_loot) return false;
+        if (cat == LCAT_CORPSES)    return cfg.loot_corpses && (cfg.loot_containers || radar_loot);
+        if (!cfg.loot_containers && !radar_loot) return false;
         if (cat == LCAT_SAFE_HIGH)  return cfg.loot_cat_safes;
         if (cat == LCAT_WEAPON_TAC) return cfg.loot_cat_crates;
         if (cat == LCAT_PC_CASH)    return cfg.loot_cat_pc_cash;
         if (cat == LCAT_BAGS_TOOLS) return cfg.loot_cat_bags;
         return true;
     }
-    return cfg.loot_items || cfg.radar_show_loot;
+    return cfg.loot_items || radar_loot;
 }
 
 // Exact verified DummyNetItem layout from ab_live_debug_9.txt (sizeof == 0x38 = 56 bytes):
@@ -3629,14 +3634,86 @@ static void ReaderThreadMain() {
     int cached_total_actors = 0;
     uint32_t last_static_scan_tick = 0;
     bool last_spawn_spot_flag = false;
+    bool was_true_idle = false;
+    auto last_pid_poll_tp   = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    auto last_telem_tp      = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    auto last_dummy_scan_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+
+    // Persistent scratch buffers & caches (zero per-tick heap churn!)
+    struct CachedPsName { std::string name; std::chrono::steady_clock::time_point tp{}; };
+    std::unordered_map<uint64_t, CachedPsName> ps_name_cache;
+    std::vector<ActorSnap> cached_dummy_loot;
+    std::vector<uint64_t> raw_ptrs;
+    std::vector<uint64_t> aptrs;
+    std::vector<uint64_t> cls_ptrs;
+    std::unordered_set<uint64_t> all_char_ptrs;
+    std::unordered_set<uint64_t> all_weapon_ptrs;
+    std::vector<byte_mem::Vec3> char_positions;
+    struct OwnerGearPos { byte_mem::Vec3 pos{}; uint8_t prio = 0; };
+    std::unordered_map<uint64_t, OwnerGearPos> owner_live_pos_map;
+    struct PendingLootItem { ActorSnap snap; uint64_t owner; uint64_t attach_owner; };
+    std::vector<PendingLootItem> pending_loot;
+    std::vector<ActorSnap> clean_loot;
+    std::vector<byte_mem::Vec3> kept_pos;
+    raw_ptrs.reserve(2048); aptrs.reserve(2048); cls_ptrs.reserve(2048);
+    pending_loot.reserve(256); clean_loot.reserve(256); kept_pos.reserve(48);
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
+        const auto loop_start = std::chrono::steady_clock::now();
         ++tick_cnt;
         OverlayConfig cfg;
         { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
         g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
+        g_eng.touch_rot_override.store(cfg.touch_rot_override, std::memory_order_relaxed);
 
-        if (cached_pid <= 0 || cached_ue4 == 0 || (tick_cnt % 120U) == 0U) {
+        const bool dump_req        = g_eng.dump_debug_req.load(std::memory_order_relaxed);
+        const bool want_radar_loot = cfg.radar_enabled && cfg.radar_show_loot;
+        const bool want_chars      = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn || dump_req;
+        const bool want_containers = cfg.loot_containers || want_radar_loot || dump_req;
+        const bool want_ground     = cfg.loot_items || want_radar_loot || dump_req;
+        const bool want_throwables = cfg.loot_throwables || dump_req;
+        const bool want_any_loot   = want_containers || want_ground;
+        const bool want_any_read   = want_chars || want_any_loot || want_throwables;
+        const bool want_telemetry  = cfg.menu_open && (cfg.active_page == 0);
+
+        // TRUE ZERO-BACKGROUND IDLE: When ALL features are OFF & not viewing Home telemetry -> 0 ioctls, 0 /proc scans!
+        if (!want_any_read && !want_telemetry) {
+            if (!was_true_idle) {
+                was_true_idle = true;
+                remote_hold_cache.clear();
+                cached_dummy_loot.clear();
+                WorldSnapshot empty_ws{};
+                empty_ws.pid = cached_pid;
+                empty_ws.ue4_base = cached_ue4;
+                empty_ws.map_name = "Idle (All OFF)";
+                empty_ws.gw_diag = "IDLE";
+                empty_ws.skel_diag = skel.diag;
+                { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(empty_ws); }
+            }
+            // Interruptible 150ms idle sleep (wakes within 15ms the instant user toggles any feature or opens menu!)
+            for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
+                if (g_eng.cfg_dirty.exchange(false, std::memory_order_acq_rel) ||
+                    g_eng.dump_debug_req.load(std::memory_order_relaxed)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            continue;
+        }
+        was_true_idle = false;
+
+        // If ALL features are OFF and user is only looking at Home Telemetry -> throttle to 2 Hz (500ms)!
+        if (!want_any_read && want_telemetry) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_telem_tp).count() < 500) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                continue;
+            }
+            last_telem_tp = loop_start;
+        }
+
+        // Throttle /proc PID lookup: every 1.0s when waiting for game, every 2.0s once attached (ZERO 125Hz /proc spam!)
+        const int64_t pid_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_pid_poll_tp).count();
+        const bool need_pid_poll = (cached_pid <= 0 || cached_ue4 == 0) ? (pid_age_ms >= 1000) : (pid_age_ms >= 2000);
+        if (need_pid_poll) {
+            last_pid_poll_tp = loop_start;
             const int32_t pid = byte_mem::Client::FindPidByPackage(ab::kTargetPackage);
             if (pid != cached_pid) {
                 cached_pid = pid;
@@ -3657,6 +3734,8 @@ static void ReaderThreadMain() {
                 dummy_mgr_cache = DummyInvMgrCache{};
                 remote_hold_cache.clear();
                 decoy_zone.Reset();
+                ps_name_cache.clear();
+                cached_dummy_loot.clear();
                 fnames.Reset(0, ro);
                 class_meta_cache.clear();
                 static_loot_cache.clear();
@@ -3701,6 +3780,8 @@ static void ReaderThreadMain() {
                     dummy_mgr_cache = DummyInvMgrCache{};
                     remote_hold_cache.clear();
                     decoy_zone.Reset();
+                    ps_name_cache.clear();
+                    cached_dummy_loot.clear();
                     verified_levels_off = 0;
                     static_loot_cache.clear();
                     static_loot_building.clear();
@@ -3852,7 +3933,7 @@ static void ReaderThreadMain() {
                 bool is_ffa_mode = (map_low.find("warcity") != std::string::npos ||
                                     map_low.find("personalbattle") != std::string::npos ||
                                     map_low.find("freeforall") != std::string::npos);
-                {
+                if (want_chars || want_ground) {
                     std::vector<int32_t> ps_teams;
                     uint64_t gs = 0;
                     if (cli.Read<uint64_t>(gworld + ro.world_game_state, gs) && IsValidPtr(gs)) {
@@ -3884,9 +3965,17 @@ static void ReaderThreadMain() {
                                     // Never mark players dead from +0xB50 — use real per-pawn CorpseComp/DeathComp checks!
                                     pe.is_dead = false;
                                     pe.is_bot  = (bot_flags & ro.ps_bot_mask) != 0U;
-                                    std::string raw_nm = ReadUe4FString(cli, ps + ro.sgps_zone_name, 24);
-                                    if (raw_nm.empty()) raw_nm = ReadUe4FString(cli, ps + ro.ps_player_name, 24);
-                                    pe.name = SanitizeDisplayName(raw_nm, pe.is_bot ? "BOT PMC" : "PMC");
+                                    auto nit = ps_name_cache.find(ps);
+                                    if (nit != ps_name_cache.end() &&
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - nit->second.tp).count() < 2000) {
+                                        pe.name = nit->second.name;
+                                    } else {
+                                        std::string raw_nm = ReadUe4FString(cli, ps + ro.sgps_zone_name, 24);
+                                        if (raw_nm.empty()) raw_nm = ReadUe4FString(cli, ps + ro.ps_player_name, 24);
+                                        pe.name = SanitizeDisplayName(raw_nm, pe.is_bot ? "BOT PMC" : "PMC");
+                                        if (ps_name_cache.size() > 256U) ps_name_cache.clear();
+                                        ps_name_cache[ps] = CachedPsName{ pe.name, loop_start };
+                                    }
 
                                     if (key_pawn == ws.local_pawn || pp == ws.local_pawn) {
                                         local_team_idx = pe.team_idx;
@@ -3940,18 +4029,16 @@ static void ReaderThreadMain() {
                                                (total_ps_pawns == 0 || same_team_count < total_ps_pawns);
 
                 // 3. FAST HOT PASS (~100Hz): Batch-read ONLY PersistentLevel (Characters, Throwables, Dynamic Drops!)
-                const bool need_actors = cfg.esp_enabled || cfg.loot_containers || cfg.loot_items ||
-                                         cfg.loot_throwables || cfg.radar_enabled || cfg.esp_threat_warn ||
-                                         g_eng.dump_debug_req.load(std::memory_order_relaxed);
+                const bool need_actors = want_any_read;
                 uint64_t persistent_level = 0;
                 if (need_actors && cli.Read<uint64_t>(gworld + ro.world_persistent_lvl, persistent_level) && IsValidPtr(persistent_level)) {
                     persistent_level = byte_mem::Client::UntagUserPtr(persistent_level);
-                    if (verified_levels_off == 0) {
+                    if (want_any_loot && verified_levels_off == 0) {
                         verified_levels_off = ResolveWorldLevelsOffset(cli, gworld, persistent_level, ro.world_levels);
                     }
 
-                    // 3a. Time-Sliced Non-Blocking Sub-Level Loot Refresh (3 levels per tick -> ZERO frame lag!)
-                    const bool want_static_loot = cfg.loot_containers || cfg.loot_items || cfg.radar_show_loot;
+                    // 3a. Time-Sliced Non-Blocking Sub-Level Loot Refresh (ONLY when Containers/Ground/RadarLoot is ON!)
+                    const bool want_static_loot = want_any_loot;
                     if (want_static_loot && verified_levels_off != 0) {
                         // Kick off a fresh level list every ~3s when idle
                         if (last_spawn_spot_flag != cfg.loot_show_spawn_spots) {
@@ -4060,20 +4147,18 @@ static void ReaderThreadMain() {
                         ws.total_actors = ptarr.cnt + cached_total_actors;
 
                         const int32_t read_n = std::min<int32_t>(ptarr.cnt, 4096);
-                        std::vector<uint64_t> raw_ptrs(static_cast<size_t>(read_n), 0ULL);
+                        raw_ptrs.assign(static_cast<size_t>(read_n), 0ULL);
                         if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(ptarr.data), raw_ptrs.data(),
                                         static_cast<uint32_t>(raw_ptrs.size() * 8U))) {
-                            std::vector<uint64_t> aptrs;
-                            aptrs.reserve(raw_ptrs.size());
+                            aptrs.clear();
                             for (uint64_t ra : raw_ptrs) {
                                 const uint64_t ua = byte_mem::Client::UntagUserPtr(ra);
                                 if (IsValidPtr(ua) && ua != ws.local_pawn) aptrs.push_back(ua);
                             }
 
-                            std::vector<uint64_t> cls_ptrs;
                             BatchReadClassPtrs(cli, aptrs, cls_ptrs);
 
-                            const auto tick_now = std::chrono::steady_clock::now();
+                            const auto tick_now = loop_start;
                             if ((tick_cnt & 63U) == 0U && !remote_hold_cache.empty()) {
                                 for (auto hit = remote_hold_cache.begin(); hit != remote_hold_cache.end(); ) {
                                     const float age = std::chrono::duration<float>(tick_now - hit->second.last_live_tp).count();
@@ -4081,14 +4166,12 @@ static void ReaderThreadMain() {
                                     else ++hit;
                                 }
                             }
-                            std::unordered_set<uint64_t> all_char_ptrs;
-                            std::unordered_set<uint64_t> all_weapon_ptrs;
+                            all_char_ptrs.clear();
+                            all_weapon_ptrs.clear();
                             if (ws.local_pawn != 0) all_char_ptrs.insert(ws.local_pawn);
-                            std::vector<byte_mem::Vec3> char_positions;
-                            struct OwnerGearPos { byte_mem::Vec3 pos{}; uint8_t prio = 0; };
-                            std::unordered_map<uint64_t, OwnerGearPos> owner_live_pos_map;
-                            struct PendingLootItem { ActorSnap snap; uint64_t owner; uint64_t attach_owner; };
-                            std::vector<PendingLootItem> pending_loot;
+                            char_positions.clear();
+                            owner_live_pos_map.clear();
+                            pending_loot.clear();
                             ws.entities.reserve(128);
 
                             for (size_t i = 0; i < aptrs.size(); ++i) {
@@ -4116,6 +4199,16 @@ static void ReaderThreadMain() {
                                         live_dummy_mgr = ap;
                                     }
                                     continue;
+                                }
+
+                                // Surgical early-skip BEFORE RootComponent + WorldPos ioctls when feature is OFF!
+                                if (cm.is_throwable && !want_throwables) continue;
+                                if (cm.is_character && !want_chars && !want_any_loot) continue;
+                                if (!cm.is_character && !cm.is_throwable) {
+                                    const bool keep_cont = cm.is_container && want_containers;
+                                    const bool keep_inv  = (cm.is_inventory || cm.is_pickup) && want_ground;
+                                    const bool keep_dg   = want_chars && (cm.name.find("Dogtag") != std::string::npos);
+                                    if (!keep_cont && !keep_inv && !keep_dg) continue;
                                 }
 
                                 if (cm.is_character && !cm.char_refl_done) {
@@ -4175,6 +4268,11 @@ static void ReaderThreadMain() {
 
                                 // --- 2. Characters (PMC / BOSS / BOT PMC / SCAV) ---
                                 if (cm.is_character) {
+                                    if (!want_chars) {
+                                        all_char_ptrs.insert(ap);
+                                        char_positions.push_back(pos);
+                                        continue;
+                                    }
                                     if (gr.actor_hidden_off != 0) {
                                         uint8_t hb = 0;
                                         if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) {
@@ -4425,7 +4523,7 @@ static void ReaderThreadMain() {
                             // 3b-2. Direct GameState::PlayerArray PMC Pass:
                             // Ensures 100% of real enemy human players in PlayerArray are detected even if their Pawn
                             // sits past PersistentLevel index 4096 or inside a streamed sub-level!
-                            for (const auto& kv : pawn_ps_map) {
+                            if (want_chars) for (const auto& kv : pawn_ps_map) {
                                 const PsEntry& pe = kv.second;
                                 const uint64_t ap = pe.pawn;
                                 if (!IsValidPtr(ap) || ap == ws.local_pawn || kv.first != ap) continue;
@@ -4540,38 +4638,46 @@ static void ReaderThreadMain() {
 
                             const uint64_t active_net_ps = IsValidPtr(dummy_net_ps) ? dummy_net_ps : local_ps;
 
-                            // 3d. Read REAL Spawned Ground & Desk Items directly from SGClientDummyInventoryMgr!
-                            if ((cfg.loot_items || cfg.radar_show_loot) && ws.has_local_pos) {
-                                if (IsValidPtr(live_dummy_mgr)) {
-                                    std::vector<ActorSnap> mesh_items;
-                                    ReadClientDummyInventoryLoot(cli, fnames, live_dummy_mgr, gr, ro, verified_loc_off,
-                                                                 ws.local_pos, cfg.loot_max_dist, dummy_mgr_cache, mesh_items);
-                                    for (auto& mi : mesh_items) {
-                                        if (PassesLootFilters(cfg, mi.kind, mi.rarity, mi.category)) {
-                                            pending_loot.push_back(PendingLootItem{ std::move(mi), 0ULL, 0ULL });
+                            // 3d. Read REAL Spawned Ground & Desk Items (throttled to 4 Hz -> cuts 32 MB/s to ~1 MB/s!)
+                            if (want_ground && ws.has_local_pos) {
+                                const int64_t dummy_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - last_dummy_scan_tp).count();
+                                if (dummy_age_ms >= 250 || dump_req) {
+                                    last_dummy_scan_tp = tick_now;
+                                    cached_dummy_loot.clear();
+                                    if (IsValidPtr(live_dummy_mgr)) {
+                                        ReadClientDummyInventoryLoot(cli, fnames, live_dummy_mgr, gr, ro, verified_loc_off,
+                                                                     ws.local_pos, std::max(cfg.loot_max_dist + 15.0f, 60.0f),
+                                                                     dummy_mgr_cache, cached_dummy_loot);
+                                    }
+                                    if (IsValidPtr(active_net_ps)) {
+                                        std::vector<ActorSnap> dummy_items;
+                                        ReadDummyNetGroundLoot(cli, active_net_ps, ro, ws.local_pos,
+                                                               std::max(cfg.loot_max_dist + 15.0f, 60.0f), dummy_items);
+                                        for (auto& di : dummy_items) {
+                                            bool covered = false;
+                                            for (const auto& ex : cached_dummy_loot) {
+                                                const float dx = di.pos.x - ex.pos.x, dy = di.pos.y - ex.pos.y, dz = di.pos.z - ex.pos.z;
+                                                if ((dx*dx + dy*dy + dz*dz) < (65.0f * 65.0f)) { covered = true; break; }
+                                            }
+                                            if (!covered) cached_dummy_loot.push_back(std::move(di));
                                         }
                                     }
                                 }
-                                // Fallback: SyncDummyNetItems (only adds items not already named by ClientDummyInventoryMgr!)
-                                if (IsValidPtr(active_net_ps)) {
-                                    std::vector<ActorSnap> dummy_items;
-                                    ReadDummyNetGroundLoot(cli, active_net_ps, ro, ws.local_pos, cfg.loot_max_dist, dummy_items);
-                                    for (auto& di : dummy_items) {
-                                        bool covered = false;
-                                        for (const auto& pl : pending_loot) {
-                                            const float dx = di.pos.x - pl.snap.pos.x, dy = di.pos.y - pl.snap.pos.y, dz = di.pos.z - pl.snap.pos.z;
-                                            if ((dx*dx + dy*dy + dz*dz) < (65.0f * 65.0f)) { covered = true; break; }
-                                        }
-                                        if (!covered && PassesLootFilters(cfg, di.kind, di.rarity, di.category)) {
-                                            pending_loot.push_back(PendingLootItem{ std::move(di), 0ULL, 0ULL });
-                                        }
-                                    }
+                                for (const auto& ci : cached_dummy_loot) {
+                                    if (!PassesLootFilters(cfg, ci.kind, ci.rarity, ci.category)) continue;
+                                    const float dx = ci.pos.x - ws.local_pos.x, dy = ci.pos.y - ws.local_pos.y, dz = ci.pos.z - ws.local_pos.z;
+                                    const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                    if (dm < 0.15f || dm > cfg.loot_max_dist) continue;
+                                    ActorSnap cp_item = ci;
+                                    cp_item.dist_m = dm;
+                                    pending_loot.push_back(PendingLootItem{ std::move(cp_item), 0ULL, 0ULL });
                                 }
+                            } else if (!cached_dummy_loot.empty()) {
+                                cached_dummy_loot.clear();
                             }
 
                             // Filter & sort loot by distance + spatially deduplicate (1.2m) + cap to closest N!
-                            std::vector<ActorSnap> clean_loot;
-                            clean_loot.reserve(pending_loot.size());
+                            clean_loot.clear();
                             // Sky Staging-Box & Holding-Point Cluster Guard:
                             // 1) Detect >=3 characters packed within 4.0m (>35m away) OR 0.5m anywhere (inactive/staging box!)
                             // 2) For any clustered PMC, recover live ground position from worn Dogtag/Weapon (owner_live_pos_map)!
@@ -4659,8 +4765,7 @@ static void ReaderThreadMain() {
                                       });
 
                             const size_t max_keep = static_cast<size_t>(std::clamp(static_cast<int>(cfg.loot_max_shown), 4, 48));
-                            std::vector<byte_mem::Vec3> kept_pos;
-                            kept_pos.reserve(max_keep);
+                            kept_pos.clear();
                             for (auto& lt : clean_loot) {
                                 bool dup = false;
                                 for (const auto& kp : kept_pos) {
@@ -4693,7 +4798,11 @@ static void ReaderThreadMain() {
             g_eng.snap = std::move(ws);
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        const int target_ms = (cached_pid <= 0 || cached_gworld == 0) ? 100 : (want_chars ? 11 : 22);
+        const auto wake_tp = loop_start + std::chrono::milliseconds(target_ms);
+        if (std::chrono::steady_clock::now() < wake_tp) {
+            std::this_thread::sleep_until(wake_tp);
+        }
     }
 }
 
@@ -5711,9 +5820,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.6")
+        // Right: Brand Signature ("BYTE UE4 · v3.7")
         {
-            const char* brand = "BYTE UE4 · v3.6";
+            const char* brand = "BYTE UE4 · v3.7";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
@@ -5801,7 +5910,10 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                                    trackBg, ink, border, dark, op, g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.radar_enabled = false;
                     cfg.loot_containers = false; cfg.loot_items = false;
-                    SetToast("All visuals OFF");
+                    cfg.loot_corpses = false; cfg.loot_throwables = false;
+                    cfg.esp_threat_warn = false; cfg.esp_count = false;
+                    cfg.crosshair_fov = false; cfg.loot_show_spawn_spots = false;
+                    SetToast("All OFF (0% BG)");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + ph + 10.0f * S));
             } else if (cfg.active_page == 1) {
@@ -6120,7 +6232,13 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
                 ImVec2(g_eng.last_touch_x, g_eng.last_touch_y), 14.0f, IM_COL32(59, 130, 246, 220), 16);
         }
     }
-    { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg = cfg; }
+    {
+        std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
+        if (std::memcmp(&g_eng.cfg, &cfg, sizeof(OverlayConfig)) != 0) {
+            g_eng.cfg = cfg;
+            g_eng.cfg_dirty.store(true, std::memory_order_release);
+        }
+    }
 }
 
 // =========================================================================
@@ -6176,6 +6294,7 @@ static void RenderThreadMain() {
     ImGui_ImplOpenGL3_Init("#version 300 es");
 
     auto prev_tp = std::chrono::steady_clock::now();
+    int idle_clean_frames = 0;
     while (g_eng.running.load(std::memory_order_relaxed)) {
         {
             std::lock_guard<std::mutex> lk(g_eng.win_mtx);
@@ -6201,8 +6320,29 @@ static void RenderThreadMain() {
             for (const auto& ev : evs) { io.AddMousePosEvent(ev.x, ev.y); io.AddMouseButtonEvent(0, ev.down); }
         }
 
-        WorldSnapshot ws; { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
         OverlayConfig cfg; { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
+        const bool any_visual_on = cfg.menu_open || cfg.esp_enabled || cfg.radar_enabled ||
+                                   cfg.loot_containers || cfg.loot_items || cfg.loot_throwables ||
+                                   cfg.esp_threat_warn || cfg.crosshair_fov || cfg.show_touch_dot ||
+                                   (g_eng.record_pid.load(std::memory_order_relaxed) > 0);
+        const bool had_touch = g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel);
+        const bool want_shot = g_eng.shot_requested.load(std::memory_order_relaxed);
+        if (!any_visual_on && !had_touch && !want_shot) {
+            if (++idle_clean_frames > 3) {
+                // Screen is already clean (only static top pill): skip 120FPS GPU redraws, wake <10ms on touch!
+                for (int sl = 0; sl < 12 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
+                    if (g_eng.touch_dirty.load(std::memory_order_acquire) ||
+                        g_eng.shot_requested.load(std::memory_order_relaxed) ||
+                        g_eng.cfg_dirty.load(std::memory_order_relaxed)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                continue;
+            }
+        } else {
+            idle_clean_frames = 0;
+        }
+
+        WorldSnapshot ws; { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
