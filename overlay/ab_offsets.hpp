@@ -6,7 +6,7 @@
 // Package      : com.proximabeta.mf.uamo (libUE4.so)
 // Game Version : 1.0.516.516 (versionCode=516)
 // Map Verified : SelfTest_v1.1
-// Generated At : 2026-12-20 04:56:38 UTC (100% Read-Only Auto-Updater v1.7)
+// Generated At : 2026-12-20 05:16:40 UTC (100% Read-Only Auto-Updater v1.7)
 // Drop directly into: overlay/ab_offsets.hpp
 // =========================================================================
 
@@ -85,7 +85,7 @@ inline constexpr uint8_t  kSGCharIsDeadMask        = 0xFFU;
 
 // Live Skeleton Offsets (USkeletalMeshComponent)
 inline constexpr uint64_t kMeshSkeletalMesh        = 0x000006D0ULL; // [FALLBACK] USkinnedMeshComponent::SkeletalMesh
-inline constexpr uint64_t kMeshComponentToWorld    = 0x00000000ULL; // [FALLBACK] USceneComponent::ComponentToWorld (FTransform)
+inline constexpr uint64_t kMeshComponentToWorld    = 0x00000310ULL; // [FALLBACK] USceneComponent::ComponentToWorld (FTransform)
 inline constexpr uint64_t kMeshBoneArray           = 0x00000700ULL; // [FALLBACK] USkinnedMeshComponent::BoneArray (TArray<FTransform>)
 
 } // namespace ab
