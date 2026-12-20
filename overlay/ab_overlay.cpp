@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.0 Pure-External Visuals Overlay v1.6 (Per-Class Dead Filter, 3D Skeleton, Bot PMC Roles, True Ground Loot)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 2.1 Pure-External Visuals Overlay v1.7 (Crash Fix, SqType Bot PMC, cRdy Dead Filter, 3D Skeleton)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 106;
+static constexpr int kConfigVersion = 107;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -1060,21 +1060,7 @@ static bool IsCharacterDeadPerClass(const byte_mem::Client& cli, uint64_t pawn,
             }
         }
     }
-    // 4. Per-class AISoundComponent HeadHP (+0x7E0) & ChestHP (+0x7E4) when initialized (+0x7C8 IsInitialized)
-    if (cm.ai_sound_comp_off != 0) {
-        uint64_t scomp = 0;
-        if (cli.Read<uint64_t>(pawn + cm.ai_sound_comp_off, scomp) && IsValidPtr(scomp)) {
-            scomp = byte_mem::Client::UntagUserPtr(scomp);
-            uint8_t inited = 0;
-            float hp_hc[2] = {};
-            if (cli.Read<uint8_t>(scomp + 0x07C8ULL, inited) && inited != 0U &&
-                cli.ReadRaw(scomp + 0x07E0ULL, hp_hc, sizeof(hp_hc)) &&
-                std::isfinite(hp_hc[0]) && std::isfinite(hp_hc[1])) {
-                // Alive characters have HeadHP (max ~35) > 0 AND ChestHP (max ~85) > 0
-                if (hp_hc[0] <= 0.05f || hp_hc[1] <= 0.05f) return true;
-            }
-        }
-    }
+    // (AISoundComponent HP is server-only 0,0 on clients — skipped; CorpseComp->bIsReadyForLoot is authoritative)
     // 5. SGAICharacter::bActive (+0x21D0 == 0 when dead/deactivated)
     if (cm.is_ai_char && ai_bactive_reliable && ro.sgai_active != 0) {
         uint8_t active = 1;
@@ -1135,56 +1121,62 @@ static std::string ToLowerStr(std::string s) {
 static bool TryCalibrateMeshOffsets(const byte_mem::Client& cli, uint64_t mesh,
                                     const byte_mem::Vec3& root_pos, SkeletonCalib& sc) {
     if (sc.offsets_locked || !IsValidPtr(mesh)) return sc.offsets_locked;
-    std::vector<uint8_t> mbuf(0x1200, 0U);
+    // Bounded 0x1400 read (exact multiple of 0x400 + min clamp -> zero heap overflow!)
+    std::vector<uint8_t> mbuf(0x1400, 0U);
     for (size_t off = 0; off < mbuf.size(); off += 0x400) {
-        cli.ReadRaw(mesh + off, mbuf.data() + off, 0x400);
+        const uint32_t sz = static_cast<uint32_t>(std::min<size_t>(0x400, mbuf.size() - off));
+        cli.ReadRaw(mesh + off, mbuf.data() + off, sz);
     }
 
-    uint32_t found_c2w = 0;
-    for (uint32_t off = 0x100U; off + 48U <= 0x3A0U; off += 0x10U) {
-        FTransform48 t{};
-        std::memcpy(&t, mbuf.data() + off, sizeof(t));
-        const float qn = t.qx*t.qx + t.qy*t.qy + t.qz*t.qz + t.qw*t.qw;
-        if (!std::isfinite(qn) || std::fabs(qn - 1.0f) > 0.08f) continue;
-        if (!std::isfinite(t.tx) || !std::isfinite(t.ty) || !std::isfinite(t.tz)) continue;
-        if (std::fabs(t.sx - 1.0f) > 0.3f || std::fabs(t.sy - 1.0f) > 0.3f || std::fabs(t.sz - 1.0f) > 0.3f) continue;
-        if (std::hypot(t.tx - root_pos.x, t.ty - root_pos.y) > 220.0f) continue;
-        if (std::fabs(t.tz - root_pos.z) > 220.0f) continue;
-        found_c2w = off;
-        break;
-    }
-
-    uint32_t found_bones = 0;
-    for (uint32_t off = 0x500U; off + 16U <= static_cast<uint32_t>(mbuf.size()); off += 8U) {
-        uint64_t data = 0; int32_t cnt = 0, mx = 0;
-        std::memcpy(&data, mbuf.data() + off, 8);
-        std::memcpy(&cnt,  mbuf.data() + off + 8, 4);
-        std::memcpy(&mx,   mbuf.data() + off + 12, 4);
-        if (!IsValidPtr(data) || cnt < 35 || cnt > 360 || mx < cnt || mx > 1024) continue;
-        FTransform48 b[6]{};
-        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(data), b, sizeof(b))) continue;
-        int good = 0;
-        for (int k = 0; k < 6; ++k) {
-            const float qn = b[k].qx*b[k].qx + b[k].qy*b[k].qy + b[k].qz*b[k].qz + b[k].qw*b[k].qw;
-            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.1f &&
-                std::isfinite(b[k].tx) && std::isfinite(b[k].ty) && std::isfinite(b[k].tz) &&
-                std::fabs(b[k].tx) + std::fabs(b[k].ty) + std::fabs(b[k].tz) < 5000.0f &&
-                std::fabs(b[k].sx - 1.0f) < 0.3f && std::fabs(b[k].sy - 1.0f) < 0.3f && std::fabs(b[k].sz - 1.0f) < 0.3f) {
-                good++;
-            }
-        }
-        if (good >= 4) {
-            found_bones = off;
+    if (sc.c2w_off == 0) {
+        for (uint32_t off = 0x100U; off + 48U <= 0x3A0U; off += 0x08U) {
+            FTransform48 t{};
+            std::memcpy(&t, mbuf.data() + off, sizeof(t));
+            const float qn = t.qx*t.qx + t.qy*t.qy + t.qz*t.qz + t.qw*t.qw;
+            if (!std::isfinite(qn) || std::fabs(qn - 1.0f) > 0.08f) continue;
+            if (!std::isfinite(t.tx) || !std::isfinite(t.ty) || !std::isfinite(t.tz)) continue;
+            if (std::fabs(t.sx - 1.0f) > 0.35f || std::fabs(t.sy - 1.0f) > 0.35f || std::fabs(t.sz - 1.0f) > 0.35f) continue;
+            if (std::hypot(t.tx - root_pos.x, t.ty - root_pos.y) > 260.0f) continue;
+            if (std::fabs(t.tz - root_pos.z) > 260.0f) continue;
+            sc.c2w_off = off;
             break;
         }
     }
 
-    if (found_c2w != 0 && found_bones != 0) {
-        sc.c2w_off = found_c2w;
-        sc.bone_arr_off = found_bones;
+    if (sc.bone_arr_off == 0) {
+        for (uint32_t off = 0x580U; off + 16U <= static_cast<uint32_t>(mbuf.size()); off += 8U) {
+            uint64_t data = 0; int32_t cnt = 0, mx = 0;
+            std::memcpy(&data, mbuf.data() + off, 8);
+            std::memcpy(&cnt,  mbuf.data() + off + 8, 4);
+            std::memcpy(&mx,   mbuf.data() + off + 12, 4);
+            if (!IsValidPtr(data) || cnt < 20 || cnt > 512 || mx < cnt || mx > 1024) continue;
+            FTransform48 b[6]{};
+            if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(data), b, sizeof(b))) continue;
+            int good = 0;
+            for (int k = 0; k < 6; ++k) {
+                const float qn = b[k].qx*b[k].qx + b[k].qy*b[k].qy + b[k].qz*b[k].qz + b[k].qw*b[k].qw;
+                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
+                    std::isfinite(b[k].tx) && std::isfinite(b[k].ty) && std::isfinite(b[k].tz) &&
+                    std::fabs(b[k].tx) + std::fabs(b[k].ty) + std::fabs(b[k].tz) < 5000.0f &&
+                    std::fabs(b[k].sx - 1.0f) < 0.45f && std::fabs(b[k].sy - 1.0f) < 0.45f && std::fabs(b[k].sz - 1.0f) < 0.45f) {
+                    good++;
+                }
+            }
+            if (good >= 3) {
+                sc.bone_arr_off = off;
+                break;
+            }
+        }
+    }
+
+    if (sc.c2w_off != 0 && sc.bone_arr_off != 0) {
         sc.offsets_locked = true;
         char buf[48];
-        std::snprintf(buf, sizeof(buf), "C2W+0x%X B+0x%X", found_c2w, found_bones);
+        std::snprintf(buf, sizeof(buf), "C2W+0x%X B+0x%X", sc.c2w_off, sc.bone_arr_off);
+        sc.diag = buf;
+    } else if (sc.c2w_off != 0 || sc.bone_arr_off != 0) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "PART C+0x%X B+0x%X", sc.c2w_off, sc.bone_arr_off);
         sc.diag = buf;
     }
     return sc.offsets_locked;
@@ -1464,6 +1456,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         cls.find("PlayerState") != std::string::npos ||
         cls.find("Camera") != std::string::npos ||
         cls.find("Preview") != std::string::npos ||
+        cls.find("Proxy") != std::string::npos ||
         cls.find("CaptureActor") != std::string::npos ||
         cls.find("SharedSecure") != std::string::npos ||
         cls.find("Pooled") != std::string::npos ||
@@ -1555,7 +1548,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<uint64_t>& aptrs) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v1.6 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v1.7 Live Raid Debug ===\n");
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.root_loc_off);
     std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X\n",
@@ -1649,6 +1642,51 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             loot_p++;
         }
     }
+    // Dump raw Mesh diagnostic on the first alive BP_UamAICharacter_C if skeleton isn't locked yet
+    if (!sc.offsets_locked) {
+        for (uint64_t ap : aptrs) {
+            if (!IsValidPtr(ap)) continue;
+            ap = byte_mem::Client::UntagUserPtr(ap);
+            if (ap == ws.local_pawn) continue;
+            uint64_t cls = 0;
+            if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cls) || !IsValidPtr(cls)) continue;
+            auto it = cm_cache.find(byte_mem::Client::UntagUserPtr(cls));
+            if (it == cm_cache.end() || !it->second.is_ai_char) continue;
+            uint64_t mesh = 0, rt = 0;
+            if (!cli.Read<uint64_t>(ap + it->second.mesh_off, mesh) || !IsValidPtr(mesh)) continue;
+            if (!cli.Read<uint64_t>(ap + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
+            byte_mem::Vec3 rpos{};
+            cli.Read<byte_mem::Vec3>(byte_mem::Client::UntagUserPtr(rt) + ws.root_loc_off, rpos);
+            mesh = byte_mem::Client::UntagUserPtr(mesh);
+            std::fprintf(f, "\n--- Live Mesh Diagnostic (Pawn=0x%llx Mesh=0x%llx Root=(%.1f,%.1f,%.1f)) ---\n",
+                         static_cast<unsigned long long>(ap), static_cast<unsigned long long>(mesh), rpos.x, rpos.y, rpos.z);
+            std::vector<uint8_t> mb(0x1400, 0U);
+            for (size_t off = 0; off < mb.size(); off += 0x400) {
+                cli.ReadRaw(mesh + off, mb.data() + off, static_cast<uint32_t>(std::min<size_t>(0x400, mb.size() - off)));
+            }
+            for (uint32_t off = 0x180U; off + 48U <= 0x260U; off += 0x10U) {
+                float v[12] = {}; std::memcpy(v, mb.data() + off, sizeof(v));
+                std::fprintf(f, "  M+0x%03X: Q=(%.2f,%.2f,%.2f,%.2f) T=(%.1f,%.1f,%.1f) S=(%.2f,%.2f,%.2f)\n",
+                             off, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[8], v[9], v[10]);
+            }
+            std::fprintf(f, "  TArray-like slots in Mesh+0x600..0x1380 (cnt 20..512):\n");
+            int tc = 0;
+            for (uint32_t off = 0x600U; off + 16U <= static_cast<uint32_t>(mb.size()) && tc < 12; off += 8U) {
+                uint64_t d = 0; int32_t c = 0, mx = 0;
+                std::memcpy(&d, mb.data() + off, 8); std::memcpy(&c, mb.data() + off + 8, 4); std::memcpy(&mx, mb.data() + off + 12, 4);
+                if (IsValidPtr(d) && c >= 20 && c <= 512 && mx >= c && mx <= 1024) {
+                    float b0[12] = {};
+                    cli.ReadRaw(byte_mem::Client::UntagUserPtr(d), b0, sizeof(b0));
+                    std::fprintf(f, "    M+0x%03X: Data=0x%llx Cnt=%d Max=%d | B0 Q=(%.2f,%.2f,%.2f,%.2f) T=(%.1f,%.1f,%.1f) S=(%.2f,%.2f,%.2f)\n",
+                                 off, static_cast<unsigned long long>(d), c, mx,
+                                 b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[8], b0[9], b0[10]);
+                    tc++;
+                }
+            }
+            break;
+        }
+    }
+
     std::fprintf(f, "\n--- Live Nearby Loot / Containers (<60m) ---\n");
     for (const auto& s : loot_lines) std::fprintf(f, "%s\n", s.c_str());
 
@@ -1981,15 +2019,20 @@ static void ReaderThreadMain() {
                                         cli.Read<int32_t>(ap + ro.sgai_team_index, ai_team);
                                         if (local_team_idx >= 0 && ai_team == local_team_idx) continue;
 
-                                        uint8_t safe_keeper = 0;
+                                        uint8_t safe_keeper = 0, sq_type = 1;
                                         cli.Read<uint8_t>(ap + ro.sgai_safe_keeper, safe_keeper);
+                                        cli.Read<uint8_t>(ap + ro.sgai_squad_type, sq_type);
                                         std::string aname = ReadUe4FString(cli, ap + ro.sgai_name, 22);
                                         std::string stag  = ReadUe4FString(cli, ap + 0x2280ULL, 20);
                                         std::string dname = ReadUe4FString(cli, ap + 0x2260ULL, 16);
 
                                         const bool is_boss = (cm.name.find("Boss") != std::string::npos || safe_keeper != 0U ||
                                                               stag.find("Boss") != std::string::npos || stag.find("BOSS") != std::string::npos);
+                                        // Verified live in ab_live_debug_2.txt:
+                                        //   AISquadType (+0x2098) == 1 -> Scav Guard (PhilipWiggins, PeytonFaulkner, DesmondBoone)
+                                        //   AISquadType == 3 or 9      -> Bot PMC Player (Tessergro, Jollyde, HunterPink, Duredwoo)!
                                         const bool is_bot_pmc = !is_boss && (
+                                            (sq_type != 0U && sq_type != 1U) ||
                                             cm.name.find("PMC") != std::string::npos ||
                                             stag.find("PMC") != std::string::npos || dname.find("PMC") != std::string::npos ||
                                             (!aname.empty() && !LooksLikeScavGuardName(aname)));
@@ -2954,7 +2997,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v1.6", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v1.7", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "PID: %d | Map: %s | Cam: %s | Root:+0x%X",
                               ws.pid, ws.map_name.c_str(), ws.cam.valid ? "LOCKED" : "WAIT", ws.root_loc_off);

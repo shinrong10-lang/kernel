@@ -6,7 +6,7 @@
 // Package      : com.proximabeta.mf.uamo (libUE4.so)
 // Game Version : 1.0.516.516 (versionCode=516)
 // Map Verified : SelfTest_v1.1
-// Generated At : 2026-12-20 03:29:00 UTC (100% Read-Only Auto-Updater v1.2)
+// Generated At : 2026-12-20 03:47:05 UTC (100% Read-Only Auto-Updater v1.3)
 // Drop directly into: overlay/ab_offsets.hpp
 // =========================================================================
 

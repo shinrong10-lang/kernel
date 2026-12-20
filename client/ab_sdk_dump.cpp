@@ -286,10 +286,11 @@ static void InspectMeshSkeleton(DualLog& log,
                label, static_cast<unsigned long long>(pawn), static_cast<unsigned long long>(mesh),
                ref_pos[0], ref_pos[1], ref_pos[2]);
 
-    // Read 0x1200 bytes in 4KB-safe chunks
-    std::vector<uint8_t> mbuf(0x1200, 0U);
+    // Read 0x1400 bytes in bounded 0x400 chunks (zero overflow)
+    std::vector<uint8_t> mbuf(0x1400, 0U);
     for (size_t off = 0; off < mbuf.size(); off += 0x400) {
-        cli.ReadRaw(mesh + off, mbuf.data() + off, 0x400);
+        const uint32_t sz = static_cast<uint32_t>(std::min<size_t>(0x400, mbuf.size() - off));
+        cli.ReadRaw(mesh + off, mbuf.data() + off, sz);
     }
 
     // 1. ComponentToWorld (FTransform: 16B Quat, 16B Trans, 16B Scale) anywhere in +0x100..+0x380

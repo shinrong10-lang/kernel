@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.2
+// BYTE Engineering — Arena Breakout Global (UE4 ARM64) Auto-Offset Updater & Code Generator v1.3
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only — zero writes).
 // Fixes v1.0 chunk-stride alignment (4096 % 24) and resolves ALL struct fields via UE4 FField + SuperStruct
 // reflection so future game updates produce 100% [VERIFIED LIVE] .hpp / .cpp / .ini files.
@@ -177,7 +177,7 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.2)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.3)\n", o.timestamp.c_str());
     std::fprintf(f, "// Drop directly into: overlay/ab_offsets.hpp\n");
     std::fprintf(f, "// =========================================================================\n\n");
 
@@ -275,7 +275,7 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     std::fprintf(f, "// Package      : %s (%s)\n", o.pkg.c_str(), o.mod_name.c_str());
     std::fprintf(f, "// Game Version : %s (versionCode=%s)\n", o.game_version.c_str(), o.version_code.c_str());
     std::fprintf(f, "// Map Verified : %s\n", o.map_name.c_str());
-    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.2)\n", o.timestamp.c_str());
+    std::fprintf(f, "// Generated At : %s (100%% Read-Only Auto-Updater v1.3)\n", o.timestamp.c_str());
     std::fprintf(f, "// =========================================================================\n\n");
     std::fprintf(f, "#include <cstdint>\n\n");
     std::fprintf(f, "namespace ab_offsets {\n\n");
@@ -359,7 +359,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     auto kv = [&](const char* k, uint64_t v) {
         std::fprintf(f, "%s=0x%llX\n", k, static_cast<unsigned long long>(v));
     };
-    std::fprintf(f, "updater_ver=12\n");
+    std::fprintf(f, "updater_ver=13\n");
     std::fprintf(f, "game_version=%s\n", o.game_version.c_str());
     kv("kRvaFNamePoolCurBlock", o.rva_fname_cur_block.val);
     kv("kRvaFNamePoolBlocks",   o.rva_fname_blocks.val);
@@ -1059,7 +1059,9 @@ static uint64_t DiscoverGWorldAndLivePointers(const byte_mem::Client& cli,
                     if (!IsValidPtr(ap) || ap == out_local_pawn) continue;
                     const std::string cnm = ObjName(cli, fn, ObjClass(cli, ap));
                     if ((cnm.find("AICharacter") != std::string::npos || cnm.find("SGCharacter") != std::string::npos) &&
-                        cnm.find("Preview") == std::string::npos) {
+                        cnm.find("Preview") == std::string::npos &&
+                        cnm.find("Proxy") == std::string::npos &&
+                        cnm.find("Capture") == std::string::npos) {
                         out_enemy_pawn = ap;
                         break;
                     }
@@ -1409,38 +1411,42 @@ static void DiscoverLiveSkeleton(const byte_mem::Client& cli, uint64_t pawn, con
         }
     }
 
-    std::vector<uint8_t> mbuf(0x1200, 0U);
-    for (size_t off = 0; off < mbuf.size(); off += 0x400) cli.ReadRaw(mesh + off, mbuf.data() + off, 0x400);
+    std::vector<uint8_t> mbuf(0x1400, 0U);
+    for (size_t off = 0; off < mbuf.size(); off += 0x400) {
+        const uint32_t sz = static_cast<uint32_t>(std::min<size_t>(0x400, mbuf.size() - off));
+        cli.ReadRaw(mesh + off, mbuf.data() + off, sz);
+    }
 
     if (!out_c2w.verified) {
-        for (size_t off = 0x100; off + 0x30 <= 0x380; off += 0x10) {
+        for (size_t off = 0x100; off + 0x30 <= 0x3A0; off += 0x08) {
             float f[12] = {}; std::memcpy(f, mbuf.data() + off, sizeof(f));
             const float qn = f[0]*f[0] + f[1]*f[1] + f[2]*f[2] + f[3]*f[3];
             if (!std::isfinite(qn) || std::fabs(qn - 1.0f) > 0.08f) continue;
-            if (std::fabs(f[8] - 1.0f) > 0.3f || std::fabs(f[9] - 1.0f) > 0.3f || std::fabs(f[10] - 1.0f) > 0.3f) continue;
-            if (has_ref && std::hypot(f[4] - ref[0], f[5] - ref[1]) > 250.0f) continue;
+            if (!std::isfinite(f[4]) || !std::isfinite(f[5]) || !std::isfinite(f[6])) continue;
+            if (std::fabs(f[8] - 1.0f) > 0.35f || std::fabs(f[9] - 1.0f) > 0.35f || std::fabs(f[10] - 1.0f) > 0.35f) continue;
+            if (has_ref && (std::hypot(f[4] - ref[0], f[5] - ref[1]) > 260.0f || std::fabs(f[6] - ref[2]) > 260.0f)) continue;
             out_c2w = { off, true, "USceneComponent::ComponentToWorld (FTransform)" };
             break;
         }
     }
 
     if (!out_bones.verified) {
-        for (size_t off = 0x6C0; off + 16 <= mbuf.size(); off += 8) {
+        for (size_t off = 0x580; off + 16 <= mbuf.size(); off += 8) {
             uint64_t data = 0; int32_t cnt = 0, mx = 0;
             std::memcpy(&data, mbuf.data() + off, 8);
             std::memcpy(&cnt,  mbuf.data() + off + 8, 4);
             std::memcpy(&mx,   mbuf.data() + off + 12, 4);
-            if (!IsValidPtr(data) || cnt < 25 || cnt > 400 || mx < cnt || mx > 1024) continue;
+            if (!IsValidPtr(data) || cnt < 20 || cnt > 512 || mx < cnt || mx > 1024) continue;
             float b[6 * 12] = {};
             if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(data), b, sizeof(b))) continue;
             int good = 0;
             for (int k = 0; k < 6; ++k) {
                 const float* q = b + k * 12;
                 const float qn = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
-                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.1f &&
-                    std::fabs(q[8] - 1.0f) < 0.3f && std::fabs(q[9] - 1.0f) < 0.3f && std::fabs(q[10] - 1.0f) < 0.3f) good++;
+                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
+                    std::fabs(q[8] - 1.0f) < 0.45f && std::fabs(q[9] - 1.0f) < 0.45f && std::fabs(q[10] - 1.0f) < 0.45f) good++;
             }
-            if (good >= 4) {
+            if (good >= 3) {
                 out_bones = { off, true, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
                 break;
             }
@@ -1513,7 +1519,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.2 (100%% RO)\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v1.3 (100%% RO)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -1627,7 +1633,7 @@ int main(int argc, char** argv) {
     if (!out_ini.empty() && WriteOffsetsIni(out_ini, out)) { log.Printf("[EMITTED INI] %s\n", out_ini.c_str()); emitted++; }
 
     log.Printf("========================================================================\n");
-    log.Printf("  Auto-Update v1.2 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
+    log.Printf("  Auto-Update v1.3 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
     log.Printf("========================================================================\n");
     return (emitted > 0) ? 0 : 1;
 }
