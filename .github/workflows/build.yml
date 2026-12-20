@@ -34,106 +34,6 @@ jobs:
           name: byte_mem_ko-android14-6.1-v3_3
           path: driver/byte_mem.ko
 
-  build_client:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build byte_client (ARM64 NDK)
-        run: |
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
-            -Iinclude -Iclient client/byte_client.cpp -o byte_client
-          ls -lh byte_client
-      - uses: actions/upload-artifact@v4
-        with:
-          name: byte_client-arm64-v3_3
-          path: byte_client
-
-  build_stage2_overlay:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Fetch Dear ImGui v1.91.5
-        run: |
-          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
-      - name: Build libbyte_overlay.so (ARM64 static C++) & byte_overlay.dex
-        run: |
-          set -e
-          mkdir -p out_stage2 build_java
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-
-          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
-            -shared -fPIC -static-libstdc++ -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 \
-            -DIMGUI_IMPL_OPENGL_ES3 \
-            -Iinclude -Iclient -Ioverlay -Ithird_party/imgui -Ithird_party/imgui/backends \
-            overlay/byte_overlay.cpp \
-            overlay/StudioFonts.cpp \
-            third_party/imgui/imgui.cpp \
-            third_party/imgui/imgui_draw.cpp \
-            third_party/imgui/imgui_tables.cpp \
-            third_party/imgui/imgui_widgets.cpp \
-            third_party/imgui/backends/imgui_impl_opengl3.cpp \
-            -lEGL -lGLESv3 -landroid -llog -o out_stage2/libbyte_overlay.so
-
-          if strings out_stage2/libbyte_overlay.so | grep -q "libc++_shared.so"; then
-            echo "ERROR: libbyte_overlay.so still references libc++_shared.so!"
-            exit 1
-          fi
-
-          ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -n 1)
-          D8_BIN=$(ls -1 "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -n 1)
-          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d build_java overlay/ByteOverlayHost.java
-          "$D8_BIN" --min-api 29 --output out_stage2/ build_java/*.class
-          mv out_stage2/classes.dex out_stage2/byte_overlay.dex
-          cp overlay/run_overlay.sh out_stage2/run_overlay.sh
-          cp overlay/byte_skills.ini out_stage2/byte_skills.ini
-          chmod 755 out_stage2/run_overlay.sh
-          ls -lh out_stage2/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: byte_overlay-arm64-stage2_13
-          path: out_stage2/
-
-  build_ab_probe:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build ab_probe (Arena Breakout UE4 Read-Only ARM64 NDK)
-        run: |
-          mkdir -p out_ab_probe
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
-            -Iinclude -Iclient client/ab_probe.cpp -o out_ab_probe/ab_probe
-          cp client/run_ab_probe.sh out_ab_probe/run_ab_probe.sh
-          chmod 755 out_ab_probe/ab_probe out_ab_probe/run_ab_probe.sh
-          ls -lh out_ab_probe/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ab_probe-arm64-v1_1
-          path: out_ab_probe/
-
-  build_ab_sdk_dump:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build ab_sdk_dump (Arena Breakout UE4 Reflection + Skeleton Dumper ARM64)
-        run: |
-          mkdir -p out_ab_sdk
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
-            -Iinclude -Iclient -Ioverlay client/ab_sdk_dump.cpp -o out_ab_sdk/ab_sdk_dump
-          cp client/run_ab_sdk_dump.sh out_ab_sdk/run_ab_sdk_dump.sh
-          chmod 755 out_ab_sdk/ab_sdk_dump out_ab_sdk/run_ab_sdk_dump.sh
-          ls -lh out_ab_sdk/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ab_sdk_dump-arm64-v1_4
-          path: out_ab_sdk/
-
   build_ab_overlay:
     runs-on: ubuntu-latest
     steps:
@@ -197,3 +97,41 @@ jobs:
         with:
           name: ab_auto_update-arm64-v1_8
           path: out_ab_auto_update/
+
+  build_ab_sdk_dump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ab_sdk_dump (Arena Breakout UE4 Reflection + Skeleton Dumper ARM64)
+        run: |
+          mkdir -p out_ab_sdk
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
+            -Iinclude -Iclient -Ioverlay client/ab_sdk_dump.cpp -o out_ab_sdk/ab_sdk_dump
+          cp client/run_ab_sdk_dump.sh out_ab_sdk/run_ab_sdk_dump.sh
+          chmod 755 out_ab_sdk/ab_sdk_dump out_ab_sdk/run_ab_sdk_dump.sh
+          ls -lh out_ab_sdk/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab_sdk_dump-arm64-v1_4
+          path: out_ab_sdk/
+
+  build_ab_probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ab_probe (Arena Breakout UE4 Read-Only ARM64 NDK)
+        run: |
+          mkdir -p out_ab_probe
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
+            -Iinclude -Iclient client/ab_probe.cpp -o out_ab_probe/ab_probe
+          cp client/run_ab_probe.sh out_ab_probe/run_ab_probe.sh
+          chmod 755 out_ab_probe/ab_probe out_ab_probe/run_ab_probe.sh
+          ls -lh out_ab_probe/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab_probe-arm64-v1_1
+          path: out_ab_probe/

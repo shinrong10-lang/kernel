@@ -484,7 +484,7 @@ public final class ByteOverlayHost {
 
     public static void main(String[] args) {
         final String devPath = (args.length > 0) ? args[0] : "/dev/diag_ipc0";
-        final String libPath = (args.length > 1) ? args[1] : "/data/local/tmp/libbyte_overlay.so";
+        final String libPath = (args.length > 1) ? args[1] : "/data/local/tmp/libab_overlay.so";
 
         System.out.println("[HOST] Stage 2.8 Stealth Host starting (pid=" + Process.myPid() + ")");
         System.load(libPath);
