@@ -1,13 +1,13 @@
 #!/system/bin/sh
-# BYTE Engineering — Arena Breakout Global Root Auto-Offset Updater v1.0
+# BYTE Engineering — Arena Breakout Global Root Auto-Offset Updater v1.1
 # Strictly 100% READ-ONLY (Zero Memory Writes, Zero .text Patches).
 #
-# Usage (as root while inside Shooting Range or a Raid):
-#   sh /data/local/tmp/update_ab_offsets.sh                          -> emits .hpp + .cpp + .ini + report into /sdcard/Download/ab_offsets_<ver>/
+# Usage (run as root while inside Shooting Range or a Raid):
+#   sh /data/local/tmp/update_ab_offsets.sh                          -> emits .hpp + .cpp + .ini + report
 #   sh /data/local/tmp/update_ab_offsets.sh hpp                      -> emits ab_offsets.hpp only
 #   sh /data/local/tmp/update_ab_offsets.sh cpp                      -> emits ab_offsets.cpp only
-#   sh /data/local/tmp/update_ab_offsets.sh /sdcard/Download/my.hpp  -> auto-detects .hpp from filename!
-#   sh /data/local/tmp/update_ab_offsets.sh /sdcard/Download/my.cpp  -> auto-detects .cpp from filename!
+#   sh /data/local/tmp/update_ab_offsets.sh /sdcard/Download/my.hpp  -> auto-detects .hpp from filename
+#   sh /data/local/tmp/update_ab_offsets.sh /sdcard/Download/my.cpp  -> auto-detects .cpp from filename
 
 set -e
 
@@ -32,20 +32,19 @@ if [ ! -e "/dev/$DEV_NAME" ]; then
     fi
 fi
 
-# Auto-detect installed Arena Breakout Global versionName & versionCode
 VER_NAME="$(dumpsys package "$PKG" 2>/dev/null | grep -m 1 'versionName=' | sed 's/.*versionName=//' | tr -d ' \r\n')"
 VER_CODE="$(dumpsys package "$PKG" 2>/dev/null | grep -m 1 'versionCode=' | sed 's/.*versionCode=//' | awk '{print $1}' | tr -d ' \r\n')"
 [ -z "$VER_NAME" ] && VER_NAME="unknown"
 [ -z "$VER_CODE" ] && VER_CODE="0"
 
-SAFE_VER="$(echo "$VER_NAME" | tr -c 'A-Za-z0-9._-' '_')"
+SAFE_VER="$(printf '%s' "$VER_NAME" | tr -c 'A-Za-z0-9._-' '_')"
 OUT_DIR="/sdcard/Download/ab_offsets_${SAFE_VER}"
 mkdir -p "$OUT_DIR"
 
 chown 0:0 "$BIN" 2>/dev/null || true
 chmod 755 "$BIN" 2>/dev/null || true
 
-echo "[BYTE] Arena Breakout Global Auto-Offset Updater v1.0 (100% Read-Only)"
+echo "[BYTE] Arena Breakout Global Auto-Offset Updater v1.1 (100% Read-Only)"
 echo "[BYTE] Detected Package: $PKG | Version: $VER_NAME (code $VER_CODE)"
 echo "[BYTE] Driver Node     : /dev/$DEV_NAME"
 
@@ -73,9 +72,9 @@ case "$ARG1" in
                --out-hpp "$OUT_HPP" --out-cpp "$OUT_CPP" --out-ini "$OUT_INI" --out-report "$REPORT"
         cp "$OUT_INI" /data/local/tmp/ab_offsets.ini 2>/dev/null || true
         echo "[BYTE] Ready Bundle -> $OUT_DIR/"
-        echo "       - ab_offsets.hpp  (drop straight into overlay/ab_offsets.hpp)"
-        echo "       - ab_offsets.cpp  (for separate-TU .cpp builds)"
-        echo "       - ab_offsets.ini  (also copied to /data/local/tmp/ab_offsets.ini)"
+        echo "       - ab_offsets.hpp  (drop into overlay/ab_offsets.hpp)"
+        echo "       - ab_offsets.cpp  (separate-TU source file)"
+        echo "       - ab_offsets.ini  (auto-loaded live by libab_overlay.so v1.5!)"
         echo "       - ab_update_report.txt"
         ;;
     *.hpp|*.h|*.hh)
