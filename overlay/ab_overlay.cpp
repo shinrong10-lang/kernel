@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 1 Pure-External Visuals Overlay v1.3 (Zero-Blink Heap World Cache)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 1 Pure-External Visuals Overlay v1.4 (Team/PMC Name/Dead Filter + Raid Loot)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -694,6 +694,30 @@ static inline bool ProjectUE4(const Ue4Camera& cam, const byte_mem::Vec3& world,
     return std::isfinite(out_sx) && std::isfinite(out_sy);
 }
 
+static std::string ReadUe4FString(const byte_mem::Client& cli, uint64_t fstr_addr, size_t max_chars = 32) {
+    struct { uint64_t data; int32_t cnt; int32_t max; } fs{};
+    if (!cli.Read(fstr_addr, fs) || !IsValidPtr(fs.data) || fs.cnt <= 1 || fs.cnt > 128) return "";
+    fs.data = byte_mem::Client::UntagUserPtr(fs.data);
+    const size_t n = std::min<size_t>(static_cast<size_t>(fs.cnt - 1), max_chars);
+    std::vector<uint16_t> u16(n, 0);
+    if (!cli.ReadRaw(fs.data, u16.data(), static_cast<uint32_t>(n * sizeof(uint16_t)))) return "";
+    std::string out;
+    out.reserve(n);
+    for (uint16_t ch : u16) {
+        if (ch == 0) break;
+        if (ch < 0x80) out.push_back(static_cast<char>(ch));
+        else if (ch < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        }
+    }
+    return out;
+}
+
 static std::string CleanClassLabel(const std::string& cls) {
     std::string s = cls;
     if (s.rfind("BP_", 0) == 0) s = s.substr(3);
@@ -747,32 +771,48 @@ static bool ClassifyActorClass(const std::string& cls, ActorKind& out_kind, std:
         return true;
     }
 
-    // 3. Containers / Safes / Corpses / DeathBoxes
+    // 3. Containers / Safes / Corpses / DeathBoxes (verified in ab_sdk_dump_2.txt!)
     if (cls.find("Container") != std::string::npos ||
+        cls.find("LootBox") != std::string::npos ||
+        cls.find("LockLootBox") != std::string::npos ||
+        cls.find("RewardBox") != std::string::npos ||
         cls.find("Safe") != std::string::npos ||
         cls.find("Crate") != std::string::npos ||
+        cls.find("Cabinet") != std::string::npos ||
         cls.find("DeadBody") != std::string::npos ||
         cls.find("DeathBox") != std::string::npos ||
         cls.find("Corpse") != std::string::npos ||
         cls.find("AirDrop") != std::string::npos) {
         out_kind = ACTOR_CONTAINER;
-        if (cls.find("DeadBody") != std::string::npos || cls.find("DeathBox") != std::string::npos || cls.find("Corpse") != std::string::npos)
+        if (cls.find("DeathBoxPMC") != std::string::npos) out_label = "PMC Box";
+        else if (cls.find("DeathBoxScav") != std::string::npos) out_label = "Scav Box";
+        else if (cls.find("DeadBody") != std::string::npos || cls.find("DeathBox") != std::string::npos || cls.find("Corpse") != std::string::npos)
             out_label = "Corpse";
-        else if (cls.find("Safe") != std::string::npos)
-            out_label = "SAFE";
+        else if (cls.find("LockLoot") != std::string::npos || cls.find("Safe") != std::string::npos)
+            out_label = "LOCKED SAFE";
         else
             out_label = CleanClassLabel(cls);
         return true;
     }
 
-    // 4. Loose Loot / Gear / Weapons / Items
-    if (cls.find("ItemBase") != std::string::npos ||
-        cls.find("PickUp") != std::string::npos ||
+    // 4. Loose Ground Loot / Gear / Weapons / Pickups
+    if (cls.find("PickUp") != std::string::npos ||
+        cls.find("ItemBase") != std::string::npos ||
         cls.find("Loot") != std::string::npos ||
+        cls.find("SGInventory") != std::string::npos ||
+        cls.find("SGWeapon") != std::string::npos ||
         cls.find("BP_Helmet_") != std::string::npos ||
         cls.find("BP_Vest_") != std::string::npos ||
+        cls.find("BP_Armor_") != std::string::npos ||
+        cls.find("BP_ChestRig_") != std::string::npos ||
         cls.find("BP_Bag_") != std::string::npos ||
-        cls.find("BP_Rig_") != std::string::npos) {
+        cls.find("BP_Backpack_") != std::string::npos ||
+        cls.find("BP_Rig_") != std::string::npos ||
+        cls.find("BP_Weapon_") != std::string::npos ||
+        cls.find("BP_Headset_") != std::string::npos ||
+        cls.find("BP_Med") != std::string::npos ||
+        cls.find("BP_Ammo") != std::string::npos ||
+        cls.find("BP_Key") != std::string::npos) {
         out_kind = ACTOR_LOOT_ITEM;
         out_label = CleanClassLabel(cls);
         return true;
@@ -970,6 +1010,57 @@ static void ReaderThreadMain() {
                     ws.has_local_pos = true;
                 }
 
+                // 2.5 Build Pawn -> SGPlayerState lookup (TeamIndex +0x620, ZonePlayerName +0x720, DeathType +0xB50)
+                struct PsEntry {
+                    int32_t team_idx = -1;
+                    bool is_dead = false;
+                    bool is_bot = false;
+                    std::string name;
+                };
+                std::unordered_map<uint64_t, PsEntry> pawn_ps_map;
+                int32_t local_team_idx = -1;
+                {
+                    uint64_t gs = 0;
+                    if (cli.Read<uint64_t>(gworld + ab::kWorldGameState, gs) && IsValidPtr(gs)) {
+                        gs = byte_mem::Client::UntagUserPtr(gs);
+                        struct { uint64_t data; int32_t cnt; int32_t max; } pa{};
+                        if (cli.Read(gs + 0x0318ULL, pa) && IsValidPtr(pa.data) && pa.cnt > 0 && pa.cnt <= 256) {
+                            pa.data = byte_mem::Client::UntagUserPtr(pa.data);
+                            const int32_t pn = std::min<int32_t>(pa.cnt, 128);
+                            std::vector<uint64_t> ps_ptrs(static_cast<size_t>(pn), 0ULL);
+                            if (cli.ReadRaw(pa.data, ps_ptrs.data(), static_cast<uint32_t>(ps_ptrs.size() * 8U))) {
+                                for (uint64_t ps : ps_ptrs) {
+                                    if (!IsValidPtr(ps)) continue;
+                                    ps = byte_mem::Client::UntagUserPtr(ps);
+                                    uint64_t pp = 0, sgc = 0;
+                                    cli.Read<uint64_t>(ps + 0x0360ULL, pp);  // PlayerState::PawnPrivate
+                                    cli.Read<uint64_t>(ps + 0x05E0ULL, sgc); // SGPlayerState::SGCharacter
+                                    pp  = byte_mem::Client::UntagUserPtr(pp);
+                                    sgc = byte_mem::Client::UntagUserPtr(sgc);
+                                    const uint64_t key_pawn = IsValidPtr(sgc) ? sgc : (IsValidPtr(pp) ? pp : 0ULL);
+                                    if (key_pawn == 0ULL) continue;
+
+                                    PsEntry pe{};
+                                    cli.Read<int32_t>(ps + 0x0620ULL, pe.team_idx); // SGPlayerState::TeamIndex
+                                    uint8_t death_type = 0, bot_flags = 0;
+                                    cli.Read<uint8_t>(ps + 0x0B50ULL, death_type);  // SGPlayerState::DeathType
+                                    cli.Read<uint8_t>(ps + 0x030AULL, bot_flags);   // PlayerState::bIsABot bitfield
+                                    pe.is_dead = (death_type != 0U);
+                                    pe.is_bot  = (bot_flags & 0x08U) != 0U;
+                                    pe.name = ReadUe4FString(cli, ps + 0x0720ULL, 24); // ZonePlayerName
+                                    if (pe.name.empty()) pe.name = ReadUe4FString(cli, ps + 0x0440ULL, 24); // PlayerNamePrivate
+
+                                    if (key_pawn == ws.local_pawn || pp == ws.local_pawn) {
+                                        local_team_idx = pe.team_idx;
+                                    }
+                                    pawn_ps_map[key_pawn] = pe;
+                                    if (IsValidPtr(pp) && pp != key_pawn) pawn_ps_map[pp] = pe;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 3. Walk PersistentLevel -> Actors TArray (only when any visual feature is ON)
                 const bool need_actors = cfg.esp_enabled || cfg.loot_containers || cfg.loot_items ||
                                          cfg.loot_throwables || cfg.radar_enabled || cfg.esp_threat_warn;
@@ -1015,6 +1106,24 @@ static void ReaderThreadMain() {
                                 if (kind == ACTOR_CONTAINER && !cfg.loot_containers && !cfg.radar_show_loot) continue;
                                 if (kind == ACTOR_LOOT_ITEM && !cfg.loot_items && !cfg.radar_show_loot) continue;
                                 if (kind == ACTOR_THROWABLE && !cfg.loot_throwables) continue;
+
+                                if (kind == ACTOR_CHARACTER) {
+                                    auto pit = pawn_ps_map.find(ap);
+                                    if (pit != pawn_ps_map.end()) {
+                                        if (pit->second.is_dead) continue; // Skip dead PMCs!
+                                        if (local_team_idx >= 0 && pit->second.team_idx == local_team_idx) continue; // Skip teammates!
+                                        if (!pit->second.name.empty()) {
+                                            label = pit->second.is_bot ? ("[AI] " + pit->second.name) : ("[PMC] " + pit->second.name);
+                                        }
+                                    } else if (cls_name.find("AICharacter") != std::string::npos) {
+                                        // Check SGAICharacter::bActive (+0x21D0) & AITeamIndex (+0x2074) & AIName (+0x2250)
+                                        int32_t ai_team = -1;
+                                        cli.Read<int32_t>(ap + 0x2074ULL, ai_team);
+                                        if (local_team_idx >= 0 && ai_team == local_team_idx) continue; // Skip ally AI!
+                                        std::string an = ReadUe4FString(cli, ap + 0x2250ULL, 22);
+                                        if (!an.empty()) label = "[AI] " + an;
+                                    }
+                                }
 
                                 uint64_t root = 0;
                                 if (!cli.Read<uint64_t>(ap + ab::kActorRootComponent, root) || !IsValidPtr(root)) continue;
@@ -1868,7 +1977,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const ImVec2 hp1(hp0.x + availW, hp0.y + 84.0f * S);
                 ImDrawList* cd = ImGui::GetWindowDrawList();
                 DrawStudioRect(cd, hp0, hp1, 16.0f * S, cardBg, WithAlphaU32(acc, 0.50f * op), 1.2f, dark, op, false);
-                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v1.3", true);
+                DrawUiText(cd, ImVec2(hp0.x + 16.0f * S, hp0.y + 11.0f * S), 16.0f * S, ink, "Arena Breakout Global - UE4 External v1.4", true);
                 char st1[128], st2[128];
                 std::snprintf(st1, sizeof(st1), "PID: %d | Map: %s | Cam: %s | Root:+0x%X",
                               ws.pid, ws.map_name.c_str(), ws.cam.valid ? "LOCKED" : "WAIT", ws.root_loc_off);
