@@ -1,16 +1,16 @@
-// BYTE Engineering — Call of Duty: Mobile (TiMi Unity IL2CPP ARM64) Root Auto-Offset Updater v1.4
+// BYTE Engineering — Call of Duty: Mobile (TiMi Unity IL2CPP ARM64) Root Auto-Offset Updater v1.5
 // 100% READ-ONLY (Zero Memory Writes, Zero .text Patches, Zero Ptrace).
 //
-// v1.4 Full TiMi IL2CPP Reflection Release (hardware-calibrated on Garena CODM 1.6.59):
-//   - Fixes v1.3 8-byte alignment filter bug on `const char*` metadata strings (which rejected
-//     87.5% of unaligned global-metadata.dat names like "GamePlay", "s_MatchGame", "PVEACSPawn")
-//   - Uses ReadArenaBytes() (ReadRaw + read-only ReadTextPatch GUP fault-in fallback) so cold
-//     swapped-out arena pages (e.g. Pawn FieldInfo[]) never drop reflection
-//   - Calibrates TiMi `fields` (+0x28 -> 64-bit FieldInfo[32B]) and `methods` (+0x34 -> u32[] MethodInfo*)
-//     independently across the inheritance chain until BOTH are locked
-//   - Discovers `GamePlay` singleton (preferring `s_MatchGame` @ +0x8 over `s_Game` @ +0x0!)
-//   - Full live reflection of BaseGame, LocalCtrl, Pawn, AttackableInfo, PlayerInfo, Collider,
-//     Weapon/AimAssist methods, ARM64 set_AimRotation/tail-call/int-getter decoders, & MainCamera VP
+// v1.5 Complete TiMi Chain & Reflection Engine (calibrated on Garena CODM 1.6.59):
+//   - Eliminates v1.4's bogus `+0xB8=8` field_count truncation: reads FieldInfo[] in 64-entry
+//     chunks up to 512 fields per class using the exact `FieldInfo::parent == cur` sentinel.
+//   - Walks BOTH `+0x20` (`parent`) AND `+0x44` (`typeHierarchy` u32[]) without ever aborting on
+//     an intermediate generic/unnamed class header — guarantees full reflection across `PVEACSPawn`
+//     -> `ACSPawn` -> `Pawn` -> `AttackableBase` and `StoryGame` -> `MatchGame` -> `BaseGame`.
+//   - Reflects from LocalPawn AND EnemyPawn classes, logs the exact inheritance chain + field/method
+//     counts, and emits [FIELD_HINT] / [METHOD_HINT] for any baseline offset whose TiMi name differs.
+//   - Prevents `m_VehicleMgr` from hijacking `kBaseGameAllVehicles`.
+//   - Keeps 100% Read-Only guarantee (ReadRaw + read-only ReadTextPatch GUP fault-in fallback only).
 
 #include <algorithm>
 #include <array>
@@ -144,11 +144,7 @@ static std::string ToLower(std::string s) {
 }
 
 static uint64_t Untag(uint64_t p) { return byte_mem::Client::UntagUserPtr(p); }
-
-// 8-byte aligned object/struct pointer check
 static bool IsLikelyPtr(uint64_t p) { return byte_mem::Client::IsLikelyUserPtr(p); }
-
-// Unaligned userspace address check (CRITICAL for packed `const char*` strings in global-metadata.dat!)
 static bool IsValidUserAddr(uint64_t p) {
     const uint64_t u = Untag(p);
     return u >= 0x10000000ULL && u < 0x0001000000000000ULL;
@@ -179,17 +175,17 @@ static bool ParseCStringFromBuf(const char* buf, size_t max_len, std::string& ou
 
 static bool IsValidIdentStr(const std::string& s, bool allow_empty = false, bool allow_dots = true) {
     if (s.empty()) return allow_empty;
-    if (s.size() > 72U) return false;
+    if (s.size() > 96U) return false;
     for (char c : s) {
         const unsigned char u = static_cast<unsigned char>(c);
         const bool ok = std::isalnum(u) || c == '_' || c == '<' || c == '>' || c == '`' || c == '$' ||
+                        c == '[' || c == ']' || c == '+' || c == ',' ||
                         (allow_dots && (c == '.' || c == '-' || c == '/'));
         if (!ok) return false;
     }
     return true;
 }
 
-// Read-only fault-in reader: tries fast physical walk first, falls back to read-only GUP fault-in (<= 4 KiB chunks)
 static bool ReadPagedBytes(const byte_mem::Client& cli, uint64_t va, void* out_buf, uint32_t size) {
     if (cli.ReadRaw(va, out_buf, size)) return true;
     uint8_t* dst = static_cast<uint8_t*>(out_buf);
@@ -241,8 +237,7 @@ struct TimiMetaCtx {
         }
         return (static_cast<uint64_t>(off) < arena_size) ? (arena_base + off) : 0ULL;
     }
-    // FIXED in v1.4: Uses IsValidUserAddr() (allows unaligned 1-byte const char* offsets!)
-    bool ReadMetaCString(const byte_mem::Client& cli, uint64_t va, std::string& out, size_t max_len = 72) const {
+    bool ReadMetaCString(const byte_mem::Client& cli, uint64_t va, std::string& out, size_t max_len = 80) const {
         out.clear();
         va = Untag(va);
         if (!IsValidUserAddr(va)) return false;
@@ -501,18 +496,17 @@ static bool ReadLockedTransform(const byte_mem::Client& cli, uint64_t managed_tr
 }
 
 // =========================================================================
-// TiMi Compressed Ptr32 IL2CPP Reflection Engine
+// TiMi Compressed Ptr32 IL2CPP Reflection Engine (v1.5)
 // =========================================================================
 struct Il2CppLayout {
     bool is_timi_ptr32         = true;
     uint32_t name_off          = 0x0CU;
     uint32_t ns_off            = 0x10U;
     uint32_t parent_off        = 0x20U;
+    uint32_t hierarchy_off     = 0x44U; // TiMi u32[] typeHierarchy (verified on GamePlay & PVEACSPawn!)
     uint32_t fields_off        = 0x00U;
     uint32_t methods_off       = 0x00U;
     uint32_t static_fields_off = static_cast<uint32_t>(codm::kIl2CppStaticFieldsOff);
-    uint32_t field_count_off   = 0x00U;
-    uint32_t method_count_off  = 0x00U;
 
     bool field_is_ptr32        = false;
     uint32_t field_stride      = 0x20U;
@@ -549,48 +543,116 @@ struct ClassInfoEntry {
     std::string ns;
 };
 
-static bool ProbeTimiClassHeaderFromBuf(const byte_mem::Client& cli, const TimiMetaCtx& tm,
-                                        uint64_t klass, const uint32_t u[8],
-                                        std::string& out_name, std::string& out_ns) {
+// Strict check for scanning unknown arena candidates (requires self_off invariant)
+static bool ProbeTimiClassHeaderStrictFromBuf(const byte_mem::Client& cli, const TimiMetaCtx& tm,
+                                              uint64_t klass, const uint32_t u[8],
+                                              std::string& out_name, std::string& out_ns) {
     if (!tm.IsInArena(klass)) return false;
     const uint32_t self_off = static_cast<uint32_t>(klass - tm.arena_base);
     if (u[5] != self_off || u[6] != self_off) return false;
     const uint64_t name_va = tm.DecodePtr32(u[3]); // +0x0C
     if (!name_va) return false;
-    if (!tm.ReadMetaCString(cli, name_va, out_name, 64) || !IsValidIdentStr(out_name, false, false)) return false;
+    if (!tm.ReadMetaCString(cli, name_va, out_name, 80) || !IsValidIdentStr(out_name, false, true)) return false;
     out_ns.clear();
     if (u[4] != 0U) {
         const uint64_t ns_va = tm.DecodePtr32(u[4]); // +0x10
-        if (ns_va) tm.ReadMetaCString(cli, ns_va, out_ns, 64);
+        if (ns_va) tm.ReadMetaCString(cli, ns_va, out_ns, 80);
     }
     return true;
 }
 
-static bool ProbeTimiClassHeader(const byte_mem::Client& cli, const TimiMetaCtx& tm, uint64_t klass,
-                                 std::string& out_name, std::string& out_ns) {
+// Permissive name reader for KNOWN live Il2CppClass* (from object->klass, parent, or typeHierarchy)
+static bool ReadTimiClassName(const byte_mem::Client& cli, const TimiMetaCtx& tm, uint64_t klass,
+                              std::string& out_name, std::string& out_ns) {
+    out_name.clear();
+    out_ns.clear();
     klass = Untag(klass);
     if (!tm.IsInArena(klass)) return false;
     uint32_t u[8]{};
     if (!ReadPagedBytes(cli, klass, u, sizeof(u))) return false;
-    return ProbeTimiClassHeaderFromBuf(cli, tm, klass, u, out_name, out_ns);
+    const uint64_t name_va = tm.DecodePtr32(u[3]);
+    if (!name_va || !tm.ReadMetaCString(cli, name_va, out_name, 80) || out_name.empty()) return false;
+    if (u[4] != 0U) {
+        const uint64_t ns_va = tm.DecodePtr32(u[4]);
+        if (ns_va) tm.ReadMetaCString(cli, ns_va, out_ns, 80);
+    }
+    return true;
+}
+
+// Collect the complete ancestor chain (leaf -> base) using BOTH `+0x20` (parent) AND `+0x44` (typeHierarchy)!
+// Never aborts on an intermediate unnamed/generic class.
+static std::vector<uint64_t> CollectTimiAncestorChain(const byte_mem::Client& cli, const TimiMetaCtx& tm,
+                                                      uint64_t leaf_klass, const Il2CppLayout& lay,
+                                                      int max_depth = 16) {
+    std::vector<uint64_t> chain;
+    std::unordered_set<uint64_t> seen;
+    leaf_klass = Untag(leaf_klass);
+    if (!tm.IsInArena(leaf_klass)) return chain;
+
+    // 1. Walk direct parent chain (+0x20) from leaf -> root
+    uint64_t cur = leaf_klass;
+    for (int d = 0; d < max_depth && tm.IsInArena(cur); ++d) {
+        if (!seen.insert(cur).second) break;
+        std::string cn, cns;
+        ReadTimiClassName(cli, tm, cur, cn, cns);
+        if (cn == "Object" || cn == "ValueType") break;
+        chain.push_back(cur);
+
+        uint32_t par32 = 0;
+        if (!ReadPagedVal<uint32_t>(cli, cur + lay.parent_off, par32) || par32 == 0U) break;
+        const uint64_t par = tm.DecodePtr32(par32);
+        if (!tm.IsInArena(par) || par == cur) break;
+        cur = par;
+    }
+
+    // 2. Supplement from `typeHierarchy` (+0x44 u32[] array) in reverse order (most derived -> base)
+    //    in case any intermediate class broke the `+0x20` walk!
+    uint32_t hraw = 0;
+    if (ReadPagedVal<uint32_t>(cli, leaf_klass + lay.hierarchy_off, hraw) && hraw != 0U && (hraw & 0x80000000U) == 0U) {
+        const uint64_t harr = tm.DecodePtr32(hraw);
+        if (tm.IsInArena(harr)) {
+            uint32_t ents[16]{};
+            if (ReadPagedBytes(cli, harr, ents, sizeof(ents))) {
+                std::vector<uint64_t> hier;
+                for (int i = 0; i < 16; ++i) {
+                    if (ents[i] == 0U || (ents[i] & 0x80000000U) != 0U) break;
+                    const uint64_t hk = tm.DecodePtr32(ents[i]);
+                    if (!tm.IsInArena(hk)) break;
+                    std::string hn, hns;
+                    if (!ReadTimiClassName(cli, tm, hk, hn, hns) || !IsValidIdentStr(hn, false, true)) break;
+                    hier.push_back(hk);
+                    if (hk == leaf_klass) break;
+                }
+                for (int i = static_cast<int>(hier.size()) - 1; i >= 0; --i) {
+                    const uint64_t hk = hier[static_cast<size_t>(i)];
+                    if (!seen.insert(hk).second) continue;
+                    std::string hn, hns;
+                    ReadTimiClassName(cli, tm, hk, hn, hns);
+                    if (hn == "Object" || hn == "ValueType") continue;
+                    chain.push_back(hk);
+                }
+            }
+        }
+    }
+    return chain;
 }
 
 static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaCtx& tm,
                                     uint64_t start_klass, uint64_t unity_base, uint64_t unity_span,
                                     Il2CppLayout& lay, ReportLog& log) {
-    uint64_t cur = Untag(start_klass);
-    for (int depth = 0; depth < 8 && tm.IsInArena(cur); ++depth) {
+    auto chain = CollectTimiAncestorChain(cli, tm, start_klass, lay, 10);
+    for (uint64_t cur : chain) {
         if (lay.fields_off != 0 && lay.methods_off != 0) break;
 
         uint8_t buf[0x120]{};
-        if (!ReadPagedBytes(cli, cur, buf, sizeof(buf))) break;
+        if (!ReadPagedBytes(cli, cur, buf, sizeof(buf))) continue;
         const uint32_t self_off = static_cast<uint32_t>(cur - tm.arena_base);
 
-        // 1. Calibrate `fields_off` if not yet found (checks standard 64-bit FieldInfo[32B] FIRST!)
+        // 1. Calibrate `fields_off` (self-terminating via `FieldInfo::parent == cur`, NO fragile count_off!)
         if (lay.fields_off == 0) {
             struct FieldShape { bool is32; uint32_t stride, noff, toff, poff, ooff; };
             const FieldShape shapes[] = {
-                { false, 0x20U, 0x00U, 0x08U, 0x10U, 0x18U }, // Proven on CODM 1.6.59 GamePlay (+0x28)!
+                { false, 0x20U, 0x00U, 0x08U, 0x10U, 0x18U }, // Proven on CODM 1.6.59 (+0x28, 32B)
                 { false, 0x28U, 0x00U, 0x08U, 0x10U, 0x18U },
                 { true,  0x18U, 0x00U, 0x08U, 0x10U, 0x14U },
                 { true,  0x14U, 0x00U, 0x04U, 0x08U, 0x0CU },
@@ -598,7 +660,7 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
                 { true,  0x20U, 0x00U, 0x08U, 0x10U, 0x18U },
             };
 
-            for (uint32_t off : { 0x28U, 0x2CU, 0x30U, 0x34U, 0x38U, 0x3CU, 0x40U, 0x44U }) {
+            for (uint32_t off : { 0x28U, 0x2CU, 0x30U, 0x34U, 0x38U, 0x3CU, 0x40U }) {
                 uint32_t raw = 0; std::memcpy(&raw, buf + off, 4);
                 if (raw == 0U || (raw & 0x80000000U) != 0U) continue;
                 const uint64_t arr = tm.DecodePtr32(raw);
@@ -630,7 +692,7 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
                         std::memcpy(&foff, e + sh.ooff, 4);
                         std::string fn;
                         if (parent_ok && IsValidUserAddr(name_va) && foff >= 0 && foff <= 0x8000 &&
-                            tm.ReadMetaCString(cli, name_va, fn, 64) && IsValidIdentStr(fn, false, false)) {
+                            tm.ReadMetaCString(cli, name_va, fn, 64) && IsValidIdentStr(fn, false, true)) {
                             ++good;
                         }
                     }
@@ -642,27 +704,8 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
                         lay.field_type_off   = sh.toff;
                         lay.field_parent_off = sh.poff;
                         lay.field_offset_off = sh.ooff;
-
-                        int real_fc = 0;
-                        for (int i = 0; i < 512; ++i) {
-                            if (sh.is32) {
-                                uint32_t pp = 0;
-                                if (!ReadPagedVal<uint32_t>(cli, arr + static_cast<uint64_t>(i) * sh.stride + sh.poff, pp)) break;
-                                if (pp != self_off) break;
-                            } else {
-                                uint64_t pp = 0;
-                                if (!ReadPagedVal<uint64_t>(cli, arr + static_cast<uint64_t>(i) * sh.stride + sh.poff, pp)) break;
-                                if (Untag(pp) != cur) break;
-                            }
-                            ++real_fc;
-                        }
-                        for (uint32_t coff = 0x80U; coff + 2U <= sizeof(buf); coff += 2U) {
-                            uint16_t v = 0; std::memcpy(&v, buf + coff, 2);
-                            if (real_fc > 0 && static_cast<int>(v) == real_fc) { lay.field_count_off = coff; break; }
-                        }
-                        log.Printf("[TIMI] Fields calibrated: +0x%X (p32=%d, stride=0x%X, off@+0x%X, cnt@+0x%X=%d)\n",
-                                   lay.fields_off, lay.field_is_ptr32 ? 1 : 0, lay.field_stride,
-                                   lay.field_offset_off, lay.field_count_off, real_fc);
+                        log.Printf("[TIMI] Fields calibrated: +0x%X (p32=%d, stride=0x%X, off@+0x%X, parent-sentinel)\n",
+                                   lay.fields_off, lay.field_is_ptr32 ? 1 : 0, lay.field_stride, lay.field_offset_off);
                         break;
                     }
                 }
@@ -670,9 +713,9 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
             }
         }
 
-        // 2. Calibrate `methods_off` if not yet found (checks +0x34 u32[] FIRST!)
+        // 2. Calibrate `methods_off` (self-terminating on invalid MethodInfo* pointer)
         if (lay.methods_off == 0) {
-            for (uint32_t off : { 0x34U, 0x30U, 0x38U, 0x3CU, 0x2CU, 0x40U, 0x44U }) {
+            for (uint32_t off : { 0x34U, 0x30U, 0x38U, 0x3CU, 0x2CU, 0x40U }) {
                 if (off == lay.fields_off || off == lay.parent_off) continue;
                 uint32_t raw = 0; std::memcpy(&raw, buf + off, 4);
                 if (raw == 0U || (raw & 0x80000000U) != 0U) continue;
@@ -703,7 +746,6 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
                         if (mp < unity_base || mp >= unity_base + unity_span) continue;
 
                         bool found_nm = false;
-                        // Try 64-bit const char* name (standard ARM64 MethodInfo @ +0x10 / +0x18 / +0x08)
                         for (uint32_t noff : { 0x10U, 0x18U, 0x08U, 0x20U }) {
                             uint64_t nva = 0; std::memcpy(&nva, mib + noff, 8);
                             nva = Untag(nva);
@@ -712,7 +754,6 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
                                 mname32 = false; mname_off = noff; found_nm = true; break;
                             }
                         }
-                        // Fallback: compressed u32 name pointer into meta_base
                         if (!found_nm) {
                             for (uint32_t noff : { 0x10U, 0x14U, 0x08U, 0x0CU, 0x18U }) {
                                 uint32_t nr = 0; std::memcpy(&nr, mib + noff, 4);
@@ -731,210 +772,188 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
                         lay.methods_arr_ptr32    = arr32;
                         lay.method_name_is_ptr32 = mname32;
                         lay.method_name_off      = mname_off;
-
-                        int real_mc = 0;
-                        for (int i = 0; i < 1024; ++i) {
-                            uint64_t mi = 0;
-                            if (arr32) {
-                                uint32_t r32 = 0;
-                                if (!ReadPagedVal<uint32_t>(cli, arr + static_cast<uint64_t>(i) * 4ULL, r32)) break;
-                                mi = tm.DecodePtr32(r32);
-                            } else {
-                                if (!ReadPagedVal<uint64_t>(cli, arr + static_cast<uint64_t>(i) * 8ULL, mi)) break;
-                                mi = Untag(mi);
-                            }
-                            if (!IsLikelyPtr(mi)) break;
-                            uint64_t mp = 0;
-                            if (!ReadPagedVal<uint64_t>(cli, mi, mp)) break;
-                            mp = Untag(mp);
-                            if (mp < unity_base || mp >= unity_base + unity_span) break;
-                            ++real_mc;
-                        }
-                        for (uint32_t coff = 0x80U; coff + 2U <= sizeof(buf); coff += 2U) {
-                            if (coff == lay.field_count_off) continue;
-                            uint16_t v = 0; std::memcpy(&v, buf + coff, 2);
-                            if (real_mc > 0 && static_cast<int>(v) == real_mc) { lay.method_count_off = coff; break; }
-                        }
-                        log.Printf("[TIMI] Methods calibrated: +0x%X (arr32=%d, nm32=%d, nm@+0x%X, cnt@+0x%X=%d)\n",
-                                   lay.methods_off, lay.methods_arr_ptr32 ? 1 : 0, lay.method_name_is_ptr32 ? 1 : 0,
-                                   lay.method_name_off, lay.method_count_off, real_mc);
+                        log.Printf("[TIMI] Methods calibrated: +0x%X (arr32=%d, nm32=%d, nm@+0x%X)\n",
+                                   lay.methods_off, lay.methods_arr_ptr32 ? 1 : 0, lay.method_name_is_ptr32 ? 1 : 0, lay.method_name_off);
                         break;
                     }
                 }
                 if (lay.methods_off != 0) break;
             }
         }
-
-        uint32_t par32 = 0;
-        std::memcpy(&par32, buf + lay.parent_off, 4);
-        const uint64_t par = tm.DecodePtr32(par32);
-        if (!par || par == cur) break;
-        cur = par;
     }
 }
 
+// Self-terminating chunked FieldInfo reader (64 fields per chunk, up to 512 per class — zero count-offset bugs!)
 static std::vector<ReflectedField> ReflectTimiFields(const byte_mem::Client& cli, const TimiMetaCtx& tm,
-                                                     uint64_t leaf_klass, const Il2CppLayout& lay, int max_depth = 12) {
+                                                     uint64_t leaf_klass, const Il2CppLayout& lay,
+                                                     int max_depth = 16, std::string* out_chain_log = nullptr) {
     std::vector<ReflectedField> out;
     if (lay.fields_off == 0) return out;
-    uint64_t cur = Untag(leaf_klass);
-    for (int d = 0; d < max_depth && tm.IsInArena(cur); ++d) {
-        std::string cname, cns;
-        if (!ProbeTimiClassHeader(cli, tm, cur, cname, cns)) break;
-        if (cname == "Object" || cname == "ValueType") break;
+    auto chain = CollectTimiAncestorChain(cli, tm, leaf_klass, lay, max_depth);
 
+    constexpr int kChunkFields = 64;
+    constexpr int kMaxFieldsPerClass = 512;
+    std::vector<uint8_t> fchunk(static_cast<size_t>(kChunkFields) * lay.field_stride, 0);
+
+    for (uint64_t cur : chain) {
+        std::string cname, cns;
+        if (!ReadTimiClassName(cli, tm, cur, cname, cns)) cname = "?";
         const uint32_t self_off = static_cast<uint32_t>(cur - tm.arena_base);
+        int class_fcount = 0;
+
         uint32_t fraw_ptr = 0;
-        if (ReadPagedVal<uint32_t>(cli, cur + lay.fields_off, fraw_ptr) && fraw_ptr != 0U) {
+        if (ReadPagedVal<uint32_t>(cli, cur + lay.fields_off, fraw_ptr) &&
+            fraw_ptr != 0U && (fraw_ptr & 0x80000000U) == 0U) {
             const uint64_t farr = tm.DecodePtr32(fraw_ptr);
-            if (farr) {
-                int fcnt = 0;
-                if (lay.field_count_off != 0) {
-                    uint16_t fc16 = 0;
-                    if (ReadPagedVal<uint16_t>(cli, cur + lay.field_count_off, fc16) && fc16 <= 1024U) fcnt = fc16;
-                }
-                const int limit = (fcnt > 0) ? fcnt : 256;
-                const size_t total_b = static_cast<size_t>(limit) * lay.field_stride;
-                std::vector<uint8_t> fraw(total_b, 0);
-                const bool bulk_ok = ReadPagedBytes(cli, farr, fraw.data(), static_cast<uint32_t>(total_b));
-                for (int i = 0; i < limit; ++i) {
-                    uint8_t eb[48]{};
-                    if (bulk_ok) {
-                        std::memcpy(eb, fraw.data() + static_cast<size_t>(i) * lay.field_stride, lay.field_stride);
-                    } else {
-                        if (!ReadPagedBytes(cli, farr + static_cast<uint64_t>(i) * lay.field_stride, eb, lay.field_stride)) break;
-                    }
-                    bool parent_ok = false;
-                    uint64_t name_va = 0;
-                    uint64_t type_va = 0;
-                    if (lay.field_is_ptr32) {
-                        uint32_t np = 0, pp = 0;
-                        std::memcpy(&np, eb + lay.field_name_off, 4);
-                        std::memcpy(&pp, eb + lay.field_parent_off, 4);
-                        parent_ok = (pp == self_off);
-                        name_va = tm.DecodePtr32(np);
-                        if (lay.field_stride >= 0x18U && lay.field_type_off == 0x08U) {
+            if (tm.IsInArena(farr)) {
+                bool done_class = false;
+                for (int base_i = 0; base_i < kMaxFieldsPerClass && !done_class; base_i += kChunkFields) {
+                    const uint64_t chunk_va = farr + static_cast<uint64_t>(base_i) * lay.field_stride;
+                    const uint32_t chunk_b  = static_cast<uint32_t>(kChunkFields * lay.field_stride);
+                    const bool chunk_ok = ReadPagedBytes(cli, chunk_va, fchunk.data(), chunk_b);
+
+                    for (int k = 0; k < kChunkFields; ++k) {
+                        uint8_t eb[48]{};
+                        if (chunk_ok) {
+                            std::memcpy(eb, fchunk.data() + static_cast<size_t>(k) * lay.field_stride, lay.field_stride);
+                        } else {
+                            if (!ReadPagedBytes(cli, chunk_va + static_cast<uint64_t>(k) * lay.field_stride, eb, lay.field_stride)) {
+                                done_class = true;
+                                break;
+                            }
+                        }
+
+                        bool parent_ok = false;
+                        uint64_t name_va = 0, type_va = 0;
+                        if (lay.field_is_ptr32) {
+                            uint32_t np = 0, pp = 0;
+                            std::memcpy(&np, eb + lay.field_name_off, 4);
+                            std::memcpy(&pp, eb + lay.field_parent_off, 4);
+                            parent_ok = (pp == self_off);
+                            name_va = tm.DecodePtr32(np);
+                            if (lay.field_stride >= 0x18U && lay.field_type_off == 0x08U) {
+                                std::memcpy(&type_va, eb + lay.field_type_off, 8);
+                                type_va = Untag(type_va);
+                            }
+                        } else {
+                            uint64_t np = 0, pp = 0;
+                            std::memcpy(&np, eb + lay.field_name_off, 8);
+                            std::memcpy(&pp, eb + lay.field_parent_off, 8);
                             std::memcpy(&type_va, eb + lay.field_type_off, 8);
+                            parent_ok = (Untag(pp) == cur);
+                            name_va = Untag(np);
                             type_va = Untag(type_va);
                         }
-                    } else {
-                        uint64_t np = 0, pp = 0;
-                        std::memcpy(&np, eb + lay.field_name_off, 8);
-                        std::memcpy(&pp, eb + lay.field_parent_off, 8);
-                        std::memcpy(&type_va, eb + lay.field_type_off, 8);
-                        parent_ok = (Untag(pp) == cur);
-                        name_va = Untag(np);
-                        type_va = Untag(type_va);
+                        if (!parent_ok) { done_class = true; break; }
+
+                        int32_t foff = -1;
+                        std::memcpy(&foff, eb + lay.field_offset_off, 4);
+                        if (foff < 0 || foff > 0x10000) continue;
+                        std::string fname;
+                        if (!IsValidUserAddr(name_va) || !tm.ReadMetaCString(cli, name_va, fname, 80) ||
+                            !IsValidIdentStr(fname, false, true)) continue;
+                        bool is_stat = false;
+                        if (IsLikelyPtr(type_va)) {
+                            uint16_t attrs = 0;
+                            if (ReadPagedVal<uint16_t>(cli, type_va + 0x08ULL, attrs)) is_stat = (attrs & 0x0010U) != 0U;
+                        }
+                        out.push_back(ReflectedField{ fname, foff, is_stat, cur, cname });
+                        ++class_fcount;
                     }
-                    if (!parent_ok) break;
-                    int32_t foff = -1;
-                    std::memcpy(&foff, eb + lay.field_offset_off, 4);
-                    if (foff < 0 || foff > 0x10000) continue;
-                    std::string fname;
-                    if (!IsValidUserAddr(name_va) || !tm.ReadMetaCString(cli, name_va, fname, 64) ||
-                        !IsValidIdentStr(fname, false, false)) continue;
-                    bool is_stat = false;
-                    if (IsLikelyPtr(type_va)) {
-                        uint16_t attrs = 0;
-                        if (ReadPagedVal<uint16_t>(cli, type_va + 0x08ULL, attrs)) is_stat = (attrs & 0x0010U) != 0U;
-                    }
-                    out.push_back(ReflectedField{ fname, foff, is_stat, cur, cname });
                 }
             }
         }
-        uint32_t par32 = 0;
-        if (!ReadPagedVal<uint32_t>(cli, cur + lay.parent_off, par32) || par32 == 0U) break;
-        const uint64_t par = tm.DecodePtr32(par32);
-        if (!par || par == cur) break;
-        cur = par;
+        if (out_chain_log) {
+            if (!out_chain_log->empty()) *out_chain_log += " -> ";
+            *out_chain_log += cname + "(" + std::to_string(class_fcount) + "f)";
+        }
     }
     return out;
 }
 
 static std::vector<ReflectedMethod> ReflectTimiMethods(const byte_mem::Client& cli, const TimiMetaCtx& tm,
                                                        uint64_t leaf_klass, uint64_t unity_base, uint64_t unity_span,
-                                                       const Il2CppLayout& lay, int max_depth = 12) {
+                                                       const Il2CppLayout& lay, int max_depth = 16) {
     std::vector<ReflectedMethod> out;
     if (lay.methods_off == 0) return out;
-    uint64_t cur = Untag(leaf_klass);
-    for (int d = 0; d < max_depth && tm.IsInArena(cur); ++d) {
+    auto chain = CollectTimiAncestorChain(cli, tm, leaf_klass, lay, max_depth);
+
+    for (uint64_t cur : chain) {
         std::string cname, cns;
-        if (!ProbeTimiClassHeader(cli, tm, cur, cname, cns)) break;
-        if (cname == "Object" || cname == "ValueType") break;
-
+        if (!ReadTimiClassName(cli, tm, cur, cname, cns)) cname = "?";
         uint32_t mraw_ptr = 0;
-        if (ReadPagedVal<uint32_t>(cli, cur + lay.methods_off, mraw_ptr) && mraw_ptr != 0U) {
-            const uint64_t marr = tm.DecodePtr32(mraw_ptr);
-            if (marr) {
-                int mcnt = 0;
-                if (lay.method_count_off != 0) {
-                    uint16_t mc16 = 0;
-                    if (ReadPagedVal<uint16_t>(cli, cur + lay.method_count_off, mc16) && mc16 <= 2048U) mcnt = mc16;
-                }
-                const int limit = (mcnt > 0) ? mcnt : 512;
-                std::vector<uint64_t> valid_mis;
-                valid_mis.reserve(static_cast<size_t>(limit));
+        if (!ReadPagedVal<uint32_t>(cli, cur + lay.methods_off, mraw_ptr) ||
+            mraw_ptr == 0U || (mraw_ptr & 0x80000000U) != 0U) continue;
+        const uint64_t marr = tm.DecodePtr32(mraw_ptr);
+        if (!tm.IsInArena(marr)) continue;
 
-                if (lay.methods_arr_ptr32) {
-                    std::vector<uint32_t> m32(static_cast<size_t>(limit), 0U);
-                    if (ReadPagedBytes(cli, marr, m32.data(), static_cast<uint32_t>(m32.size() * 4U))) {
-                        for (int i = 0; i < limit; ++i) {
-                            const uint64_t mi = tm.DecodePtr32(m32[static_cast<size_t>(i)]);
-                            if (!mi) break;
-                            valid_mis.push_back(mi);
-                        }
-                    }
-                } else {
-                    std::vector<uint64_t> m64(static_cast<size_t>(limit), 0ULL);
-                    if (ReadPagedBytes(cli, marr, m64.data(), static_cast<uint32_t>(m64.size() * 8U))) {
-                        for (int i = 0; i < limit; ++i) {
-                            const uint64_t mi = Untag(m64[static_cast<size_t>(i)]);
-                            if (!IsLikelyPtr(mi)) break;
-                            valid_mis.push_back(mi);
-                        }
-                    }
-                }
+        constexpr int kMaxMethods = 1024;
+        std::vector<uint64_t> valid_mis;
+        valid_mis.reserve(256);
 
-                if (!valid_mis.empty()) {
-                    std::vector<std::array<uint8_t, 48>> mbs(valid_mis.size());
-                    std::vector<byte_batch_item> ops;
-                    ops.reserve(valid_mis.size());
-                    for (size_t i = 0; i < valid_mis.size(); ++i) {
-                        byte_batch_item it{};
-                        it.target_addr = valid_mis[i];
-                        it.user_buf    = reinterpret_cast<uint64_t>(mbs[i].data());
-                        it.size        = 48U;
-                        ops.push_back(it);
-                    }
-                    cli.BatchRead(ops);
-                    for (size_t i = 0; i < valid_mis.size(); ++i) {
-                        if (ops[i].status != 0) {
-                            if (!ReadPagedBytes(cli, valid_mis[i], mbs[i].data(), 48U)) continue;
-                        }
-                        uint64_t mp = 0; std::memcpy(&mp, mbs[i].data(), 8);
-                        mp = Untag(mp);
-                        if (mp < unity_base || mp >= unity_base + unity_span) continue;
-                        uint64_t nva = 0;
-                        if (lay.method_name_is_ptr32) {
-                            uint32_t nr = 0; std::memcpy(&nr, mbs[i].data() + lay.method_name_off, 4);
-                            nva = tm.DecodePtr32(nr);
-                        } else {
-                            std::memcpy(&nva, mbs[i].data() + lay.method_name_off, 8);
-                            nva = Untag(nva);
-                        }
-                        std::string mname;
-                        if (!IsValidUserAddr(nva) || !tm.ReadMetaCString(cli, nva, mname, 72) ||
-                            !IsValidIdentStr(mname, false, true)) continue;
-                        out.push_back(ReflectedMethod{ mname, mp - unity_base, cur, cname });
-                    }
+        if (lay.methods_arr_ptr32) {
+            // Read in 128-entry (512B) chunks until null or non-arena entry
+            uint32_t m32[128]{};
+            bool done = false;
+            for (int base_i = 0; base_i < kMaxMethods && !done; base_i += 128) {
+                if (!ReadPagedBytes(cli, marr + static_cast<uint64_t>(base_i) * 4ULL, m32, sizeof(m32))) break;
+                for (int k = 0; k < 128; ++k) {
+                    if (m32[k] == 0U || (m32[k] & 0x80000000U) != 0U) { done = true; break; }
+                    const uint64_t mi = tm.DecodePtr32(m32[k]);
+                    if (!tm.IsInArena(mi) || (mi & 7ULL) != 0ULL) { done = true; break; }
+                    valid_mis.push_back(mi);
+                }
+            }
+        } else {
+            uint64_t m64[128]{};
+            bool done = false;
+            for (int base_i = 0; base_i < kMaxMethods && !done; base_i += 128) {
+                if (!ReadPagedBytes(cli, marr + static_cast<uint64_t>(base_i) * 8ULL, m64, sizeof(m64))) break;
+                for (int k = 0; k < 128; ++k) {
+                    const uint64_t mi = Untag(m64[k]);
+                    if (!IsLikelyPtr(mi)) { done = true; break; }
+                    valid_mis.push_back(mi);
                 }
             }
         }
-        uint32_t par32 = 0;
-        if (!ReadPagedVal<uint32_t>(cli, cur + lay.parent_off, par32) || par32 == 0U) break;
-        const uint64_t par = tm.DecodePtr32(par32);
-        if (!par || par == cur) break;
-        cur = par;
+
+        if (valid_mis.empty()) continue;
+        std::vector<std::array<uint8_t, 48>> mbs(valid_mis.size());
+        std::vector<byte_batch_item> ops;
+        ops.reserve(valid_mis.size());
+        for (size_t i = 0; i < valid_mis.size(); ++i) {
+            byte_batch_item it{};
+            it.target_addr = valid_mis[i];
+            it.user_buf    = reinterpret_cast<uint64_t>(mbs[i].data());
+            it.size        = 48U;
+            ops.push_back(it);
+        }
+        cli.BatchRead(ops);
+
+        // Verify MethodInfo::klass (+0x18/+0x20) doesn't drift into a neighbor class if array lacked null terminator!
+        for (size_t i = 0; i < valid_mis.size(); ++i) {
+            if (ops[i].status != 0) {
+                if (!ReadPagedBytes(cli, valid_mis[i], mbs[i].data(), 48U)) continue;
+            }
+            uint64_t mp = 0; std::memcpy(&mp, mbs[i].data(), 8);
+            mp = Untag(mp);
+            uint64_t nva = 0;
+            if (lay.method_name_is_ptr32) {
+                uint32_t nr = 0; std::memcpy(&nr, mbs[i].data() + lay.method_name_off, 4);
+                nva = tm.DecodePtr32(nr);
+            } else {
+                std::memcpy(&nva, mbs[i].data() + lay.method_name_off, 8);
+                nva = Untag(nva);
+            }
+            std::string mname;
+            if (!IsValidUserAddr(nva) || !tm.ReadMetaCString(cli, nva, mname, 80) ||
+                !IsValidIdentStr(mname, false, true)) {
+                // Stop if we ran past the end of the MethodInfo*[] table into unrelated memory!
+                break;
+            }
+            if (mp < unity_base || mp >= unity_base + unity_span) continue; // skip abstract/generic null mp
+            out.push_back(ReflectedMethod{ mname, mp - unity_base, cur, cname });
+        }
     }
     return out;
 }
@@ -1071,6 +1090,19 @@ static void LogFieldSampleIfMissing(const char* tag, const std::vector<Reflected
     }
 }
 
+static void LogMethodSampleIfMissing(const char* tag, const std::vector<ReflectedMethod>& methods,
+                                     const std::vector<uint64_t>& target_rvas, ReportLog& log) {
+    for (uint64_t rva : target_rvas) {
+        for (const auto& m : methods) {
+            if (m.rva == rva) {
+                log.Printf("  [METHOD_HINT] %s RVA=0x%llx -> %s::%s\n", tag,
+                           static_cast<unsigned long long>(rva), m.owner_name.c_str(), m.name.c_str());
+                break;
+            }
+        }
+    }
+}
+
 static bool WriteIniFile(const std::string& path, const CodmOffsetTable& o, int ok_cnt, int tot_cnt, bool core_ok) {
     std::ofstream f(path, std::ios::out | std::ios::trunc);
     if (!f.is_open()) return false;
@@ -1078,7 +1110,7 @@ static bool WriteIniFile(const std::string& path, const CodmOffsetTable& o, int 
         f << k << "=0x" << std::hex << std::uppercase << v.val << std::dec
           << " # " << (v.verified ? "OK" : "FALLBACK") << " (" << v.source << ")\n";
     };
-    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.4 (100% Read-Only, TiMi Ptr32)\n";
+    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.5 (100% Read-Only, Full TiMi Reflection)\n";
     f << "# LiveVerified=" << ok_cnt << "/" << tot_cnt << " CoreVerified=" << (core_ok ? 1 : 0) << "\n";
     f << "TargetPackage=" << o.target_pkg << "\n";
     f << "GameVersion=" << o.game_ver << "\n";
@@ -1158,7 +1190,7 @@ static bool WriteHppFile(const std::string& path, const CodmOffsetTable& o) {
           << " // " << (v.verified ? "OK" : "FALLBACK") << " [" << v.source << "]\n";
     };
     f << "#pragma once\n#include <cstdint>\n\n";
-    f << "// Auto-generated by BYTE codm_auto_update v1.4 (100% Read-Only, TiMi Ptr32)\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.5 (100% Read-Only, Full TiMi Reflection)\n";
     f << "// Package: " << o.target_pkg << " | Version: " << o.game_ver << " (" << o.ver_code << ")\n\n";
     f << "namespace codm {\n";
     e64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
@@ -1264,7 +1296,7 @@ static bool WriteCppFile(const std::string& path, const CodmOffsetTable& o) {
         f << "extern const uint64_t " << std::left << std::setw(26) << name
           << " = 0x" << std::hex << std::uppercase << v.val << "ULL;" << std::dec << "\n";
     };
-    f << "// Auto-generated by BYTE codm_auto_update v1.4 (" << o.target_pkg << " " << o.game_ver << ")\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.5 (" << o.target_pkg << " " << o.game_ver << ")\n";
     f << "#include <cstdint>\n\nnamespace codm_runtime {\n";
     d64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
     d64("kIl2CppStaticFieldsOff",    o.il2cpp_static_fields);
@@ -1347,7 +1379,7 @@ int main(int argc, char** argv) {
     }
 
     ReportLog log;
-    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.4 (100%% Read-Only, Full TiMi Reflection) ===\n");
+    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.5 (100%% Read-Only, Full TiMi Reflection) ===\n");
 
     int32_t pid = -1;
     std::string chosen_pkg = pkg_arg;
@@ -1552,7 +1584,7 @@ int main(int argc, char** argv) {
                 if (batch_ops[k].status != 0) continue;
                 const uint64_t kp = arena_cands[b + k];
                 std::string cn, cns;
-                if (ProbeTimiClassHeaderFromBuf(cli, tm, kp, thdrs[k].data(), cn, cns)) {
+                if (ProbeTimiClassHeaderStrictFromBuf(cli, tm, kp, thdrs[k].data(), cn, cns)) {
                     klass_by_ptr.emplace(kp, ClassInfoEntry{ kp, 0ULL, false, cn, cns });
                 }
             }
@@ -1594,30 +1626,25 @@ int main(int argc, char** argv) {
     uint64_t local_ctrl_obj   = 0;
     uint64_t local_pawn_obj   = 0;
     uint64_t enemy_pawn_obj   = 0;
-    uint64_t pawn_klass       = 0;
+    uint64_t enemy_pawn_klass = 0;
+    uint64_t local_pawn_klass = 0;
 
     auto obj_matches_timi = [&](uint64_t obj, uint64_t target_k, const char* name_sub) -> bool {
         obj = Untag(obj);
         if (!IsLikelyPtr(obj)) return false;
         uint64_t k = 0;
         if (!ReadPagedVal<uint64_t>(cli, obj, k) || !tm.IsInArena(Untag(k))) return false;
-        k = Untag(k);
-        for (int d = 0; d < 12 && tm.IsInArena(k); ++d) {
-            if (target_k != 0 && k == target_k) return true;
+        auto chain = CollectTimiAncestorChain(cli, tm, Untag(k), lay, 14);
+        for (uint64_t ck : chain) {
+            if (target_k != 0 && ck == target_k) return true;
             std::string cn, cns;
-            if (ProbeTimiClassHeader(cli, tm, k, cn, cns)) {
+            if (ReadTimiClassName(cli, tm, ck, cn, cns)) {
                 if (name_sub && ToLower(cn).find(name_sub) != std::string::npos) return true;
             }
-            uint32_t par32 = 0;
-            if (!ReadPagedVal<uint32_t>(cli, k + 0x20ULL, par32) || par32 == 0U) break;
-            const uint64_t p = tm.DecodePtr32(par32);
-            if (!p || p == k) break;
-            k = p;
         }
         return false;
     };
 
-    // Prefer `s_MatchGame` static field (+0x8) over `s_Game` (+0x0)!
     auto probe_match_game_candidate = [&](uint64_t slot_rva, uint64_t klass, const char* src_tag) -> bool {
         CalibrateTimiLayoutWalk(cli, tm, klass, unity_base, unity_span, lay, log);
         uint32_t preferred_ioff = static_cast<uint32_t>(codm::kMatchGameStaticOff);
@@ -1656,7 +1683,6 @@ int main(int argc, char** argv) {
         return false;
     };
 
-    // 3A. Probe baseline GamePlay/MatchGame slot (2-hop & 1-hop)
     {
         uint64_t p1 = 0, p2 = 0;
         if (ReadPagedVal<uint64_t>(cli, unity_base + codm::kRvaMatchGameTypeInfoSlot, p1) && IsLikelyPtr(p1)) {
@@ -1669,7 +1695,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    // 3B. Fallback: discover `GamePlay` / `MatchGame` / `BaseGame` from TiMi `.data/.bss` scan (survives ANY patch!)
     if (!out.rva_match_game_slot.verified) {
         for (const char* cname : { "gameplay", "matchgame", "basegame", "battleroyalegame", "mpgame" }) {
             auto it = classes_by_lower.find(cname);
@@ -1688,8 +1713,8 @@ int main(int argc, char** argv) {
     if (match_game_obj != 0) {
         uint64_t ok = 0; ReadPagedVal<uint64_t>(cli, match_game_obj, ok); ok = Untag(ok);
         std::string gpn, gpns, cn, cns;
-        ProbeTimiClassHeader(cli, tm, match_game_klass, gpn, gpns);
-        ProbeTimiClassHeader(cli, tm, ok, cn, cns);
+        ReadTimiClassName(cli, tm, match_game_klass, gpn, gpns);
+        ReadTimiClassName(cli, tm, ok, cn, cns);
         log.Printf("[MATCH] %s slot=0x%llx static_fields=+0x%llx inst_off=+0x%llx obj=0x%llx (%s)\n",
                    gpn.empty() ? "MatchGame" : gpn.c_str(),
                    static_cast<unsigned long long>(out.rva_match_game_slot.val),
@@ -1706,14 +1731,19 @@ int main(int argc, char** argv) {
         uint64_t rt_k = 0;
         if (ReadPagedVal<uint64_t>(cli, match_game_obj, rt_k) && tm.IsInArena(Untag(rt_k))) rt_k = Untag(rt_k);
         else rt_k = match_game_klass;
-        auto bg_fields = ReflectTimiFields(cli, tm, rt_k, lay, 12);
+        std::string bg_chain;
+        auto bg_fields = ReflectTimiFields(cli, tm, rt_k, lay, 14, &bg_chain);
+        log.Printf("[CHAIN] BaseGame: %s (total=%zu fields)\n", bg_chain.c_str(), bg_fields.size());
+
         if (const auto* f = FindFieldByNames(bg_fields,
-                { "enemypawns", "m_enemypawns", "m_allenemypawns", "allenemypawns", "m_allpawns" },
+                { "enemypawns", "m_enemypawns", "m_allenemypawns", "allenemypawns" },
                 { "enemypawn", "allenemypawn" })) {
             out.base_enemy_pawns = { static_cast<uint64_t>(f->offset), true, out.base_enemy_pawns.desc, "TIMI_FIELD:" + f->name };
         }
+        // Avoid matching `m_VehicleMgr`! Require exact list name or `allvehicle` substring!
         if (const auto* f = FindFieldByNames(bg_fields,
-                { "allvehicles", "m_allvehicles", "vehicles", "m_vehicles" }, { "vehicle" })) {
+                { "allvehicles", "m_allvehicles", "vehicles", "m_vehicles", "vehiclelist", "m_vehiclelist" },
+                { "allvehicle", "vehiclelist" })) {
             out.base_all_vehicles = { static_cast<uint64_t>(f->offset), true, out.base_all_vehicles.desc, "TIMI_FIELD:" + f->name };
         }
         if (!out.base_enemy_pawns.verified || !out.base_all_vehicles.verified) {
@@ -1735,7 +1765,7 @@ int main(int argc, char** argv) {
                     if (ReadPagedVal<uint64_t>(cli, items + 0x20ULL + static_cast<uint64_t>(i) * 8ULL, ep) && IsLikelyPtr(ep)) {
                         enemy_pawn_obj = Untag(ep);
                         uint64_t pk = 0;
-                        if (ReadPagedVal<uint64_t>(cli, enemy_pawn_obj, pk) && tm.IsInArena(Untag(pk))) pawn_klass = Untag(pk);
+                        if (ReadPagedVal<uint64_t>(cli, enemy_pawn_obj, pk) && tm.IsInArena(Untag(pk))) enemy_pawn_klass = Untag(pk);
                         break;
                     }
                 }
@@ -1765,7 +1795,7 @@ int main(int argc, char** argv) {
             ctrl_k = Untag(ctrl_k);
 
             if (lay.fields_off != 0) {
-                auto cfields = ReflectTimiFields(cli, tm, ctrl_k, lay, 6);
+                auto cfields = ReflectTimiFields(cli, tm, ctrl_k, lay, 8);
                 for (const auto& f : cfields) {
                     if (f.is_static || f.offset < 0x10 || f.offset > 0x300) continue;
                     const std::string ln = ToLower(f.name);
@@ -1773,12 +1803,13 @@ int main(int argc, char** argv) {
                     uint64_t cand_p = 0;
                     if (ReadPagedVal<uint64_t>(cli, ctrl + static_cast<uint64_t>(f.offset), cand_p) && IsLikelyPtr(cand_p)) {
                         cand_p = Untag(cand_p);
-                        if (obj_matches_timi(cand_p, pawn_klass, "pawn")) {
+                        if (obj_matches_timi(cand_p, enemy_pawn_klass, "pawn")) {
                             out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, src_tag };
                             out.local_pawn_ctrl_field = { static_cast<uint64_t>(f.offset), true, out.local_pawn_ctrl_field.desc, "TIMI_FIELD:" + f.name };
                             local_ctrl_obj = ctrl;
                             local_pawn_obj = cand_p;
-                            if (pawn_klass == 0) { ReadPagedVal<uint64_t>(cli, cand_p, pawn_klass); pawn_klass = Untag(pawn_klass); }
+                            uint64_t lpk = 0;
+                            if (ReadPagedVal<uint64_t>(cli, cand_p, lpk) && tm.IsInArena(Untag(lpk))) local_pawn_klass = Untag(lpk);
                             return true;
                         }
                     }
@@ -1788,12 +1819,13 @@ int main(int argc, char** argv) {
                 uint64_t cand_p = 0;
                 if (!ReadPagedVal<uint64_t>(cli, ctrl + fo, cand_p) || !IsLikelyPtr(cand_p)) continue;
                 cand_p = Untag(cand_p);
-                if (obj_matches_timi(cand_p, pawn_klass, "pawn")) {
+                if (obj_matches_timi(cand_p, enemy_pawn_klass, "pawn")) {
                     out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, src_tag };
                     out.local_pawn_ctrl_field = { fo, true, out.local_pawn_ctrl_field.desc, "LIVE_PAWN_PTR" };
                     local_ctrl_obj = ctrl;
                     local_pawn_obj = cand_p;
-                    if (pawn_klass == 0) { ReadPagedVal<uint64_t>(cli, cand_p, pawn_klass); pawn_klass = Untag(pawn_klass); }
+                    uint64_t lpk = 0;
+                    if (ReadPagedVal<uint64_t>(cli, cand_p, lpk) && tm.IsInArena(Untag(lpk))) local_pawn_klass = Untag(lpk);
                     return true;
                 }
             }
@@ -1816,7 +1848,8 @@ int main(int argc, char** argv) {
                         local_pawn_obj = Untag(lp);
                         out.rva_local_pawn_slot   = { codm::kRvaLocalPawnTypeInfoSlot, true, out.rva_local_pawn_slot.desc, "LIVE_CHAIN_2HOP" };
                         out.local_pawn_ctrl_field = { codm::kLocalPawnCtrlFieldOff,    true, out.local_pawn_ctrl_field.desc, "LIVE_CHAIN_2HOP" };
-                        if (pawn_klass == 0) { ReadPagedVal<uint64_t>(cli, local_pawn_obj, pawn_klass); pawn_klass = Untag(pawn_klass); }
+                        uint64_t lpk = 0;
+                        if (ReadPagedVal<uint64_t>(cli, local_pawn_obj, lpk) && tm.IsInArena(Untag(lpk))) local_pawn_klass = Untag(lpk);
                     }
                 }
             }
@@ -1842,17 +1875,20 @@ int main(int argc, char** argv) {
         }
     }
     if (local_pawn_obj != 0) {
-        std::string lcn, lcns;
+        std::string lcn, lcns, lpn, lpns;
         uint64_t lck = 0;
-        if (ReadPagedVal<uint64_t>(cli, local_ctrl_obj, lck)) ProbeTimiClassHeader(cli, tm, Untag(lck), lcn, lcns);
-        log.Printf("[LOCAL] LocalCtrl(%s) slot=0x%llx ctrl=0x%llx +0x%llx -> LocalPawn=0x%llx\n",
+        if (ReadPagedVal<uint64_t>(cli, local_ctrl_obj, lck)) ReadTimiClassName(cli, tm, Untag(lck), lcn, lcns);
+        if (local_pawn_klass) ReadTimiClassName(cli, tm, local_pawn_klass, lpn, lpns);
+        log.Printf("[LOCAL] LocalCtrl(%s) slot=0x%llx ctrl=0x%llx +0x%llx -> LocalPawn=0x%llx (%s)\n",
                    lcn.empty() ? "?" : lcn.c_str(),
                    static_cast<unsigned long long>(out.rva_local_pawn_slot.val),
                    static_cast<unsigned long long>(local_ctrl_obj),
                    static_cast<unsigned long long>(out.local_pawn_ctrl_field.val),
-                   static_cast<unsigned long long>(local_pawn_obj));
+                   static_cast<unsigned long long>(local_pawn_obj),
+                   lpn.empty() ? "?" : lpn.c_str());
     }
 
+    uint64_t pawn_klass = (local_pawn_klass != 0) ? local_pawn_klass : enemy_pawn_klass;
     if (pawn_klass == 0) {
         auto it = classes_by_lower.find("pawn");
         if (it != classes_by_lower.end() && !it->second.empty()) pawn_klass = it->second[0].klass;
@@ -1867,7 +1903,10 @@ int main(int argc, char** argv) {
     // PHASE 4: Full TiMi Field & Method Reflection (Pawn, AttackableInfo, PlayerInfo, Collider)
     // =========================================================================
     if (pawn_klass != 0 && lay.fields_off != 0) {
-        auto pfields = ReflectTimiFields(cli, tm, pawn_klass, lay, 12);
+        std::string pchain;
+        auto pfields = ReflectTimiFields(cli, tm, pawn_klass, lay, 16, &pchain);
+        log.Printf("[CHAIN] Pawn: %s (total=%zu fields)\n", pchain.c_str(), pfields.size());
+
         auto set_pf = [&](FieldVal& dst, const std::vector<std::string>& ex, const std::vector<std::string>& sub = {}) {
             if (const auto* f = FindFieldByNames(pfields, ex, sub)) {
                 dst = { static_cast<uint64_t>(f->offset), true, dst.desc, "TIMI_FIELD:" + f->name };
@@ -1880,7 +1919,7 @@ int main(int argc, char** argv) {
         set_pf(out.pawn_is_alive,        { "m_isalive", "isalive", "m_bisalive", "bisalive" }, { "isalive" });
         set_pf(out.pawn_is_bot,          { "m_isbot", "isbot", "m_isai", "isai", "m_isrobot" }, { "isbot", "isrobot" });
         set_pf(out.pawn_player_info,     { "m_playerinfo", "playerinfo", "m_pplayerinfo" }, { "playerinfo" });
-        set_pf(out.pawn_mesh,            { "m_mesh", "mesh", "m_meshtransform", "meshtransform" }, { "meshtransform", "m_mesh" });
+        set_pf(out.pawn_mesh,            { "m_mesh", "mesh", "m_meshtransform", "meshtransform" }, { "meshtransform" });
         set_pf(out.pawn_spine_bone,      { "m_spinebone", "spinebone", "m_chestbone", "chestbone" }, { "spinebone" });
         set_pf(out.pawn_neck_bone,       { "m_neckbone", "neckbone" }, { "neckbone" });
         set_pf(out.pawn_hips_bone,       { "m_hipsbone", "hipsbone", "m_pelvisbone" }, { "hipsbone", "pelvisbone" });
@@ -1891,13 +1930,6 @@ int main(int argc, char** argv) {
             out.pawn_bounds_y = { static_cast<uint64_t>(f->offset + 4),  true, out.pawn_bounds_y.desc, "TIMI_FIELD:" + f->name + "+4" };
             out.pawn_bounds_z = { static_cast<uint64_t>(f->offset + 8),  true, out.pawn_bounds_z.desc, "TIMI_FIELD:" + f->name + "+8" };
         }
-        log.Printf("[PAWN] Reflected %zu fields on Pawn chain (Head=+0x%llx PlayerInfo=+0x%llx AttackInfo=+0x%llx Mesh=+0x%llx)\n",
-                   pfields.size(),
-                   static_cast<unsigned long long>(out.pawn_head_bone.val),
-                   static_cast<unsigned long long>(out.pawn_player_info.val),
-                   static_cast<unsigned long long>(out.pawn_attackable_info.val),
-                   static_cast<unsigned long long>(out.pawn_mesh.val));
-        // Log exact field names at any baseline Pawn offsets that didn't match our name aliases!
         std::vector<uint64_t> missed_pawn_offs;
         if (!out.pawn_attackable_info.verified) missed_pawn_offs.push_back(codm::kPawnAttackableInfo);
         if (!out.pawn_melee_radius.verified)    missed_pawn_offs.push_back(codm::kPawnMeleeRadius);
@@ -1917,7 +1949,7 @@ int main(int argc, char** argv) {
     }
 
     if (pawn_klass != 0 && lay.methods_off != 0) {
-        auto pm = ReflectTimiMethods(cli, tm, pawn_klass, unity_base, unity_span, lay, 12);
+        auto pm = ReflectTimiMethods(cli, tm, pawn_klass, unity_base, unity_span, lay, 16);
         log.Printf("[PAWN] Reflected %zu methods on Pawn chain\n", pm.size());
         if (const auto* m = FindMethodByNames(pm, { "getcurrentweapon", "get_currentweapon" }, { "currentweapon" })) {
             out.rva_pawn_cur_weapon = { m->rva, true, out.rva_pawn_cur_weapon.desc, "TIMI_METHOD:" + m->name };
@@ -1942,6 +1974,12 @@ int main(int argc, char** argv) {
                 out.rva_weapon_firing_impl = { impl_rva, true, out.rva_weapon_firing_impl.desc, "ARM64_TAILCALL:get_IsFiring" };
             }
         }
+        std::vector<uint64_t> missed_pm;
+        if (!out.rva_pawn_cur_weapon.verified)  missed_pm.push_back(codm::kRvaPawnGetCurrentWeapon);
+        if (!out.rva_pawn_set_aim_rot.verified) missed_pm.push_back(codm::kRvaPawnSetAimRotation);
+        if (!out.rva_pawn_is_aiming.verified)   missed_pm.push_back(codm::kRvaPawnIsAiming);
+        if (!out.rva_pawn_is_firing.verified)   missed_pm.push_back(codm::kRvaPawnGetIsFiring);
+        if (!missed_pm.empty()) LogMethodSampleIfMissing("Pawn", pm, missed_pm, log);
     }
 
     if (!out.pawn_aim_rot0.verified) {
@@ -1972,7 +2010,9 @@ int main(int argc, char** argv) {
         if (ReadPagedVal<uint64_t>(cli, sample_pawn + out.pawn_attackable_info.val, ainfo) && IsLikelyPtr(ainfo)) {
             uint64_t ak = 0;
             if (ReadPagedVal<uint64_t>(cli, Untag(ainfo), ak) && tm.IsInArena(Untag(ak))) {
-                auto af = ReflectTimiFields(cli, tm, Untag(ak), lay, 6);
+                std::string achain;
+                auto af = ReflectTimiFields(cli, tm, Untag(ak), lay, 8, &achain);
+                log.Printf("[CHAIN] AttackableInfo: %s (total=%zu fields)\n", achain.c_str(), af.size());
                 if (const auto* f = FindFieldByNames(af, { "m_health", "health", "m_curhealth", "curhealth", "hp" }, { "health" })) {
                     out.attack_health = { static_cast<uint64_t>(f->offset), true, out.attack_health.desc, "TIMI_FIELD:" + f->name };
                 }
@@ -2000,7 +2040,10 @@ int main(int argc, char** argv) {
         if (it != classes_by_lower.end() && !it->second.empty()) pinfo_klass = it->second[0].klass;
     }
     if (pinfo_klass != 0 && lay.fields_off != 0) {
-        auto ifields = ReflectTimiFields(cli, tm, pinfo_klass, lay, 6);
+        std::string ichain;
+        auto ifields = ReflectTimiFields(cli, tm, pinfo_klass, lay, 8, &ichain);
+        log.Printf("[CHAIN] PlayerInfo: %s (total=%zu fields)\n", ichain.c_str(), ifields.size());
+
         auto set_if = [&](FieldVal& dst, const std::vector<std::string>& ex, const std::vector<std::string>& sub = {}) {
             if (const auto* f = FindFieldByNames(ifields, ex, sub)) {
                 dst = { static_cast<uint64_t>(f->offset), true, dst.desc, "TIMI_FIELD:" + f->name };
@@ -2016,7 +2059,8 @@ int main(int argc, char** argv) {
         set_if(out.info_small_skill_id,    { "m_smallskillid", "smallskillid", "m_smallultskillid" }, { "smallskill", "smallult" });
 
         if (lay.methods_off != 0) {
-            auto im = ReflectTimiMethods(cli, tm, pinfo_klass, unity_base, unity_span, lay, 6);
+            auto im = ReflectTimiMethods(cli, tm, pinfo_klass, unity_base, unity_span, lay, 8);
+            log.Printf("[INFO] Reflected %zu methods on PlayerInfo chain\n", im.size());
             if (const auto* m = FindMethodByNames(im, { "getultskillid", "get_ultskillid" }, { "ultskillid" })) {
                 out.rva_get_ult_skill = { m->rva, true, out.rva_get_ult_skill.desc, "TIMI_METHOD:" + m->name };
                 if (!out.info_ult_skill_id.verified) {
@@ -2044,6 +2088,12 @@ int main(int argc, char** argv) {
                         out.info_small_skill_id = { goff, true, out.info_small_skill_id.desc, "ARM64_GETTER:" + m->name };
                 }
             }
+            std::vector<uint64_t> missed_im;
+            if (!out.rva_get_ult_skill.verified)      missed_im.push_back(codm::kRvaGetUltSkillId);
+            if (!out.rva_get_chip_ult_skill.verified) missed_im.push_back(codm::kRvaGetChipUltSkillId);
+            if (!out.rva_get_wildcard_skill.verified) missed_im.push_back(codm::kRvaGetWildCardSkillId);
+            if (!out.rva_get_small_skill.verified)    missed_im.push_back(codm::kRvaGetSmallUltSkillId);
+            if (!missed_im.empty()) LogMethodSampleIfMissing("PlayerInfo", im, missed_im, log);
         }
         std::vector<uint64_t> missed_info;
         if (!out.info_is_dead.verified) missed_info.push_back(codm::kInfoIsPlayerDead);
@@ -2068,7 +2118,9 @@ int main(int argc, char** argv) {
                 uint64_t c0 = 0, ck = 0;
                 if (ReadPagedVal<uint64_t>(cli, Untag(items) + 0x20ULL, c0) && IsLikelyPtr(c0) &&
                     ReadPagedVal<uint64_t>(cli, Untag(c0), ck) && tm.IsInArena(Untag(ck))) {
-                    auto cf = ReflectTimiFields(cli, tm, Untag(ck), lay, 6);
+                    std::string cchain;
+                    auto cf = ReflectTimiFields(cli, tm, Untag(ck), lay, 8, &cchain);
+                    log.Printf("[CHAIN] Collider: %s (total=%zu fields)\n", cchain.c_str(), cf.size());
                     if (const auto* f = FindFieldByNames(cf, { "boxsize", "m_boxsize", "size", "m_size", "boxx" }, { "boxsize", "size" })) {
                         out.collider_box_x = { static_cast<uint64_t>(f->offset),     true, out.collider_box_x.desc, "TIMI_FIELD:" + f->name };
                         out.collider_box_y = { static_cast<uint64_t>(f->offset + 4), true, out.collider_box_y.desc, "TIMI_FIELD:" + f->name + "+4" };
@@ -2085,14 +2137,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // GetAssitAimSpeed method discovery across discovered TiMi classes
+    // GetAssitAimSpeed method discovery across all discovered TiMi classes (157 classes is fast!)
     if (lay.methods_off != 0) {
         for (const auto& kv : klass_by_ptr) {
-            const std::string ln = ToLower(kv.second.name);
-            if (ln.find("aim") == std::string::npos && ln.find("assit") == std::string::npos &&
-                ln.find("assist") == std::string::npos && ln.find("weapon") == std::string::npos &&
-                ln.find("pawn") == std::string::npos && ln.find("camera") == std::string::npos &&
-                ln.find("shoot") == std::string::npos && ln.find("setting") == std::string::npos) continue;
             auto ms = ReflectTimiMethods(cli, tm, kv.first, unity_base, unity_span, lay, 2);
             if (const auto* m = FindMethodByNames(ms, { "getassitaimspeed", "getassistaimspeed" }, { "assitaimspeed", "assistaimspeed" })) {
                 out.rva_get_assit_speed = { m->rva, true, out.rva_get_assit_speed.desc, "TIMI_METHOD:" + kv.second.name + "::" + m->name };
