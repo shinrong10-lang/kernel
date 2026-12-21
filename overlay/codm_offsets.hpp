@@ -69,7 +69,7 @@ inline constexpr uint64_t kRvaPawnSetAimRotation    = 0x5386048ULL;
 inline constexpr uint64_t kRvaPawnIsAiming          = 0x536BAE0ULL;
 inline constexpr uint64_t kRvaPawnGetIsFiring       = 0x5379778ULL;
 inline constexpr uint64_t kRvaGetAssitAimSpeed      = 0x66BD7F0ULL;
-inline constexpr uint64_t kRvaGetAssitAimSpeedImpl  = 0x49E7528ULL; // Tail-call target of GetAssitAimSpeed!
+inline constexpr uint64_t kRvaGetAssitAimSpeedImpl  = 0x66BD7F0ULL; // Direct function body on 1.6.59 (verified prologue)
 inline constexpr uint64_t kRvaWeaponIsFiringImpl    = 0x5473DC8ULL; // Tail-call target of get_IsFiring
 
 inline constexpr uint64_t kColliderBoxX             = 0x14ULL;

@@ -921,8 +921,8 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
         col_list = lp; col_items = it; col_cnt = cnt;
         return true;
     };
-    if (!try_list(codm::kPawnColliderList)) {
-        if (co.pawn_collider_list == codm::kPawnColliderList || !try_list(co.pawn_collider_list)) return false;
+    if (!try_list(co.pawn_collider_list)) {
+        if (co.pawn_collider_list == codm::kPawnColliderList || !try_list(codm::kPawnColliderList)) return false;
     }
     (void)col_list; (void)col_cnt;
 
@@ -1597,8 +1597,8 @@ struct ExternalHitboxState {
                 col_items = it; col_cnt = cnt;
                 return true;
             };
-            if (!try_col_list(codm::kPawnColliderList)) {
-                if (co.pawn_collider_list == codm::kPawnColliderList || !try_col_list(co.pawn_collider_list)) continue;
+            if (!try_col_list(co.pawn_collider_list)) {
+                if (co.pawn_collider_list == codm::kPawnColliderList || !try_col_list(codm::kPawnColliderList)) continue;
             }
 
             uint64_t cols[32]{};
