@@ -4,7 +4,6 @@ import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.PixelFormat;
 import android.os.IBinder;
-import android.os.Process;
 import android.view.Surface;
 import android.view.SurfaceControl;
 
@@ -17,24 +16,18 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 
-/**
- * Stage 2.8 — Stealth SurfaceControl Overlay Host + GPU Composite Screenshot Engine.
- * - Neutral SurfaceFlinger layer name ("SurfaceView[SysUiOverlay]#0")
- * - Keeps setTrustedOverlay(true) so Android 12-15 InputDispatcher never blocks game touches.
- * - 3-tier non-black capture + GPU RGBA alpha-blend to /sdcard/Pictures/SNAP_*.png
- */
-public final class ByteOverlayHost {
+public final class DisplayCompositorHost {
     private static native int nativeStart(String devPath, Surface surface, int width, int height, int rotation);
     private static native void nativeSwapSurface(Surface surface, int width, int height, int rotation);
     private static native void nativeStop();
     private static native boolean nativeIsRunning();
-    private static native boolean nativeIsStreamproof();
-    private static native byte[] nativeTakeOverlayFrame(int[] outMeta);
+    private static native boolean nativeIsProtected();
+    private static native byte[] nativeTakeFrame(int[] outMeta);
     private static native void nativeNotifyToast(String msg);
 
-    private static final String STEALTH_LAYER_NAME = "SurfaceView[SysUiOverlay]#0";
-    private static final int LAYER_VISIBLE_IN_SCREENSHOT = 100000;
-    private static final int LAYER_STREAMPROOF = Integer.MAX_VALUE;
+    private static final String LAYER_NAME = "ScreenDecorSurface#0";
+    private static final int LAYER_DEFAULT = 100000;
+    private static final int LAYER_PROTECTED = Integer.MAX_VALUE;
 
     private static final Object SC_LOCK = new Object();
     private static volatile SurfaceControl sActiveSc = null;
@@ -117,8 +110,8 @@ public final class ByteOverlayHost {
         return info;
     }
 
-    private static void applyScreenshotPolicy(SurfaceControl.Transaction tx, SurfaceControl sc, boolean streamproof) {
-        tx.setLayer(sc, streamproof ? LAYER_STREAMPROOF : LAYER_VISIBLE_IN_SCREENSHOT);
+    private static void applyLayerPolicy(SurfaceControl.Transaction tx, SurfaceControl sc, boolean protectedLayer) {
+        tx.setLayer(sc, protectedLayer ? LAYER_PROTECTED : LAYER_DEFAULT);
         try {
             Method mTrusted = SurfaceControl.Transaction.class.getDeclaredMethod(
                     "setTrustedOverlay", SurfaceControl.class, boolean.class);
@@ -129,23 +122,23 @@ public final class ByteOverlayHost {
             Method mSecure = SurfaceControl.Transaction.class.getDeclaredMethod(
                     "setSecure", SurfaceControl.class, boolean.class);
             mSecure.setAccessible(true);
-            mSecure.invoke(tx, sc, streamproof);
+            mSecure.invoke(tx, sc, protectedLayer);
         } catch (Throwable ignored) {}
         try {
             Method mFlags = SurfaceControl.Transaction.class.getDeclaredMethod(
                     "setFlags", SurfaceControl.class, int.class, int.class);
             mFlags.setAccessible(true);
-            mFlags.invoke(tx, sc, streamproof ? (0x40 | 0x80) : 0, 0x40 | 0x80);
+            mFlags.invoke(tx, sc, protectedLayer ? (0x40 | 0x80) : 0, 0x40 | 0x80);
         } catch (Throwable ignored) {}
     }
 
-    private static SurfaceControl createSurfaceControl(int width, int height, int layerStack, boolean streamproof)
+    private static SurfaceControl createSurfaceControl(int width, int height, int layerStack, boolean protectedLayer)
             throws Exception {
         SurfaceControl sc = null;
         Throwable lastErr = null;
         try {
             SurfaceControl.Builder b = new SurfaceControl.Builder();
-            b.setName(STEALTH_LAYER_NAME);
+            b.setName(LAYER_NAME);
             b.setBufferSize(width, height);
             b.setFormat(PixelFormat.RGBA_8888);
             b.setOpaque(false);
@@ -165,7 +158,7 @@ public final class ByteOverlayHost {
                 Constructor<?> ctor = SurfaceControl.Builder.class.getDeclaredConstructor(ssCls);
                 ctor.setAccessible(true);
                 SurfaceControl.Builder b = (SurfaceControl.Builder) ctor.newInstance(session);
-                b.setName(STEALTH_LAYER_NAME);
+                b.setName(LAYER_NAME);
                 b.setBufferSize(width, height);
                 b.setFormat(PixelFormat.RGBA_8888);
                 b.setOpaque(false);
@@ -175,11 +168,11 @@ public final class ByteOverlayHost {
             }
         }
         if (sc == null) {
-            throw new IllegalStateException("SurfaceControl creation failed: " + lastErr, lastErr);
+            throw new IllegalStateException("sc_init", lastErr);
         }
 
         SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-        applyScreenshotPolicy(tx, sc, streamproof);
+        applyLayerPolicy(tx, sc, protectedLayer);
         try {
             Method mPos = SurfaceControl.Transaction.class.getDeclaredMethod(
                     "setPosition", SurfaceControl.class, float.class, float.class);
@@ -371,8 +364,8 @@ public final class ByteOverlayHost {
         return null;
     }
 
-    private static Bitmap captureViaScreencapHiddenOverlay() {
-        final String tmpPng = "/data/local/tmp/.sys_bg_tmp.png";
+    private static Bitmap captureViaScreencapFallback() {
+        final String tmpPng = "/data/local/tmp/.dc_tmp.png";
         synchronized (SC_LOCK) {
             if (sActiveSc != null) {
                 try {
@@ -416,7 +409,7 @@ public final class ByteOverlayHost {
         return null;
     }
 
-    private static Bitmap alignBackgroundToOverlay(Bitmap bg, int targetW, int targetH, int rot) {
+    private static Bitmap alignCaptureBitmap(Bitmap bg, int targetW, int targetH, int rot) {
         if (bg == null) return null;
         int bw = bg.getWidth();
         int bh = bg.getHeight();
@@ -438,39 +431,39 @@ public final class ByteOverlayHost {
         return out;
     }
 
-    private static void saveCompositeScreenshotAsync(final byte[] overlayRgba, final int w, final int h,
-                                                     final boolean includeOverlay, final int rot) {
+    private static void saveCompositeCaptureAsync(final byte[] frameRgba, final int w, final int h,
+                                                  final boolean includeLayer, final int rot) {
         if (sCapturing) return;
         sCapturing = true;
         new Thread(() -> {
             try {
                 Bitmap bg = captureViaIWindowManager();
                 if (bg == null) bg = captureViaScreenCapture(w, h);
-                if (bg == null) bg = captureViaScreencapHiddenOverlay();
+                if (bg == null) bg = captureViaScreencapFallback();
 
                 if (bg == null) {
-                    nativeNotifyToast("Capture failed (display protected)");
+                    nativeNotifyToast("Capture unavailable");
                     return;
                 }
 
-                bg = alignBackgroundToOverlay(bg, w, h, rot);
+                bg = alignCaptureBitmap(bg, w, h, rot);
                 if (bg == null) {
                     nativeNotifyToast("Capture align failed");
                     return;
                 }
 
-                if (includeOverlay && overlayRgba != null && overlayRgba.length == w * h * 4) {
-                    Bitmap ovBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                    ovBmp.copyPixelsFromBuffer(ByteBuffer.wrap(overlayRgba));
+                if (includeLayer && frameRgba != null && frameRgba.length == w * h * 4) {
+                    Bitmap layerBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    layerBmp.copyPixelsFromBuffer(ByteBuffer.wrap(frameRgba));
                     Canvas canvas = new Canvas(bg);
-                    canvas.drawBitmap(ovBmp, 0.0f, 0.0f, null);
-                    ovBmp.recycle();
+                    canvas.drawBitmap(layerBmp, 0.0f, 0.0f, null);
+                    layerBmp.recycle();
                 }
 
                 File picDir = new File("/sdcard/Pictures");
                 if (!picDir.exists()) picDir.mkdirs();
                 long ts = System.currentTimeMillis() / 1000L;
-                File outFile = new File(picDir, "SNAP_" + ts + ".png");
+                File outFile = new File(picDir, "IMG_" + ts + ".png");
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
                     bg.compress(Bitmap.CompressFormat.PNG, 100, fos);
                     fos.flush();
@@ -485,9 +478,9 @@ public final class ByteOverlayHost {
                     });
                 } catch (Throwable ignored) {}
 
-                nativeNotifyToast(includeOverlay ? "Saved Pictures/SNAP_*.png" : "Saved clean (Streamproof)");
+                nativeNotifyToast(includeLayer ? "Saved Pictures/IMG_*.png" : "Saved clean");
             } catch (Throwable t) {
-                nativeNotifyToast("Shot err: " + t.getClass().getSimpleName());
+                nativeNotifyToast("Capture error");
             } finally {
                 sCapturing = false;
             }
@@ -495,52 +488,65 @@ public final class ByteOverlayHost {
     }
 
     public static void main(String[] args) {
-        final String devPath = (args.length > 0) ? args[0] : "/dev/diag_ipc0";
-        final String libPath = (args.length > 1) ? args[1] : "/data/local/tmp/libab_overlay.so";
+        if (args == null || args.length < 2 || args[1] == null || args[1].isEmpty()) {
+            return;
+        }
+        final String devPath = (args[0] != null) ? args[0] : "";
+        final String libPath = args[1];
 
-        System.out.println("[HOST] Stage 2.8 Stealth Host starting (pid=" + Process.myPid() + ")");
         System.load(libPath);
 
         DisplayMetricsInfo cur = queryDisplayInfo(null);
-        boolean curStreamproof = false;
-        System.out.println("[HOST] Display: " + cur.width + "x" + cur.height
-                + " rot=" + cur.rotation + " layerStack=" + cur.layerStack);
+        boolean curProtected = true;
 
         SurfaceControl sc = null;
         Surface surface = null;
         int[] shotMeta = new int[3];
 
         try {
-            sc = createSurfaceControl(cur.width, cur.height, cur.layerStack, curStreamproof);
+            sc = createSurfaceControl(cur.width, cur.height, cur.layerStack, curProtected);
             synchronized (SC_LOCK) { sActiveSc = sc; }
             surface = new Surface(sc);
 
             int rc = nativeStart(devPath, surface, cur.width, cur.height, cur.rotation);
             if (rc != 0) {
-                System.err.println("[HOST] nativeStart failed rc=" + rc);
                 destroySurfaceControl(surface, sc);
                 return;
             }
-            System.out.println("[HOST] Running (Enforcing-safe). Tap the top pill to open menu.");
+
+            boolean initProtected = nativeIsProtected();
+            if (initProtected != curProtected) {
+                curProtected = initProtected;
+                try {
+                    synchronized (SC_LOCK) {
+                        if (sActiveSc != null) {
+                            SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+                            applyLayerPolicy(tx, sActiveSc, curProtected);
+                            tx.apply();
+                            tx.close();
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
 
             int loopTick = 0;
             while (nativeIsRunning()) {
                 Thread.sleep(80);
                 loopTick++;
 
-                byte[] ovFrame = nativeTakeOverlayFrame(shotMeta);
-                if (ovFrame != null) {
-                    saveCompositeScreenshotAsync(ovFrame, shotMeta[0], shotMeta[1], shotMeta[2] != 0, cur.rotation);
+                byte[] frame = nativeTakeFrame(shotMeta);
+                if (frame != null) {
+                    saveCompositeCaptureAsync(frame, shotMeta[0], shotMeta[1], shotMeta[2] != 0, cur.rotation);
                 }
 
-                boolean wantStreamproof = nativeIsStreamproof();
-                if (wantStreamproof != curStreamproof) {
-                    curStreamproof = wantStreamproof;
+                boolean wantProtected = nativeIsProtected();
+                if (wantProtected != curProtected) {
+                    curProtected = wantProtected;
                     try {
                         synchronized (SC_LOCK) {
                             if (sActiveSc != null) {
                                 SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-                                applyScreenshotPolicy(tx, sActiveSc, curStreamproof);
+                                applyLayerPolicy(tx, sActiveSc, curProtected);
                                 tx.apply();
                                 tx.close();
                             }
@@ -554,7 +560,7 @@ public final class ByteOverlayHost {
                     Surface oldSurface = surface;
                     try {
                         SurfaceControl newSc = createSurfaceControl(
-                                next.width, next.height, next.layerStack, curStreamproof);
+                                next.width, next.height, next.layerStack, curProtected);
                         Surface newSurface = new Surface(newSc);
                         synchronized (SC_LOCK) { sActiveSc = newSc; }
                         nativeSwapSurface(newSurface, next.width, next.height, next.rotation);
@@ -565,13 +571,11 @@ public final class ByteOverlayHost {
                     } catch (Throwable ignored) {}
                 }
             }
-        } catch (Throwable t) {
-            t.printStackTrace();
+        } catch (Throwable ignored) {
         } finally {
             synchronized (SC_LOCK) { sActiveSc = null; }
             try { nativeStop(); } catch (Throwable ignored) {}
             destroySurfaceControl(surface, sc);
-            System.out.println("[HOST] Exited cleanly.");
         }
     }
 }

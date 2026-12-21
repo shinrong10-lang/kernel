@@ -1,6 +1,6 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.14 Pure-External Visuals Overlay v3.14 (Strict All-OFF Boot + Hot-Reload INI) (0.8ms CharMove+0xF4 Velocity Fast-Catch, Prone-Safe Ragdoll Guard, Live Yaw Skeletons)
-// 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
-// Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
+// Arena Breakout Global (UE4) Stage 3.16 External Display Host Module (Layer 1 + Layer 2 Cloaked)
+// 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
+// Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -51,10 +51,10 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 135;
-static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
-static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
-static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
+static constexpr int kConfigVersion = 137;
+static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/.dc_a_off.dat";
+static constexpr const char* kDebugDumpPath = "/data/local/tmp/.dc_a_diag.txt";
+static constexpr const char* kConfigPath = "/data/local/tmp/.dc_a_prefs.dat";
 
 enum StudioThemeId {
     THEME_FRIEREN_DAWN = 0,
@@ -238,7 +238,8 @@ struct OverlayConfig {
     int theme_id = THEME_WHITE_SKY; // Clean Light Frosted Glass default (7 Dark Glass themes in Settings!)
     float ui_alpha = 0.96f;
     bool show_touch_dot = false;
-    bool streamproof = false;
+    bool streamproof = true; // Layer 1 Stealth: ON by default
+    int pill_mode = 0; // 0=Full, 1=Stealth Dot, 2=Ghost Zone
     int touch_rot_override = -1; // -1=Auto, 0..3
 
     // Players / Characters ESP (100% Read-Only)
@@ -382,7 +383,7 @@ struct TouchScrollState {
 struct EngineState {
     std::atomic<bool> running{false};
     std::atomic<bool> exit_requested{false};
-    std::atomic<bool> streamproof_flag{false};
+    std::atomic<bool> streamproof_flag{true};
     std::atomic<int> screen_w{2712};
     std::atomic<int> screen_h{1220};
     std::atomic<int> display_rot{1};
@@ -396,7 +397,7 @@ struct EngineState {
     std::atomic<uint64_t> live_cam_pov_fallback{ab::kCamMgrPovFallback};
     std::atomic<uint8_t>  live_cam_aspect{1};
 
-    std::string dev_path = "/dev/diag_ipc0";
+    std::string dev_path;
 
     std::mutex win_mtx;
     ANativeWindow* active_win = nullptr;
@@ -475,7 +476,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "cfg_ver=%d\n", kConfigVersion);
     std::fprintf(f, "theme_id=%d\n", c.theme_id);
     std::fprintf(f, "ui_alpha=%.3f\n", c.ui_alpha);
-    std::fprintf(f, "streamproof=%d\n", c.streamproof ? 1 : 0);
+    std::fprintf(f, "protected_layer=%d\n", c.streamproof ? 1 : 0);
+    std::fprintf(f, "pill_mode=%d\n", c.pill_mode);
     std::fprintf(f, "touch_rot=%d\n", c.touch_rot_override);
     std::fprintf(f, "esp_enabled=%d\n", c.esp_enabled ? 1 : 0);
     std::fprintf(f, "esp_box=%d\n", c.esp_box ? 1 : 0);
@@ -522,7 +524,7 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "radar_size=%.1f\n", c.radar_size);
     std::fprintf(f, "stretch_preset=%d\n", c.stretch_preset);
     std::fclose(f);
-    SetToast("AB Config saved!");
+    SetToast("Config saved");
 }
 
 static void LoadConfigFromFile(OverlayConfig& c) {
@@ -546,7 +548,8 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         const float fv = static_cast<float>(std::atof(kv.second.c_str()));
         if (k == "theme_id") c.theme_id = std::clamp(iv, 0, THEME_COUNT - 1);
         else if (k == "ui_alpha") c.ui_alpha = std::clamp(fv, 0.55f, 1.0f);
-        else if (k == "streamproof") c.streamproof = (iv != 0);
+        else if (k == "protected_layer") c.streamproof = (iv != 0);
+        else if (k == "pill_mode") c.pill_mode = std::clamp(iv, 0, 2);
         else if (k == "touch_rot") c.touch_rot_override = std::clamp(iv, -1, 3);
         else if (k == "esp_enabled") c.esp_enabled = (iv != 0);
         else if (k == "esp_box") c.esp_box = (iv != 0);
@@ -681,7 +684,7 @@ static void ToggleRootScreenRecord() {
     }
     const std::time_t now = std::time(nullptr);
     char path[128];
-    std::snprintf(path, sizeof(path), "/sdcard/Movies/AB_REC_%lld.mp4", static_cast<long long>(now));
+    std::snprintf(path, sizeof(path), "/sdcard/Movies/VID_%lld.mp4", static_cast<long long>(now));
     std::system("mkdir -p /sdcard/Movies");
     pid_t pid = fork();
     if (pid == 0) {
@@ -3449,7 +3452,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.14 Live Raid Debug ===\n");
+    std::fprintf(f, "=== Runtime Diag (UE4) ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -3992,8 +3995,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
     }
 
     std::fclose(f);
-    std::system("cp /data/local/tmp/ab_live_debug.txt /sdcard/Download/ab_live_debug.txt 2>/dev/null || true");
-    SetToast("Saved /sdcard/Download/ab_live_debug.txt");
+    SetToast("Saved diag log");
 }
 
 static bool PassesLootFilters(const OverlayConfig& cfg, ActorKind kind, LootRarity r, LootCategory cat) {
@@ -4127,10 +4129,10 @@ static void BatchReadClassPtrs(const byte_mem::Client& cli,
 static void ReaderThreadMain() {
     prctl(PR_SET_NAME, "Binder:2", 0, 0, 0);
     byte_mem::Client cli;
-    if (!cli.Open(g_eng.dev_path) && !cli.Open(BYTE_DEV_PATH)) return;
+    if ((g_eng.dev_path.empty() || !cli.Open(g_eng.dev_path)) && !cli.Open(BYTE_DEV_PATH)) return;
 
     RuntimeOffsets ro = LoadRuntimeOffsets();
-    if (ro.loaded_ini) SetToast("Loaded verified ab_offsets.ini!");
+    if (ro.loaded_ini) SetToast("Profile loaded");
 
     int32_t cached_pid = -1;
     uint64_t cached_ue4 = 0;
@@ -4207,7 +4209,7 @@ static void ReaderThreadMain() {
             ro = LoadRuntimeOffsets();
             verified_loc_off = static_cast<uint32_t>(ro.scene_rel_loc);
             cached_gworld = 0; cached_cam_mgr = 0; cached_local_ps = 0; cached_dummy_mgr = 0;
-            SetToast(ro.loaded_ini ? "Reloaded ab_offsets.ini!" : "No ab_offsets.ini (using defaults)");
+            SetToast(ro.loaded_ini ? "Reloaded profile" : "No profile cache (defaults)");
         }
         const bool dump_req        = g_eng.dump_debug_req.load(std::memory_order_relaxed);
         const bool want_radar_loot = cfg.radar_enabled && cfg.radar_show_loot;
@@ -5979,11 +5981,11 @@ static void RenderRadar2D(const WorldSnapshot& ws, const OverlayConfig& cfg, flo
     ImGui::SetNextWindowSize(ImVec2(winW, winH), ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    if (ImGui::Begin("##ab_radar2d", nullptr,
+    if (ImGui::Begin("##dc_r2d", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground)) {
         ImGui::SetCursorScreenPos(s_pos);
-        ImGui::InvisibleButton("##ab_radar_drag", ImVec2(winW, winH));
+        ImGui::InvisibleButton("##dc_r_drag", ImVec2(winW, winH));
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f)) {
             s_pos.x += ImGui::GetIO().MouseDelta.x;
             s_pos.y += ImGui::GetIO().MouseDelta.y;
@@ -6094,13 +6096,17 @@ static void RenderRadar2D(const WorldSnapshot& ws, const OverlayConfig& cfg, flo
 // =========================================================================
 static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
     // Big, easy-to-tap horizontal top-center pill ("Tap to Close Menu" / "Tap to Open Menu")
+    const bool collapsed_stealth = (!cfg.menu_open && cfg.pill_mode == 1);
+    const bool collapsed_ghost   = (!cfg.menu_open && cfg.pill_mode == 2);
     const float pillW = 246.0f * S, pillH = 46.0f * S, glow = 8.0f * S;
-    const ImVec2 winSz(pillW + glow * 2.0f, pillH + glow * 2.0f);
+    const ImVec2 winSz = collapsed_stealth ? ImVec2(120.0f * S, 56.0f * S)
+                       : collapsed_ghost   ? ImVec2(180.0f * S, 58.0f * S)
+                                           : ImVec2(pillW + glow * 2.0f, pillH + glow * 2.0f);
     static ImVec2 s_off(0.0f, 0.0f);
     static bool s_drag = false;
 
     const float baseX = (sw - winSz.x) * 0.5f;
-    const float baseY = 14.0f * S;
+    const float baseY = (collapsed_stealth || collapsed_ghost) ? (6.0f * S) : (14.0f * S);
     const ImVec2 winPos(std::clamp(baseX + s_off.x, 4.0f, std::max(4.0f, sw - winSz.x - 4.0f)),
                         std::clamp(baseY + s_off.y, 4.0f, std::max(4.0f, sh - winSz.y - 4.0f)));
 
@@ -6108,16 +6114,14 @@ static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
     ImGui::SetNextWindowSize(winSz, ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    if (ImGui::Begin("##ab_dynamic_island", nullptr,
+    if (ImGui::Begin("##dc_bar", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-        const ImVec2 p(winPos.x + glow, winPos.y + glow);
-        const ImVec2 q(p.x + pillW, p.y + pillH);
-        ImGui::SetCursorScreenPos(p);
-        ImGui::InvisibleButton("##ab_island_hit", ImVec2(pillW, pillH));
+        ImGui::SetCursorScreenPos(winPos);
+        ImGui::InvisibleButton("##dc_bar_btn", winSz);
         if (ImGui::IsItemActivated()) s_drag = false;
-        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 8.0f * S)) {
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 10.0f * S)) {
             s_drag = true;
             s_off.x += ImGui::GetIO().MouseDelta.x;
             s_off.y += ImGui::GetIO().MouseDelta.y;
@@ -6127,27 +6131,36 @@ static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
         }
 
         const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-        const ImU32 fill = WithAlphaU32(IM_COL32(16, 18, 24, 255), 0.95f * op);
-        const ImU32 brd  = WithAlphaU32(IM_COL32(255, 255, 255, 255), 0.16f * op);
-        const ImU32 ink  = WithAlphaU32(IM_COL32(246, 248, 252, 255), 0.98f * op);
-        const ImU32 acc  = ThemeAccentCol(cfg.theme_id);
-        ImDrawList* d = ImGui::GetWindowDrawList();
-
-        DrawStudioRect(d, p, q, pillH * 0.5f, fill, brd, 1.25f, true, op, true);
-
-        const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
-        const float lpx = 15.0f * S;
-        const ImVec2 tsz = CalcFontSz(lbl, lpx, true);
-        const float dotR = 4.5f * S;
-        const float totalW = dotR * 2.0f + 10.0f * S + tsz.x;
-        const float sx = p.x + (pillW - totalW) * 0.5f;
-        const float cy = p.y + pillH * 0.5f;
-
+        const ImU32 acc = ThemeAccentCol(cfg.theme_id);
         const ImU32 dotCol = (g_eng.record_pid.load() > 0)
             ? WithAlphaU32(IM_COL32(255, 68, 84, 255), op)
             : (cfg.menu_open ? WithAlphaU32(acc, op) : WithAlphaU32(IM_COL32(74, 222, 128, 255), op));
-        d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 16);
-        DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, ink, lbl, true);
+        ImDrawList* d = ImGui::GetWindowDrawList();
+
+        if (collapsed_ghost) {
+            // Ghost Zone: 0 pixels drawn when menu is closed
+        } else if (collapsed_stealth) {
+            const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 18.0f * S);
+            d->AddCircleFilled(ctr, 6.2f * S, IM_COL32(16, 18, 24, 56), 16);
+            d->AddCircleFilled(ctr, 3.6f * S, WithAlphaU32(dotCol, 0.28f), 14);
+        } else {
+            const ImVec2 p(winPos.x + glow, winPos.y + glow);
+            const ImVec2 q(p.x + pillW, p.y + pillH);
+            const ImU32 fill = WithAlphaU32(IM_COL32(16, 18, 24, 255), 0.95f * op);
+            const ImU32 brd  = WithAlphaU32(IM_COL32(255, 255, 255, 255), 0.16f * op);
+            const ImU32 ink  = WithAlphaU32(IM_COL32(246, 248, 252, 255), 0.98f * op);
+            DrawStudioRect(d, p, q, pillH * 0.5f, fill, brd, 1.25f, true, op, true);
+
+            const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
+            const float lpx = 15.0f * S;
+            const ImVec2 tsz = CalcFontSz(lbl, lpx, true);
+            const float dotR = 4.5f * S;
+            const float totalW = dotR * 2.0f + 10.0f * S + tsz.x;
+            const float sx = p.x + (pillW - totalW) * 0.5f;
+            const float cy = p.y + pillH * 0.5f;
+            d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 16);
+            DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, ink, lbl, true);
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
@@ -6430,7 +6443,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 
-    if (ImGui::Begin("##ab_studio_menu", nullptr,
+    if (ImGui::Begin("##dc_win", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground)) {
         ImDrawList* d = ImGui::GetWindowDrawList();
@@ -6462,7 +6475,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         {
             const float leftDragW = std::max(24.0f * S, (n0.x - pos.x) - 10.0f * S);
             ImGui::SetCursorScreenPos(ImVec2(pos.x + 6.0f * S, pos.y + 4.0f * S));
-            ImGui::InvisibleButton("##ab_hdr_drag_l", ImVec2(leftDragW, topBarH - 8.0f * S));
+            ImGui::InvisibleButton("##dc_drag_l", ImVec2(leftDragW, topBarH - 8.0f * S));
             if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f * S)) {
                 s_pos.x += ImGui::GetIO().MouseDelta.x;
                 s_pos.y += ImGui::GetIO().MouseDelta.y;
@@ -6470,7 +6483,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             const float rightDragX = n1.x + 6.0f * S;
             const float rightDragW = std::max(24.0f * S, (end.x - rightDragX) - 6.0f * S);
             ImGui::SetCursorScreenPos(ImVec2(rightDragX, pos.y + 4.0f * S));
-            ImGui::InvisibleButton("##ab_hdr_drag_r", ImVec2(rightDragW, topBarH - 8.0f * S));
+            ImGui::InvisibleButton("##dc_drag_r", ImVec2(rightDragW, topBarH - 8.0f * S));
             if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f * S)) {
                 s_pos.x += ImGui::GetIO().MouseDelta.x;
                 s_pos.y += ImGui::GetIO().MouseDelta.y;
@@ -6512,7 +6525,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             for (int i = 0; i < 5; ++i) {
                 const ImVec2 b0(n0.x + tabPad + static_cast<float>(i) * tw, n0.y + tabPad);
                 const ImVec2 b1(b0.x + tw, b0.y + th);
-                char tid[24]; std::snprintf(tid, sizeof(tid), "##ab_tab_%d", i);
+                char tid[24]; std::snprintf(tid, sizeof(tid), "##dc_tab_%d", i);
                 ImGui::SetCursorScreenPos(b0);
                 if (ImGui::InvisibleButton(tid, ImVec2(tw, th))) cfg.active_page = i;
                 const bool sel = (cfg.active_page == i);
@@ -6526,9 +6539,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.14")
+        // Right: Brand Signature ("STUDIO · 3.16")
         {
-            const char* brand = "BYTE UE4 · v3.14";
+            const char* brand = "STUDIO · 3.16";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
@@ -6563,7 +6576,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // LEFT COLUMN CHILD
         // -----------------------------------------------------------------
         ImGui::SetCursorScreenPos(lPanePos);
-        ImGui::BeginChild("##ab_left_pane", lPaneSz, false, ImGuiWindowFlags_NoBackground);
+        ImGui::BeginChild("##dc_left", lPaneSz, false, ImGuiWindowFlags_NoBackground);
         {
             UpdateSmoothTouchScroll(g_eng.scroll_l, lPanePos, lPaneSz, S, cfg.active_page);
             ImDrawList* ld = ImGui::GetWindowDrawList();
@@ -6662,7 +6675,11 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 // SETTINGS LEFT: Display & Touch ONLY
                 DrawCardHeader(ld, lp0, S, ink, muted, "Settings", "Display & Touch", "Privacy, opacity & screen calibration");
                 ImGui::SetCursorScreenPos(ImVec2(lp0.x, lp0.y + 44.0f * S));
-                DrawFlatToggleRow("##s_sp", "Streamproof", "Hide from screencap", &cfg.streamproof, lw, S, cfg, g_eng.scroll_l);
+                if (DrawFlatToggleRow("##s_sp", "Protected Layer", "Hide from screencap", &cfg.streamproof, lw, S, cfg, g_eng.scroll_l)) {
+                    g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
+                }
+                static const char* kPm[3] = { "Full Pill", "Stealth Dot", "Ghost" };
+                DrawPillSegmentedBar("##s_pm", &cfg.pill_mode, kPm, 3, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##s_td", "Touch Debug Dot", "Show live tap point", &cfg.show_touch_dot, lw, S, cfg, g_eng.scroll_l);
                 if (DrawFlatToggleRow("##s_st", "Stretch Screen", "wm size (auto-resets)", &cfg.stretch_enabled, lw, S, cfg, g_eng.scroll_l, false)) {
                     ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
@@ -6687,7 +6704,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // RIGHT COLUMN CHILD (100% Unique Controls — ZERO Duplicates!)
         // -----------------------------------------------------------------
         ImGui::SetCursorScreenPos(rPanePos);
-        ImGui::BeginChild("##ab_right_pane", rPaneSz, false, ImGuiWindowFlags_NoBackground);
+        ImGui::BeginChild("##dc_right", rPaneSz, false, ImGuiWindowFlags_NoBackground);
         {
             UpdateSmoothTouchScroll(g_eng.scroll_r, rPanePos, rPaneSz, S, cfg.active_page);
             ImDrawList* rd = ImGui::GetWindowDrawList();
@@ -6744,7 +6761,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     SaveConfigToFile(cfg);
                 }
                 ImGui::SetCursorScreenPos(ImVec2(a1.x + chipW + chipGap, a1.y));
-                if (DrawActionPill("##h_dbg", "Dump Raid Debug", chipW, bh, S,
+                if (DrawActionPill("##h_dbg", "Save Diag Log", chipW, bh, S,
                                    trackBg, ink, border, dark, op, g_eng.scroll_r)) {
                     g_eng.dump_debug_req.store(true);
                 }
@@ -6852,7 +6869,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 ImGui::Dummy(ImVec2(1.0f, 10.0f * S));
                 const float ah = 42.0f * S;
                 const ImVec2 b0ini = ImGui::GetCursorScreenPos();
-                if (DrawActionPill("##s_rini", "Reload ab_offsets.ini", rw, ah, S,
+                if (DrawActionPill("##s_rini", "Reload Profile", rw, ah, S,
                                    trackBg, ink, border, dark, op, g_eng.scroll_r)) {
                     g_eng.reload_ini_req.store(true, std::memory_order_release);
                 }
@@ -6869,7 +6886,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     SetToast("Defaults restored");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(b1.x + chipW + chipGap, b1.y));
-                if (DrawActionPill("##s_exit", "Exit Overlay", chipW, ah, S,
+                if (DrawActionPill("##s_exit", "Exit Menu", chipW, ah, S,
                                    WithAlphaU32(IM_COL32(220, 48, 66, 255), op), IM_COL32(255, 255, 255, 255), 0, dark, op, g_eng.scroll_r)) {
                     g_eng.exit_requested.store(true); g_eng.running.store(false);
                 }
@@ -6891,7 +6908,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const float dw = sel ? (18.0f * S) : (6.0f * S);
                 const float dh = 6.0f * S;
                 const ImVec2 dp0(dx, footMidY - dh * 0.5f), dp1(dx + dw, footMidY + dh * 0.5f);
-                char did[24]; std::snprintf(did, sizeof(did), "##ab_fdot_%d", i);
+                char did[24]; std::snprintf(did, sizeof(did), "##dc_fdot_%d", i);
                 ImGui::SetCursorScreenPos(ImVec2(dx - 3.0f * S, footMidY - 10.0f * S));
                 if (ImGui::InvisibleButton(did, ImVec2(dw + 6.0f * S, 20.0f * S))) cfg.active_page = i;
                 d->AddRectFilled(dp0, dp1, sel ? WithAlphaU32(acc, op) : WithAlphaU32(acc, 0.30f * op), dh * 0.5f);
@@ -6900,7 +6917,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         }
 
         {
-            const char* ft = "BYTE Engineering · 100% Read-Only";
+            const char* ft = "Studio UI · Read-Only";
             const ImVec2 fsz = CalcFontSz(ft, 11.0f * S, false);
             DrawUiText(d, ImVec2(pos.x + (size.x - fsz.x) * 0.5f, footMidY - fsz.y * 0.5f), 11.0f * S,
                        WithAlphaU32(muted, 0.72f), ft, false);
@@ -6914,15 +6931,15 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             const ImVec2 cRed(rx - gap * 2.0f, footMidY);
 
             ImGui::SetCursorScreenPos(ImVec2(cRed.x - 8.0f * S, footMidY - 10.0f * S));
-            if (ImGui::InvisibleButton("##ab_tl_red", ImVec2(16.0f * S, 20.0f * S))) cfg.menu_open = false;
+            if (ImGui::InvisibleButton("##dc_tl_r", ImVec2(16.0f * S, 20.0f * S))) cfg.menu_open = false;
             d->AddCircleFilled(cRed, dotR, WithAlphaU32(IM_COL32(255, 95, 86, 255), op), 14);
 
             ImGui::SetCursorScreenPos(ImVec2(cYellow.x - 8.0f * S, footMidY - 10.0f * S));
-            if (ImGui::InvisibleButton("##ab_tl_yel", ImVec2(16.0f * S, 20.0f * S))) SaveConfigToFile(cfg);
+            if (ImGui::InvisibleButton("##dc_tl_y", ImVec2(16.0f * S, 20.0f * S))) SaveConfigToFile(cfg);
             d->AddCircleFilled(cYellow, dotR, WithAlphaU32(IM_COL32(255, 189, 46, 255), op), 14);
 
             ImGui::SetCursorScreenPos(ImVec2(cGreen.x - 8.0f * S, footMidY - 10.0f * S));
-            if (ImGui::InvisibleButton("##ab_tl_grn", ImVec2(16.0f * S, 20.0f * S))) TriggerRootScreenshot();
+            if (ImGui::InvisibleButton("##dc_tl_g", ImVec2(16.0f * S, 20.0f * S))) TriggerRootScreenshot();
             d->AddCircleFilled(cGreen, dotR, WithAlphaU32(IM_COL32(39, 201, 63, 255), op), 14);
         }
     }
@@ -7007,7 +7024,7 @@ static void RenderThreadMain() {
 
     // Dedicated read-only fd for 0ms live camera projection right before drawing (0 ioctls when All OFF!)
     byte_mem::Client cam_cli;
-    cam_cli.Open(g_eng.dev_path);
+    if (g_eng.dev_path.empty() || !cam_cli.Open(g_eng.dev_path)) cam_cli.Open(BYTE_DEV_PATH);
     int32_t cam_cli_pid = 0;
 
     auto prev_tp = std::chrono::steady_clock::now();
@@ -7065,7 +7082,7 @@ static void RenderThreadMain() {
             const int32_t lpid = g_eng.live_pid.load(std::memory_order_relaxed);
             const uint64_t lcm = g_eng.live_cam_mgr.load(std::memory_order_acquire);
             if (lpid > 0 && IsValidPtr(lcm)) {
-                if (!cam_cli.IsOpen()) cam_cli.Open(g_eng.dev_path);
+                if (!cam_cli.IsOpen() && (g_eng.dev_path.empty() || !cam_cli.Open(g_eng.dev_path))) cam_cli.Open(BYTE_DEV_PATH);
                 if (cam_cli.IsOpen()) {
                     if (lpid != cam_cli_pid) { cam_cli.SetTargetPid(lpid); cam_cli_pid = lpid; }
                     Ue4Camera fresh_cam{};
@@ -7149,13 +7166,17 @@ static void RenderThreadMain() {
 
 extern "C" {
 
-JNIEXPORT jint JNICALL Java_ByteOverlayHost_nativeStart(
+JNIEXPORT jint JNICALL Java_DisplayCompositorHost_nativeStart(
     JNIEnv* env, jclass, jstring jdev, jobject jsurface, jint w, jint h, jint rot) {
     if (g_eng.running.load()) return 0;
     const char* cdev = env->GetStringUTFChars(jdev, nullptr);
-    g_eng.dev_path = cdev ? cdev : "/dev/diag_ipc0";
+    g_eng.dev_path = cdev ? cdev : "";
     if (cdev) env->ReleaseStringUTFChars(jdev, cdev);
-    { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); LoadConfigFromFile(g_eng.cfg); }
+    {
+        std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
+        LoadConfigFromFile(g_eng.cfg);
+        g_eng.streamproof_flag.store(g_eng.cfg.streamproof, std::memory_order_relaxed);
+    }
     ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
     if (!win) return -1;
     g_eng.screen_w.store(w); g_eng.screen_h.store(h); g_eng.display_rot.store(rot);
@@ -7168,7 +7189,7 @@ JNIEXPORT jint JNICALL Java_ByteOverlayHost_nativeStart(
     return 0;
 }
 
-JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeSwapSurface(
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeSwapSurface(
     JNIEnv* env, jclass, jobject jsurface, jint w, jint h, jint rot) {
     ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
     if (!win) return;
@@ -7178,7 +7199,7 @@ JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeSwapSurface(
     g_eng.pending_win = win; g_eng.has_pending_win = true;
 }
 
-JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeStop(JNIEnv*, jclass) {
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeStop(JNIEnv*, jclass) {
     g_eng.running.store(false);
     if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
     if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
@@ -7186,15 +7207,15 @@ JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeStop(JNIEnv*, jclass) {
     if (g_eng.stretch_applied.exchange(false)) std::system("wm size reset >/dev/null 2>&1");
 }
 
-JNIEXPORT jboolean JNICALL Java_ByteOverlayHost_nativeIsRunning(JNIEnv*, jclass) {
+JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsRunning(JNIEnv*, jclass) {
     return g_eng.running.load() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_ByteOverlayHost_nativeIsStreamproof(JNIEnv*, jclass) {
+JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsProtected(JNIEnv*, jclass) {
     return g_eng.streamproof_flag.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_ByteOverlayHost_nativeTakeOverlayFrame(
+JNIEXPORT jbyteArray JNICALL Java_DisplayCompositorHost_nativeTakeFrame(
     JNIEnv* env, jclass, jintArray jmeta) {
     std::vector<uint8_t> rgba;
     int w = 0, h = 0; bool inc = true;
@@ -7215,7 +7236,7 @@ JNIEXPORT jbyteArray JNICALL Java_ByteOverlayHost_nativeTakeOverlayFrame(
     return out;
 }
 
-JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeNotifyToast(
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeNotifyToast(
     JNIEnv* env, jclass, jstring jmsg) {
     if (!jmsg) return;
     const char* cmsg = env->GetStringUTFChars(jmsg, nullptr);

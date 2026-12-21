@@ -1,4 +1,4 @@
-// BYTE Engineering — Reusable C++17 Client Wrapper for byte_mem.ko (v3.3 + COW Text-Patch)
+// BYTE Engineering — Reusable C++17 Client Wrapper for byte_mem.ko (v4.1 deviceless + COW Text-Patch)
 // Shared by byte_client (CLI verifier) and Stage 2 external overlay daemon.
 #pragma once
 
@@ -12,7 +12,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
@@ -74,9 +76,33 @@ public:
         return *this;
     }
 
+    /*
+     * Layer 3 (BYTE-KCLOAK-v4.1) deviceless handshake:
+     *   1. Open a throwaway UDP socket.
+     *   2. Put BYTE_SOCKOPT_MAGIC into the 8-byte user buffer, len=8.
+     *   3. getsockopt(s, SOL_IP, BYTE_SOCKOPT_OPT, buf, &len).
+     *      Kernel side runs in sleepable process context (do_ip_getsockopt
+     *      calls release_sock before nf_getsockopt), allocates an anon-inode
+     *      file backed by byte_dev_fops, writes its fd number into buf[0..3],
+     *      and sets len=4.
+     *   4. Read fd from buf[0..3], close the socket.
+     *   5. Use the fd for every BYTE_IOC_* call — same handlers as v3.3, so
+     *      nothing else in Client changes.
+     *
+     * Falls back to open(dev_path, O_RDWR) if the handshake fails (e.g. a
+     * pre-reboot v3.3 kernel is still loaded and only exports /dev/...).
+     */
     bool Open(const std::string& dev_path = BYTE_DEV_PATH) {
         Close();
-        int fd = ::open(dev_path.c_str(), O_RDWR);
+
+        int fd = TrySockoptHandshake();
+        if (fd >= 0) {
+            fd_ = fd;
+            dev_path_ = "anon_inode:[sync_file]";
+            return true;
+        }
+
+        fd = ::open(dev_path.c_str(), O_RDWR);
         if (fd < 0) return false;
         fd_ = fd;
         dev_path_ = dev_path;
@@ -564,6 +590,38 @@ public:
     }
 
 private:
+    /*
+     * nf_sockopt handshake:
+     *   s = socket(AF_INET, SOCK_DGRAM, 0)
+     *   buf[0..7] = BYTE_SOCKOPT_MAGIC (little-endian)
+     *   len = 8
+     *   getsockopt(s, SOL_IP, BYTE_SOCKOPT_OPT, buf, &len)
+     *   kernel: reads 8-byte magic, verifies, anon_inode_getfd("[sync_file]"),
+     *           writes 4-byte fd into buf[0..3], sets len = 4
+     *   fd = *(int*)buf
+     *   close(s)
+     *
+     * Returns fd >= 0 on success, -1 on any failure so Open() can fall back.
+     */
+    static int TrySockoptHandshake() {
+        int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) return -1;
+
+        uint64_t magic = static_cast<uint64_t>(BYTE_SOCKOPT_MAGIC);
+        unsigned char buf[sizeof(uint64_t)] = {};
+        std::memcpy(buf, &magic, sizeof(magic));
+        socklen_t len = static_cast<socklen_t>(sizeof(buf));
+
+        const int rc = ::getsockopt(s, SOL_IP, BYTE_SOCKOPT_OPT, buf, &len);
+        ::close(s);
+        if (rc != 0) return -1;
+        if (len != static_cast<socklen_t>(sizeof(int))) return -1;
+
+        int fd = -1;
+        std::memcpy(&fd, buf, sizeof(fd));
+        return fd >= 0 ? fd : -1;
+    }
+
     int         fd_         = -1;
     int32_t     target_pid_ = -1;
     std::string dev_path_;

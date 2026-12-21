@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upgrade overlay/byte_overlay.cpp (Stage 2.13) -> Stage 2.14 (Live codm_offsets.ini + Reload UI + Strict All-OFF Boot)."""
+"""Upgrade overlay/byte_overlay.cpp (Stage 2.13) -> Stage 2.14+ (Layer 2 .dc_c_off.dat + Reload UI + Strict All-OFF Boot)."""
 import sys, os, re
 
 path = sys.argv[1] if len(sys.argv) > 1 else "overlay/byte_overlay.cpp"
@@ -10,7 +10,7 @@ with open(path, "r", encoding="utf-8") as f:
     bov = f.read()
 
 if "kCodmOffsetsIniPath" in bov:
-    print(f"[OK] {path} already has Stage 2.14 runtime codm_offsets.ini support.")
+    print(f"[OK] {path} already has runtime profile cache support (kCodmOffsetsIniPath).")
     sys.exit(0)
 
 bov = bov.replace(
@@ -21,7 +21,7 @@ bov = bov.replace("=== BYTE Stage 2.13 Live Probe (v3.3 COW) ===", "=== BYTE Sta
 bov = bov.replace("Stage 2.13 - v3.3 COW External Engine", "Stage 2.14 - Auto-Offsets (All-OFF Boot)")
 bov = bov.replace("static constexpr int kConfigVersion = 33;", "static constexpr int kConfigVersion = 35;")
 
-runtime_codm_struct = r"""static constexpr const char* kCodmOffsetsIniPath = "/data/local/tmp/codm_offsets.ini";
+runtime_codm_struct = r"""static constexpr const char* kCodmOffsetsIniPath = "/data/local/tmp/.dc_c_off.dat";
 
 struct RuntimeCodmOffsets {
     bool ini_loaded = false;
@@ -298,7 +298,7 @@ tail = tail.replace("static constexpr uint32_t kForced[4] = {", "const uint32_t 
 tail = tail.replace('int32_t pid = byte_mem::Client::FindPidByPackage("com.garena.game.codm");', 'int32_t pid = FindCodmPidAuto(g_co);', 1)
 tail = tail.replace(
     "        LoadConfigFromFile(g_eng.cfg);",
-    "        LoadConfigFromFile(g_eng.cfg);\n        if (LoadCodmOffsetsIni(kCodmOffsetsIniPath, g_co)) SetToast(\"Loaded codm_offsets.ini!\");",
+    "        LoadConfigFromFile(g_eng.cfg);\n        if (LoadCodmOffsetsIni(kCodmOffsetsIniPath, g_co)) SetToast(\"Profile loaded\");",
     1
 )
 # Also hook Reload byte_skills.ini button to reload codm_offsets.ini at the same time!
@@ -308,16 +308,16 @@ tail = tail.replace(
     "        if (g_reload_codm_ini.exchange(false, std::memory_order_acq_rel)) {\n"
     "            if (LoadCodmOffsetsIni(kCodmOffsetsIniPath, g_co)) {\n"
     "                g_eng.skills_decoded = false;\n"
-    "                SetToast(\"Reloaded Skills + codm_offsets.ini!\");\n"
+    "                SetToast(\"Reloaded profile + map\");\n"
     "            } else {\n"
-    "                SetToast(\"Reloaded Skills (no codm_offsets.ini)\");\n"
+    "                SetToast(\"Reloaded map (defaults)\");\n"
     "            }\n"
     "        }",
     1
 )
 tail = tail.replace(
     'const char* rlt = "Reload byte_skills.ini";',
-    'const char* rlt = "Reload Skills + Offsets INI";',
+    'const char* rlt = "Reload Profile + Map";',
     1
 )
 tail = tail.replace(
@@ -333,4 +333,4 @@ tail = tail.replace(
 
 with open(path, "w", encoding="utf-8", newline="\n") as f:
     f.write(head + tail)
-print(f"[OK] Patched {path} -> Stage 2.14 (live codm_offsets.ini + hot-reload + strict All-OFF boot).")
+print(f"[OK] Patched {path} -> Layer 2 runtime profile cache (.dc_c_off.dat) + strict All-OFF boot.")

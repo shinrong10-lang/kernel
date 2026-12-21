@@ -13,7 +13,7 @@
 #define BYTE_DEFAULT_DEV_NAME "byte_kmem"
 #define BYTE_DEV_NAME         BYTE_DEFAULT_DEV_NAME
 #define BYTE_DEV_PATH         "/dev/" BYTE_DEFAULT_DEV_NAME
-#define BYTE_API_VERSION      0x00030003U
+#define BYTE_API_VERSION      0x00040001U
 #define BYTE_AUTH_MAGIC       0x4259544536314B4DULL /* "BYTE61KM" */
 
 #define BYTE_MAX_RW_SIZE      (1024U * 1024U)       /* 1 MiB per call */
@@ -21,12 +21,34 @@
 #define BYTE_MAX_CHAIN_DEPTH  8U
 #define BYTE_MAX_MOD_NAME     128U
 
+/*
+ * Layer 3 (BYTE-KCLOAK-v4.1): deviceless handshake via nf_register_sockopt.
+ *
+ *   user:
+ *     s = socket(AF_INET, SOCK_DGRAM, 0)
+ *     buf[0..7] = BYTE_SOCKOPT_MAGIC (little-endian u64)
+ *     len = 8
+ *     getsockopt(s, SOL_IP, BYTE_SOCKOPT_OPT, buf, &len)
+ *     kernel writes fd into buf[0..3], sets len = 4
+ *     close(s)
+ *
+ *   The returned fd is backed by byte_dev_fops and accepts the same
+ *   BYTE_IOC_* ioctls as the old /dev node, unchanged.
+ *
+ *   Value 0x4711 (18193) is well above the standard IP_* / IPT_* / IP_VS_*
+ *   getsockopt option space on Linux 6.1, so it cannot collide with the
+ *   network stack.
+ */
+#define BYTE_SOCKOPT_OPT      0x4711
+#define BYTE_SOCKOPT_MAGIC    0x42595445CAFEBABEULL
+
 /* Capability / runtime feature flags reported in byte_info_req.flags */
 #define BYTE_FLAG_PAGE_PIN    (1U << 0) /* Safe get_page_unless_zero() pinning active */
 #define BYTE_FLAG_SILENT_LOG  (1U << 1) /* dmesg output stripped at build time */
 #define BYTE_FLAG_HIDDEN_MOD  (1U << 2) /* Module unlinked from lsmod / sysfs */
 #define BYTE_FLAG_TBI_STRIP   (1U << 3) /* ARM64 TBI top-byte tag stripping (Android Scudo/MTE) */
 #define BYTE_FLAG_TEXT_PATCH  (1U << 4) /* Safe COW (GUP FOLL_FORCE) + ARM64 I-cache sync active */
+#define BYTE_FLAG_DEVICELESS  (1U << 5) /* v4.1+ nf_sockopt handshake active (no /dev node) */
 
 /* Per-request flags for byte_rw_req.flags */
 #define BYTE_RW_FLAG_TEXT_PATCH (1U << 0) /* Fault-in / COW private copy + flush ARM64 I-cache */

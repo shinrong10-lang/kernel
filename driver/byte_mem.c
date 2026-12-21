@@ -1,31 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v3.3
+ * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v4.1.1
+ *
+ * Layer 3 (BYTE-KCLOAK-v4.1.1): deviceless handshake via nf_register_sockopt().
+ *   - No miscdevice registered: no /dev/* node, no /proc/misc row, no
+ *     /sys/class/misc/<name>/ directory, no dev_name module parameter,
+ *     no MODULE_AUTHOR / MODULE_DESCRIPTION in .modinfo.
+ *   - No kprobe / BRK trap on every prctl() call on the device.
+ *   - Handshake: user opens a throwaway UDP socket, calls one getsockopt()
+ *     with level=SOL_IP and optname=BYTE_SOCKOPT_OPT, passes a buffer
+ *     containing BYTE_SOCKOPT_MAGIC as input. Kernel runs in sleepable
+ *     process context, so anon_inode_getfd() is legal. Reply is a 4-byte fd
+ *     backed by byte_dev_fops, callable with the existing BYTE_IOC_* ioctls
+ *     unchanged. Client closes the socket immediately.
+ *   - anon-inode name is "[sync_file]" so /proc/<pid>/fd does not leak
+ *     "byte_kmem" or any module-related string.
+ *   - Root-only: uid 0 required at handshake AND on every ioctl.
  *
  * Safety & Compatibility Design:
- *   - Uses ONLY exported GKI android14-6.1 KMI symbols (zero kallsyms hacks).
- *   - 100% Clang kCFI (CONFIG_CFI_CLANG=y) compliant standard miscdevice.
- *   - Safe page-table walking via find_vma() (Linux 6.1 Maple Tree compatible).
+ *   - Uses ONLY exported GKI android14-6.1 KMI symbols.
+ *   - 100% Clang kCFI (CONFIG_CFI_CLANG=y) compliant.
  *   - ARM64 4-level page-table walk with pfn_valid(), TASK_SIZE bounds, and
- *     ARM64 TBI (Top-Byte Ignore) untagging for Android Scudo/MTE heap pointers.
- *   - Safe page pinning via get_page_unless_zero() / put_page() on both R/W and
- *     pointer-chain walks, plus strict 8-byte alignment & overflow checks.
+ *     ARM64 TBI (Top-Byte Ignore) untagging for Android Scudo/MTE pointers.
+ *   - Safe page pinning via get_page_unless_zero() / put_page() on both R/W
+ *     and pointer-chain walks, plus strict 8-byte alignment & overflow checks.
  *   - Never calls copy_to_user / copy_from_user while holding mmap_lock.
- *   - Single reusable scratch buffer across batch ioctls (zero per-op slab churn).
- *   - Root-only access (uid 0 + mode 0600 + 64-bit magic check).
+ *   - Single reusable scratch buffer across batch ioctls.
  */
 
 #include <linux/cred.h>
 #include <linux/dcache.h>
+#include <linux/fcntl.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
-#include <linux/miscdevice.h>
+#include <linux/anon_inodes.h>
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/module.h>
-#include <linux/moduleparam.h>
+#include <linux/netfilter.h>
 #include <linux/pagemap.h>
 #include <linux/pgtable.h>
 #include <linux/pid.h>
@@ -42,14 +56,6 @@
 #include "../include/byte_mem_uapi.h"
 
 #define BYTE_TAG "byte_mem: "
-
-/*
- * Module parameter exposed as `dev_name=...` via module_param_named() so the
- * backing C identifier `byte_dev_name` never collides with dev_name() in <linux/device.h>.
- */
-static char *byte_dev_name = BYTE_DEFAULT_DEV_NAME;
-module_param_named(dev_name, byte_dev_name, charp, 0444);
-MODULE_PARM_DESC(dev_name, "Name of the miscdevice node in /dev (default: byte_kmem)");
 
 #ifdef BYTE_SILENT_LOG
 #define byte_pr_info(fmt, ...) do { } while (0)
@@ -399,7 +405,6 @@ static int byte_walk_chain_locked(struct mm_struct *mm, u64 base_addr,
             void *kaddr;
             u64 next_ptr = 0;
 
-            /* Reject unaligned / cross-page 64-bit pointer slots cleanly */
             if ((curr & 7ULL) != 0ULL)
                 return -EFAULT;
             page_off = (unsigned long)(curr & ~PAGE_MASK);
@@ -484,16 +489,11 @@ static int byte_find_module_base(struct byte_mod_req *req)
     return 0;
 }
 
-static int byte_dev_open(struct inode *inode, struct file *filp)
-{
-    if (!byte_is_root_caller())
-        return -EPERM;
-    return 0;
-}
-
 static long byte_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     void __user *uarg = (void __user *)arg;
+
+    (void)filp;
 
     if (!byte_is_root_caller())
         return -EPERM;
@@ -512,7 +512,8 @@ static long byte_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
         req.kcfi_enabled = 0;
 #endif
         req.page_size    = (u32)PAGE_SIZE;
-        req.flags        = BYTE_FLAG_PAGE_PIN | BYTE_FLAG_TBI_STRIP | BYTE_FLAG_TEXT_PATCH;
+        req.flags        = BYTE_FLAG_PAGE_PIN | BYTE_FLAG_TBI_STRIP
+                         | BYTE_FLAG_TEXT_PATCH | BYTE_FLAG_DEVICELESS;
 #ifdef BYTE_SILENT_LOG
         req.flags       |= BYTE_FLAG_SILENT_LOG;
 #endif
@@ -745,32 +746,116 @@ static long byte_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
     }
 }
 
+/*
+ * NOTE: .open is intentionally not set. anon_inode_getfd() publishes the file
+ * via fd_install() and never calls fops->open. Root is enforced at handshake
+ * time (byte_sockopt_get) and re-checked on every ioctl (byte_dev_ioctl).
+ *
+ * fops->owner = THIS_MODULE: anon_inode_getfile() calls try_module_get() on it,
+ * so the module cannot be unloaded while any fd is open.
+ */
 static const struct file_operations byte_dev_fops = {
     .owner          = THIS_MODULE,
-    .open           = byte_dev_open,
     .unlocked_ioctl = byte_dev_ioctl,
 #ifdef CONFIG_COMPAT
     .compat_ioctl   = byte_dev_ioctl,
 #endif
 };
 
-static struct miscdevice byte_misc_dev = {
-    .minor = MISC_DYNAMIC_MINOR,
-    .fops  = &byte_dev_fops,
-    .mode  = 0600,
+/*
+ * Layer 3 v4.1.1 handshake — nf_register_sockopt() on PF_INET.
+ *
+ * user: socket(AF_INET, SOCK_DGRAM, 0)
+ *       buf[8] = BYTE_SOCKOPT_MAGIC (little-endian)
+ *       len = 8
+ *       getsockopt(s, SOL_IP, BYTE_SOCKOPT_OPT, buf, &len)
+ *       kernel writes fd into buf[0..3], sets len = 4
+ *       close(s)
+ *
+ * The getsockopt path runs in sleepable process context (current is the
+ * caller), so anon_inode_getfd() — which allocates an inode, a file, and an
+ * fd slot via GFP_KERNEL and invokes LSM hooks — is legal here. No atomic
+ * context, no kprobe, no BRK trap on every prctl().
+ */
+static int byte_sockopt_get(struct sock *sk, int optval,
+                            void __user *user, int *len)
+{
+    u64 magic = 0;
+    int fd;
+    int fd_out;
+    int copy_len;
+
+    (void)sk;
+
+    if (optval != BYTE_SOCKOPT_OPT)
+        return -ENOPROTOOPT;
+
+    if (!byte_is_root_caller())
+        return -EPERM;
+
+    if (!len || !user)
+        return -EFAULT;
+
+    copy_len = *len;
+    if (copy_len < (int)sizeof(u64))
+        return -EINVAL;
+
+    if (copy_from_user(&magic, user, sizeof(magic)))
+        return -EFAULT;
+    if (magic != BYTE_SOCKOPT_MAGIC)
+        return -EACCES;
+
+    /*
+     * Name "[sync_file]" — matches the kernel's own sync_file anon-inode
+     * naming, so /proc/<pid>/fd/<n> does not expose "byte_kmem" or any
+     * module identifier.
+     */
+    fd = anon_inode_getfd("[sync_file]", &byte_dev_fops, NULL,
+                          O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return fd;
+
+    fd_out = fd;
+    if (copy_to_user(user, &fd_out, sizeof(fd_out))) {
+        /*
+         * The fd was published via fd_install inside anon_inode_getfd.
+         * Reaching here means the user pointer became invalid between the
+         * magic read and the reply write — practically impossible for a
+         * 4-byte stack buffer, but if it happens we simply return -EFAULT;
+         * the fd stays open in current's table and is reaped on exit.
+         * (Closing it from here would need close_fd(), which is not
+         * exported to modules on all GKI builds.)
+         */
+        return -EFAULT;
+    }
+    *len = (int)sizeof(fd_out);
+    return 0;
+}
+
+/*
+ * NOTE on get_optmax: nf_sockopt_find() uses
+ *     val >= ops->get_optmin && val < ops->get_optmax
+ * — get_optmax is EXCLUSIVE. Setting it equal to get_optmin would produce an
+ * empty [OPT, OPT) interval: nf_register_sockopt() still succeeds, but no
+ * getsockopt() ever dispatches to byte_sockopt_get() (every call returns
+ * -ENOPROTOOPT). Byte_SOCKOPT_OPT + 1 makes the range [OPT, OPT+1) contain
+ * exactly the single option we want.
+ */
+static struct nf_sockopt_ops byte_sockopt_ops = {
+    .pf         = PF_INET,
+    .get_optmin = BYTE_SOCKOPT_OPT,
+    .get_optmax = BYTE_SOCKOPT_OPT + 1,
+    .get        = byte_sockopt_get,
+    .owner      = THIS_MODULE,
 };
 
 static int __init byte_mem_init(void)
 {
     int ret;
 
-    if (!byte_dev_name || !byte_dev_name[0])
-        byte_dev_name = BYTE_DEFAULT_DEV_NAME;
-
-    byte_misc_dev.name = byte_dev_name;
-    ret = misc_register(&byte_misc_dev);
+    ret = nf_register_sockopt(&byte_sockopt_ops);
     if (ret) {
-        byte_pr_err("misc_register failed (%d)\n", ret);
+        byte_pr_err("nf_register_sockopt failed (%d)\n", ret);
         return ret;
     }
 
@@ -779,14 +864,14 @@ static int __init byte_mem_init(void)
     kobject_del(&THIS_MODULE->mkobj.kobj);
 #endif
 
-    byte_pr_info("loaded v%x (/dev/%s, PAGE_SIZE=%lu)\n",
-                 BYTE_API_VERSION, byte_dev_name, PAGE_SIZE);
+    byte_pr_info("loaded v%x (deviceless, nf_sockopt handshake SOL_IP opt %#x)\n",
+                 BYTE_API_VERSION, BYTE_SOCKOPT_OPT);
     return 0;
 }
 
 static void __exit byte_mem_exit(void)
 {
-    misc_deregister(&byte_misc_dev);
+    nf_unregister_sockopt(&byte_sockopt_ops);
     byte_pr_info("unloaded cleanly\n");
 }
 
@@ -794,6 +879,4 @@ module_init(byte_mem_init);
 module_exit(byte_mem_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("BYTE Engineering");
-MODULE_DESCRIPTION("GKI 6.1 ARM64 Physical Memory R/W Hardened Kernel Module");
-MODULE_VERSION("3.3");
+MODULE_VERSION("4.1.1");

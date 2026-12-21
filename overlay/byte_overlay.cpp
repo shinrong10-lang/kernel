@@ -1,7 +1,6 @@
-// BYTE Engineering — Call of Duty: Mobile (Unity IL2CPP) Stage 3.5 External Overlay (Classic/Ghibli ESP + Hitbox + Native COW Aim Assist + Soft Aimlock)
-// Pure-External Kernel Overlay (Strict All-OFF on boot; automatic vanilla restore on OFF/Panic/Exit)
-// Strict All-OFF on boot (True Zero-Background Idle: 0 ioctls / 0 /proc scans until enabled)
-// Shares ByteOverlayHost.java + StudioFonts + LUV/EUN StudioUI (EGL + GLES3 + Dear ImGui)
+// Call of Duty: Mobile (Unity IL2CPP) Stage 3.7 External Display Host Module (Layer 1 + Layer 2 Cloaked)
+// Strict All-OFF gameplay defaults on boot; Frame-0 Protected Layer; automatic vanilla restore on OFF/Panic/Exit
+// Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -49,11 +48,11 @@
 
 namespace {
 
-static constexpr int kConfigVersion = 304;
-static constexpr const char* kCodmOffsetsIniPath = "/data/local/tmp/codm_offsets.ini";
-static constexpr const char* kSkillMapPath       = "/data/local/tmp/byte_skills.ini";
-static constexpr const char* kProbeOutPath       = "/data/local/tmp/byte_probe.txt";
-static constexpr const char* kConfigPath         = "/data/local/tmp/.sys_codm_cfg.dat";
+static constexpr int kConfigVersion = 306;
+static constexpr const char* kCodmOffsetsIniPath = "/data/local/tmp/.dc_c_off.dat";
+static constexpr const char* kSkillMapPath       = "/data/local/tmp/.dc_c_map.dat";
+static constexpr const char* kProbeOutPath       = "/data/local/tmp/.dc_c_diag.txt";
+static constexpr const char* kConfigPath         = "/data/local/tmp/.dc_c_prefs.dat";
 
 enum StudioThemeId {
     THEME_FRIEREN_DAWN = 0,
@@ -136,7 +135,9 @@ struct OverlayConfig {
     int theme_id = THEME_WHITE_SKY;
     float ui_alpha = 0.96f;
     bool show_touch_dot = false;
-    bool streamproof = false;
+    bool streamproof = true;     // Layer 1 Stealth: ON by default (hidden from screenshots & screen recorders)
+    int pill_mode = 0;           // 0=Full Pill, 1=Stealth Dot (faint 10px dot), 2=Ghost Zone (100% invisible when closed)
+    bool hide_toasts = false;    // Silence bottom toast banners when screen-peeking
     int touch_rot_override = -1; // -1=Auto, 0..3
 
     // Pure Read-Only ESP (ALL OFF on boot!)
@@ -273,10 +274,10 @@ struct ScrollState {
 };
 
 struct EngineState {
-    std::string dev_path = "/dev/diag_ipc0";
+    std::string dev_path;
     std::atomic<bool> running{false};
     std::atomic<bool> exit_requested{false};
-    std::atomic<bool> streamproof_flag{false};
+    std::atomic<bool> streamproof_flag{true};
     std::atomic<int> touch_rot_override{-1};
     std::atomic<uint64_t> active_vp_off{codm::kNativeCamVpMatrixOff};
     std::atomic<int> screen_w{1080};
@@ -476,8 +477,9 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     FILE* f = std::fopen(kConfigPath, "wb");
     if (!f) { SetToast("Save failed"); return; }
     std::fprintf(f, "cfg_ver=%d\n", kConfigVersion);
-    std::fprintf(f, "theme_id=%d\nui_alpha=%.3f\nshow_touch_dot=%d\nstreamproof=%d\ntouch_rot=%d\n",
-                 c.theme_id, c.ui_alpha, c.show_touch_dot ? 1 : 0, c.streamproof ? 1 : 0, c.touch_rot_override);
+    std::fprintf(f, "theme_id=%d\nui_alpha=%.3f\nshow_touch_dot=%d\nprotected_layer=%d\npill_mode=%d\nhide_toasts=%d\ntouch_rot=%d\n",
+                 c.theme_id, c.ui_alpha, c.show_touch_dot ? 1 : 0, c.streamproof ? 1 : 0,
+                 c.pill_mode, c.hide_toasts ? 1 : 0, c.touch_rot_override);
     std::fprintf(f, "esp_style=%d\nplayer_col_id=%d\nbot_col_id=%d\n", c.esp_style, c.player_col_id, c.bot_col_id);
     std::fprintf(f, "esp_enabled=%d\nesp_box=%d\nesp_box_style=%d\nesp_filled_box=%d\nesp_skeleton=%d\nskel_thick=%.2f\n",
                  c.esp_enabled ? 1 : 0, c.esp_box ? 1 : 0, c.esp_box_style, c.esp_filled_box ? 1 : 0,
@@ -496,7 +498,7 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "radar_enabled=%d\nradar_rotate=%d\nradar_range=%.1f\nradar_size=%.1f\n",
                  c.radar_enabled ? 1 : 0, c.radar_rotate ? 1 : 0, c.radar_range, c.radar_size);
     std::fclose(f);
-    SetToast("CODM config saved");
+    SetToast("Config saved");
 }
 
 static void LoadConfigFromFile(OverlayConfig& c) {
@@ -516,7 +518,9 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.theme_id = std::clamp(gi("theme_id", c.theme_id), 0, THEME_COUNT - 1);
     c.ui_alpha = std::clamp(gf("ui_alpha", c.ui_alpha), 0.45f, 1.0f);
     c.show_touch_dot = gi("show_touch_dot", 0) != 0;
-    c.streamproof = gi("streamproof", 0) != 0;
+    c.streamproof = gi("protected_layer", 1) != 0;
+    c.pill_mode   = std::clamp(gi("pill_mode", 0), 0, 2);
+    c.hide_toasts = gi("hide_toasts", 0) != 0;
     c.touch_rot_override = std::clamp(gi("touch_rot", -1), -1, 3);
     c.esp_style = std::clamp(gi("esp_style", 0), 0, 1);
     c.player_col_id = std::clamp(gi("player_col_id", 0), 0, 4);
@@ -588,7 +592,7 @@ static void ToggleRootScreenRecord() {
         return;
     }
     char out_path[128];
-    std::snprintf(out_path, sizeof(out_path), "/sdcard/Movies/byte_codm_%ld.mp4", static_cast<long>(std::time(nullptr)));
+    std::snprintf(out_path, sizeof(out_path), "/sdcard/Movies/VID_%ld.mp4", static_cast<long>(std::time(nullptr)));
     pid_t pid = fork();
     if (pid == 0) {
         execlp("screenrecord", "screenrecord", "--time-limit", "180", out_path, static_cast<char*>(nullptr));
@@ -1143,8 +1147,8 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
 
 static void DumpCodmLiveProbe(const WorldSnapshot& ws) {
     FILE* f = std::fopen(kProbeOutPath, "wb");
-    if (!f) { SetToast("Probe dump failed"); return; }
-    std::fprintf(f, "=== BYTE CODM Stage 3.5 Live Probe (INI=%d Ver=%s) ===\n",
+    if (!f) { SetToast("Diag save failed"); return; }
+    std::fprintf(f, "=== Runtime Diag (Cache=%d Ver=%s) ===\n",
                  ws.ini_loaded ? 1 : 0, ws.ini_ver.empty() ? "default" : ws.ini_ver.c_str());
     std::fprintf(f, "PID=%d Pkg=%s Unity=0x%llx MatchGame=0x%llx LocalPawn=0x%llx Cam=0x%llx HasVP=%d\n",
                  ws.codm_pid, ws.pkg_name.c_str(),
@@ -1167,7 +1171,7 @@ static void DumpCodmLiveProbe(const WorldSnapshot& ws) {
                      e.ult_skill_id, e.wild_skill_id, e.small_skill_id);
     }
     std::fclose(f);
-    SetToast("Dumped /data/local/tmp/byte_probe.txt");
+    SetToast("Saved diag log");
 }
 
 
@@ -1240,7 +1244,7 @@ struct NativeAimAssistState {
         if (!cfg.aa_native_enabled) {
             warned_no_cow = false;
             if (patched) Restore(cli);
-            else diag = (drv_has_cow == 0) ? "NEED v3.3 KO" : "VANILLA";
+            else diag = (drv_has_cow == 0) ? "DRV UPDATE" : "VANILLA";
             return;
         }
 
@@ -1249,10 +1253,10 @@ struct NativeAimAssistState {
             return;
         }
         if (drv_has_cow != 1) {
-            diag = "NEED v3.3 KO";
+            diag = "DRV UPDATE";
             if (!warned_no_cow) {
                 warned_no_cow = true;
-                SetToast("Native AA needs v3.3 byte_mem.ko (reboot & reload)!", 3200);
+                SetToast("Driver update required (reboot & reload)", 3200);
             }
             return;
         }
@@ -1649,12 +1653,12 @@ struct ExternalHitboxState {
 static void ReaderThreadMain() {
     prctl(PR_SET_NAME, "Binder:2", 0, 0, 0);
     byte_mem::Client cli;
-    if (!cli.Open(g_eng.dev_path) && !cli.Open(BYTE_DEV_PATH)) return;
+    if ((g_eng.dev_path.empty() || !cli.Open(g_eng.dev_path)) && !cli.Open(BYTE_DEV_PATH)) return;
 
     RuntimeCodmOffsets co = LoadCodmOffsetsIni(kCodmOffsetsIniPath);
     LoadSkillMapFromFile();
     g_eng.active_vp_off.store(co.native_cam_vp_off, std::memory_order_relaxed);
-    if (co.ini_loaded) SetToast("Loaded codm_offsets.ini!");
+    if (co.ini_loaded) SetToast("Profile loaded");
 
     int32_t cached_pid = -1;
     std::string cached_pkg;
@@ -1687,7 +1691,7 @@ static void ReaderThreadMain() {
             co = LoadCodmOffsetsIni(kCodmOffsetsIniPath);
             g_eng.active_vp_off.store(co.native_cam_vp_off, std::memory_order_relaxed);
             LoadSkillMapFromFile();
-            SetToast(co.ini_loaded ? "Reloaded codm_offsets.ini + skills!" : "Reloaded skills (using default offsets)");
+            SetToast(co.ini_loaded ? "Reloaded profile + map" : "Reloaded map (defaults)");
         }
 
         const bool dump_req = g_eng.dump_probe_req.load(std::memory_order_relaxed);
@@ -1752,7 +1756,7 @@ static void ReaderThreadMain() {
         ws.ini_ver = co.game_ver;
 
         if (cached_pid <= 0 || cached_unity == 0) {
-            ws.status = "Waiting for CODM...";
+            ws.status = "Waiting for target...";
         } else {
             ws.status = "Attached (In Lobby)";
             cli.ReadChain<uint64_t>(cached_unity,
@@ -2974,10 +2978,10 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         ImGui::SetNextWindowSize(ImVec2(rsz, rsz), ImGuiCond_Always);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        if (ImGui::Begin("##codm_radar_drag", nullptr,
+        if (ImGui::Begin("##dc_r_drag", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-            ImGui::InvisibleButton("##codm_radar_hit", ImVec2(rsz, rsz));
+            ImGui::InvisibleButton("##dc_r_hit", ImVec2(rsz, rsz));
             if (ImGui::IsItemActivated()) {
                 g_eng.dragging_radar = true;
                 g_eng.radar_off_x = ImGui::GetIO().MousePos.x - g_eng.radar_x;
@@ -2996,12 +3000,16 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         ImGui::PopStyleVar(2);
     }
 
-    // 1. Big, Easy-to-Tap, Draggable Dynamic Island Pill (246x46 + 12px invisible touch halo!)
+    // 1. Draggable Dynamic Island Pill (Layer 1 Stealth: Full Pill / Stealth Dot / Ghost Zone!)
     {
+        const bool collapsed_stealth = (!cfg.menu_open && cfg.pill_mode == 1);
+        const bool collapsed_ghost   = (!cfg.menu_open && cfg.pill_mode == 2);
         const float pillW = 246.0f * S, pillH = 46.0f * S, halo = 12.0f * S;
-        const ImVec2 winSz(pillW + halo * 2.0f, pillH + halo * 2.0f);
+        const ImVec2 winSz = collapsed_stealth ? ImVec2(120.0f * S, 56.0f * S)
+                           : collapsed_ghost   ? ImVec2(180.0f * S, 58.0f * S)
+                                               : ImVec2(pillW + halo * 2.0f, pillH + halo * 2.0f);
         const float baseX = (sw - winSz.x) * 0.5f;
-        const float baseY = 14.0f * S;
+        const float baseY = (collapsed_stealth || collapsed_ghost) ? (6.0f * S) : (14.0f * S);
         const ImVec2 winPos(std::clamp(baseX + g_eng.pill_off_x, 2.0f, std::max(2.0f, sw - winSz.x - 2.0f)),
                             std::clamp(baseY + g_eng.pill_off_y, 2.0f, std::max(2.0f, sh - winSz.y - 2.0f)));
 
@@ -3009,12 +3017,11 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         ImGui::SetNextWindowSize(winSz, ImGuiCond_Always);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        if (ImGui::Begin("##codm_island", nullptr,
+        if (ImGui::Begin("##dc_bar", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-            // Full window (pill + 12px touch halo) is tappable for effortless thumb hits!
             ImGui::SetCursorScreenPos(winPos);
-            ImGui::InvisibleButton("##codm_pill_btn", winSz);
+            ImGui::InvisibleButton("##dc_bar_btn", winSz);
             if (ImGui::IsItemActivated()) g_eng.dragging_pill = false;
             if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 12.0f * S)) {
                 g_eng.dragging_pill = true;
@@ -3026,28 +3033,38 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.cfg_dirty.store(true, std::memory_order_release);
             }
 
-            const ImVec2 p(winPos.x + halo, winPos.y + halo);
-            const ImVec2 q(p.x + pillW, p.y + pillH);
-            const ImU32 fill = WithAlphaU32(IM_COL32(16, 18, 26, 255), 0.95f * op);
-            const ImU32 brd  = WithAlphaU32(cfg.menu_open ? accent : IM_COL32(255, 255, 255, 255),
-                                            (cfg.menu_open ? 0.80f : 0.18f) * op);
-            const ImU32 inkP = WithAlphaU32(IM_COL32(246, 248, 254, 255), 0.98f * op);
             ImDrawList* d = ImGui::GetWindowDrawList();
-            DrawStudioRect(d, p, q, pillH * 0.5f, fill, brd, 1.35f, true, op, true);
-
-            const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
-            const float lpx = 15.0f * S;
-            const ImVec2 tsz = CalcTextSz(lbl, lpx, true);
-            const float dotR = 4.6f * S;
-            const float totalW = dotR * 2.0f + 10.0f * S + tsz.x;
-            const float sx = p.x + (pillW - totalW) * 0.5f;
-            const float cy = p.y + pillH * 0.5f;
             const ImU32 dotCol = (g_eng.record_pid.load() > 0)
                 ? WithAlphaU32(IM_COL32(255, 68, 84, 255), op)
                 : (ws.codm_pid > 0 ? WithAlphaU32(IM_COL32(74, 222, 128, 255), op)
                                    : WithAlphaU32(IM_COL32(246, 178, 56, 255), op));
-            d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 16);
-            DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, inkP, lbl, true);
+
+            if (collapsed_ghost) {
+                // Ghost Zone: 0 pixels drawn when menu is closed!
+            } else if (collapsed_stealth) {
+                // Stealth Dot: faint low-opacity micro indicator inside generous 120x56 invisible touch halo
+                const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 18.0f * S);
+                d->AddCircleFilled(ctr, 6.2f * S, IM_COL32(16, 18, 26, 56), 16);
+                d->AddCircleFilled(ctr, 3.6f * S, WithAlphaU32(dotCol, 0.28f), 14);
+            } else {
+                const ImVec2 p(winPos.x + halo, winPos.y + halo);
+                const ImVec2 q(p.x + pillW, p.y + pillH);
+                const ImU32 fill = WithAlphaU32(IM_COL32(16, 18, 26, 255), 0.95f * op);
+                const ImU32 brd  = WithAlphaU32(cfg.menu_open ? accent : IM_COL32(255, 255, 255, 255),
+                                                (cfg.menu_open ? 0.80f : 0.18f) * op);
+                const ImU32 inkP = WithAlphaU32(IM_COL32(246, 248, 254, 255), 0.98f * op);
+                DrawStudioRect(d, p, q, pillH * 0.5f, fill, brd, 1.35f, true, op, true);
+
+                const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
+                const float lpx = 15.0f * S;
+                const ImVec2 tsz = CalcTextSz(lbl, lpx, true);
+                const float dotR = 4.6f * S;
+                const float totalW = dotR * 2.0f + 10.0f * S + tsz.x;
+                const float sx = p.x + (pillW - totalW) * 0.5f;
+                const float cy = p.y + pillH * 0.5f;
+                d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 16);
+                DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, inkP, lbl, true);
+            }
         }
         ImGui::End();
         ImGui::PopStyleVar(2);
@@ -3060,7 +3077,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
             std::lock_guard<std::mutex> lk(g_eng.toast_mtx);
             if (!g_eng.toast_msg.empty() && std::chrono::steady_clock::now() < g_eng.toast_until) tm = g_eng.toast_msg;
         }
-        if (!tm.empty()) {
+        if (!tm.empty() && !cfg.hide_toasts) {
             ImFont* f = g_eng.body_font ? g_eng.body_font : ImGui::GetFont();
             const ImVec2 tsz = f->CalcTextSizeA(13.0f * S, FLT_MAX, 0.0f, tm.c_str());
             const float tx = (sw - tsz.x) * 0.5f, ty = sh - 68.0f * S;
@@ -3091,7 +3108,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 
-    if (ImGui::Begin("##codm_studio_win", nullptr,
+    if (ImGui::Begin("##dc_win", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -3100,7 +3117,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         // Top Bar (Drag handle + Generous Pill Tabs)
         const float topH = 54.0f * S;
         ImGui::SetCursorScreenPos(pos);
-        ImGui::InvisibleButton("##codm_drag_bar", ImVec2(148.0f * S, topH));
+        ImGui::InvisibleButton("##dc_drag", ImVec2(148.0f * S, topH));
         if (ImGui::IsItemActivated()) {
             g_eng.dragging_menu = true;
             g_eng.drag_off_x = ImGui::GetIO().MousePos.x - g_eng.menu_x;
@@ -3114,7 +3131,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "BYTE CODM · 3.5", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.7", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -3145,7 +3162,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         const ImVec2 lPanePos(lp0.x + 10.0f * S, bodyY + 10.0f * S);
         const ImVec2 lPaneSz(colW - 20.0f * S, bodyH - 20.0f * S);
         ImGui::SetCursorScreenPos(lPanePos);
-        if (ImGui::BeginChild("##codm_left", lPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
+        if (ImGui::BeginChild("##dc_left", lPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
             UpdateSmoothTouchScroll(g_eng.scroll_l, lPanePos, lPaneSz, S, cfg.active_page);
             ImDrawList* ld = ImGui::GetWindowDrawList();
             const float lw = lPaneSz.x - 4.0f * S;
@@ -3158,7 +3175,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, muted, buf); ImGui::Dummy(ImVec2(1, 19.0f * S));
                 std::snprintf(buf, sizeof(buf), "PID: %d (%s)", ws.codm_pid, ws.pkg_name.empty() ? "none" : ws.pkg_name.c_str());
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, muted, buf); ImGui::Dummy(ImVec2(1, 19.0f * S));
-                std::snprintf(buf, sizeof(buf), "Offsets INI: %s (%s)", ws.ini_loaded ? "LOADED" : "DEFAULTS",
+                std::snprintf(buf, sizeof(buf), "Profile Cache: %s (%s)", ws.ini_loaded ? "LOADED" : "DEFAULTS",
                               ws.ini_ver.empty() ? "1.6.59" : ws.ini_ver.c_str());
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, ws.ini_loaded ? IM_COL32(48, 200, 118, 255) : muted, buf);
                 ImGui::Dummy(ImVec2(1, 19.0f * S));
@@ -3223,7 +3240,20 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawSliderRow(ld, "##r_rng",  "Radar Range",       cfg.radar_range, 40.0f, 320.0f, "%.0fm",  lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
                 DrawSliderRow(ld, "##r_sz",   "Radar Size",        cfg.radar_size, 120.0f, 280.0f, "%.0fpx", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
             } else {
-                DrawToggleRow(ld, "##s_sp",   "Streamproof",      cfg.streamproof,    lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                if (DrawToggleRow(ld, "##s_sp", "Protected Layer (Screen Hide)", cfg.streamproof, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l)) {
+                    g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
+                }
+                DrawToggleRow(ld, "##s_ht", "Hide Toast Banners", cfg.hide_toasts, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                static const char* kPillLbl[3] = { "Pill: Full Island", "Pill: Stealth Dot", "Pill: Ghost (Invisible)" };
+                if (DrawPillBtn(ld, "##s_pm", kPillLbl[std::clamp(cfg.pill_mode, 0, 2)], lw, 40.0f * S, S,
+                                cfg.pill_mode > 0 ? WithAlphaU32(accent, op) : trackBg,
+                                cfg.pill_mode > 0 ? IM_COL32(255, 255, 255, 255) : ink, cfg.pill_mode > 0 ? 0 : border, &g_eng.scroll_l)) {
+                    cfg.pill_mode = (cfg.pill_mode + 1) % 3;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    if (cfg.pill_mode == 2) SetToast("Ghost Pill: tap top-center to reopen");
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
                 DrawToggleRow(ld, "##s_td",   "Touch Debug Dot",  cfg.show_touch_dot, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
                 if (DrawToggleRow(ld, "##s_st", "Stretch Screen", cfg.stretch_enabled, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l)) {
                     ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
@@ -3245,7 +3275,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         const ImVec2 rPanePos(rp0.x + 10.0f * S, bodyY + 10.0f * S);
         const ImVec2 rPaneSz(colW - 20.0f * S, bodyH - 20.0f * S);
         ImGui::SetCursorScreenPos(rPanePos);
-        if (ImGui::BeginChild("##codm_right", rPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
+        if (ImGui::BeginChild("##dc_right", rPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
             UpdateSmoothTouchScroll(g_eng.scroll_r, rPanePos, rPaneSz, S, cfg.active_page);
             ImDrawList* rd = ImGui::GetWindowDrawList();
             const float rw = rPaneSz.x - 4.0f * S;
@@ -3253,7 +3283,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
             if (cfg.active_page == 0) {
                 DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Quick Actions", true);
                 ImGui::Dummy(ImVec2(1, 24.0f * S));
-                if (DrawPillBtn(rd, "##h_ini", "Reload Offsets + Skills INI", rw, 42.0f * S, S,
+                if (DrawPillBtn(rd, "##h_ini", "Reload Profile + Map", rw, 42.0f * S, S,
                                 WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
                     g_eng.reload_ini_req.store(true, std::memory_order_release);
                 }
@@ -3269,7 +3299,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     ToggleRootScreenRecord();
                 }
                 ImGui::Dummy(ImVec2(1, 9.0f * S));
-                if (DrawPillBtn(rd, "##h_prb", "Dump Live Probe", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                if (DrawPillBtn(rd, "##h_prb", "Save Diag Log", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
                     g_eng.dump_probe_req.store(true, std::memory_order_release);
                 }
             } else if (cfg.active_page == 1) {
@@ -3399,7 +3429,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     SetToast("Defaults restored (All OFF)");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(b0.x + tw + 8.0f * S, b0.y));
-                if (DrawPillBtn(rd, "##s_exit", "Exit Overlay", tw, 42.0f * S, S,
+                if (DrawPillBtn(rd, "##s_exit", "Exit Menu", tw, 42.0f * S, S,
                                 IM_COL32(220, 48, 66, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
                     g_eng.exit_requested.store(true); g_eng.running.store(false);
                 }
@@ -3465,7 +3495,7 @@ static void RenderThreadMain() {
     ImGui_ImplOpenGL3_Init("#version 300 es");
 
     byte_mem::Client cam_cli;
-    cam_cli.Open(g_eng.dev_path);
+    if (g_eng.dev_path.empty() || !cam_cli.Open(g_eng.dev_path)) cam_cli.Open(BYTE_DEV_PATH);
     int32_t cam_cli_pid = 0;
 
     auto prev_tp = std::chrono::steady_clock::now();
@@ -3564,6 +3594,7 @@ static void RenderThreadMain() {
             ImGui::GetForegroundDrawList()->AddCircleFilled(ImVec2(t_x, t_y), 8.0f * S, IM_COL32(255, 92, 92, 220), 16);
         }
 
+        g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
         { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg = cfg; }
 
         ImGui::Render();
@@ -3614,13 +3645,17 @@ static void RenderThreadMain() {
 
 extern "C" {
 
-JNIEXPORT jint JNICALL Java_ByteOverlayHost_nativeStart(
+JNIEXPORT jint JNICALL Java_DisplayCompositorHost_nativeStart(
     JNIEnv* env, jclass, jstring jdev, jobject jsurface, jint w, jint h, jint rot) {
     if (g_eng.running.load()) return 0;
     const char* cdev = env->GetStringUTFChars(jdev, nullptr);
-    g_eng.dev_path = cdev ? cdev : "/dev/diag_ipc0";
+    g_eng.dev_path = cdev ? cdev : "";
     if (cdev) env->ReleaseStringUTFChars(jdev, cdev);
-    { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); LoadConfigFromFile(g_eng.cfg); }
+    {
+        std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
+        LoadConfigFromFile(g_eng.cfg);
+        g_eng.streamproof_flag.store(g_eng.cfg.streamproof, std::memory_order_relaxed);
+    }
     ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
     if (!win) return -1;
     g_eng.screen_w.store(w); g_eng.screen_h.store(h); g_eng.display_rot.store(rot);
@@ -3633,7 +3668,7 @@ JNIEXPORT jint JNICALL Java_ByteOverlayHost_nativeStart(
     return 0;
 }
 
-JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeSwapSurface(
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeSwapSurface(
     JNIEnv* env, jclass, jobject jsurface, jint w, jint h, jint rot) {
     ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
     if (!win) return;
@@ -3643,7 +3678,7 @@ JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeSwapSurface(
     g_eng.pending_win = win; g_eng.has_pending_win = true;
 }
 
-JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeStop(JNIEnv*, jclass) {
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeStop(JNIEnv*, jclass) {
     g_eng.running.store(false);
     if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
     if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
@@ -3651,15 +3686,15 @@ JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeStop(JNIEnv*, jclass) {
     if (g_eng.stretch_applied.exchange(false)) std::system("wm size reset >/dev/null 2>&1");
 }
 
-JNIEXPORT jboolean JNICALL Java_ByteOverlayHost_nativeIsRunning(JNIEnv*, jclass) {
+JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsRunning(JNIEnv*, jclass) {
     return g_eng.running.load() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_ByteOverlayHost_nativeIsStreamproof(JNIEnv*, jclass) {
+JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsProtected(JNIEnv*, jclass) {
     return g_eng.streamproof_flag.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_ByteOverlayHost_nativeTakeOverlayFrame(
+JNIEXPORT jbyteArray JNICALL Java_DisplayCompositorHost_nativeTakeFrame(
     JNIEnv* env, jclass, jintArray jmeta) {
     std::vector<uint8_t> rgba;
     int w = 0, h = 0; bool inc = true;
@@ -3680,7 +3715,7 @@ JNIEXPORT jbyteArray JNICALL Java_ByteOverlayHost_nativeTakeOverlayFrame(
     return out;
 }
 
-JNIEXPORT void JNICALL Java_ByteOverlayHost_nativeNotifyToast(
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeNotifyToast(
     JNIEnv* env, jclass, jstring jmsg) {
     if (!jmsg) return;
     const char* cmsg = env->GetStringUTFChars(jmsg, nullptr);
