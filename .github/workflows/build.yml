@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fetch Dear ImGui v1.91.5
         run: git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
-      - name: Build AB Overlay (v3.14 All-OFF Boot), Shared byte_overlay.dex, & Optional CODM Overlay (Stage 2.14)
+      - name: Build AB Overlay (v3.14 All-OFF Boot), Shared byte_overlay.dex, & Bundled CODM Overlay (Stage 3.0 All-OFF Boot)
         run: |
           set -e
           mkdir -p out_overlays build_java
@@ -144,5 +144,5 @@ jobs:
           ls -lh out_single_sh/byte_suite.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_suite_single_sh-v1_1_6
+          name: byte_suite_single_sh-v1_2
           path: out_single_sh/byte_suite.sh

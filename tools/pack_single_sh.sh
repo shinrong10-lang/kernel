@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.2
+# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.3
 # Packs byte_mem.ko + AB overlay/updater + CODM overlay/updater into ONE interactive byte_suite.sh!
 #
 # Usage:
@@ -306,7 +306,7 @@ show_menu() {
     echo "-------------------------------------------------"
     echo "  [1] Arena Breakout (Global) — Launch Overlay (v3.14 — All-OFF Boot)"
     echo "  [2] Arena Breakout (Global) — Auto-Update Offsets"
-    echo "  [3] Call of Duty: Mobile    — Launch Overlay (Stage 2.14)"
+    echo "  [3] Call of Duty: Mobile    — Launch Overlay (Stage 3.0 — All-OFF Boot)"
     echo "  [4] Call of Duty: Mobile    — Auto-Update Offsets"
     echo "  [5] Stop Running Overlay & Clean Temp Files"
     echo "  [0] Exit"
@@ -323,7 +323,7 @@ dispatch_choice() {
             run_ab_updater
             ;;
         3|codm|codm-overlay)
-            launch_overlay "libbyte_overlay.so" "CODM Stage 2.14 Overlay"
+            launch_overlay "libbyte_overlay.so" "CODM Stage 3.0 Overlay"
             ;;
         4|codm-update|codm-offsets)
             run_codm_updater

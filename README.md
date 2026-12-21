@@ -1,26 +1,15 @@
-# BYTE Engineering — Unified Single-File `.sh` Suite v1.1 (AB v3.14 + CODM Auto-Update v1.1 / Stage 2.14)
+# BYTE Engineering — Unified Single-File `.sh` Suite v1.2 (Complete AB v3.14 + CODM Stage 3.0 + Auto-Updaters)
 
-Hardened, optimized, **strict All-OFF on boot** unified suite packed by GitHub Actions into ONE self-extracting `byte_suite.sh`.
+Everything is now **100% bundled** inside one repo and compiled by GitHub Actions into **ONE self-extracting `byte_suite.sh`** (`byte_suite_single_sh-v1_2`) — including BOTH overlays (`libab_overlay.so` + `libbyte_overlay.so`), BOTH auto-updaters (`ab_auto_update` v1.8 + `codm_auto_update` v1.7), `byte_overlay.dex`, `byte_skills.ini`, and `byte_mem.ko` (`hide_module=1`, `silent_log=1`).
 
-## What's Upgraded in v1.1
+## Key Fixes in v1.2
 
-- **`client/codm_auto_update.cpp` v1.1 (100% Read-Only, All 6 Audit Bugs Fixed):**
-  - Page-by-page (4 KiB) batched `.data/.bss` scan (`128` pages/ioctl) so unmapped/zero pages never abort neighboring pages.
-  - Read-only `ReadTextPatch()` GUP fault-in fallback for cold `.text` ARM64 instruction decoding (`set_AimRotation`, `GetAssitAimSpeed`, `get_IsFiring`, skill getters).
-  - ELF64-verified `libunity.so` executable cluster anchoring + guard-gap-safe `[anon:.bss]` capture.
-  - Negative caching for non-class heap pointers, bulk `FieldInfo[]` reads, batched `MethodInfo` + string reads, independent `LocalCtrl` `static_fields` calibration (`+0x0..+0x38`), and deduplicated `0x080..0x200` `MainCamera` VP matrix scan.
-  - Core-verification guard (`CoreVerified=1/0`) so running from Lobby never overwrites a working `/data/local/tmp/codm_offsets.ini`.
-- **`overlay/ab_overlay.cpp` v3.14 (Strict All-OFF Boot + Hot-Reload INI):**
-  - Every ESP, Loot, Radar, and Stretch toggle starts **OFF** on boot, activating True Zero-Background Idle (`0` ioctls, `0` `/proc` scans) until you enable what you want.
-  - Added live **Reload `ab_offsets.ini`** button in Settings + bumped config version (`135`).
-- **`tools/patch_byte_overlay_stage214.py` v1.1:**
-  - Auto-patches your `overlay/byte_overlay.cpp` (when present in `overlay/`) with runtime `codm_offsets.ini`, live reload button, multi-region PID detect, and strict All-OFF boot defaults.
-- **`tools/pack_single_sh.sh` v1.1:**
-  - Interactive menu (never auto-launches without choice), backs up existing `.ini` to `.bak`, refuses blind lobby overwrites, and wipes staging temp dirs after RAM load.
+- **Bundled `overlay/byte_overlay.cpp` (Stage 3.0) + `overlay/byte_skills.ini`:** Option `[3]` in `byte_suite.sh` now works out of the box with zero external files needed. Pure-external 100% read-only CODM overlay with Strict All-OFF boot (True Zero-Background Idle), StudioUI (Light Glass + 7 Dark Glass themes), 0ms live VP projection, 3D Skeleton, HP/Name/Distance/BR Skill ESP, 2D Circular Mini-Radar, and live **Reload Offsets + Skills INI** button.
+- **`client/codm_auto_update.cpp` v1.7:** Adds read-only `process_vm_readv()` fallback inside `ReadPagedBytes()` so cold/zram-swapped TiMi arena pages (`StoryGame`, `MatchGame`, `PlayerPawn`, `Pawn`, `PVEACSPawn`, `PlayerInfo`, `AttackableInfo`) fault in cleanly even when an older `byte_mem.ko` (`Driver HasTextPatch=0`) is still loaded in RAM.
 
-## Quick Run
+## Run on Phone
 
-```bash
+```sh
 sh /sdcard/Download/byte_suite.sh
 ```
 
