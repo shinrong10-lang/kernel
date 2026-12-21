@@ -1,4 +1,4 @@
-// BYTE Engineering — Call of Duty: Mobile (Unity IL2CPP) Stage 3.1 Pure-External Visuals Overlay
+// BYTE Engineering — Call of Duty: Mobile (Unity IL2CPP) Stage 3.2 Pure-External Visuals Overlay (Smooth Pill + Multi-Slot Touch)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Strict All-OFF on boot (True Zero-Background Idle: 0 ioctls / 0 /proc scans until enabled)
 // Shares ByteOverlayHost.java + StudioFonts + LUV/EUN StudioUI (EGL + GLES3 + Dear ImGui)
@@ -216,11 +216,13 @@ struct TouchEvent {
 
 struct ScrollState {
     bool active = false;
-    float start_y = 0.0f;
-    float start_scroll = 0.0f;
-    float prev_y = 0.0f;
-    float vel = 0.0f;
-    bool dragged = false;
+    bool dragging = false;
+    bool suppress_clicks = false;
+    bool slider_locked = false;
+    int last_page = -1;
+    ImVec2 start_pos{0.0f, 0.0f};
+    ImVec2 last_pos{0.0f, 0.0f};
+    float velocity = 0.0f;
 };
 
 struct EngineState {
@@ -276,6 +278,8 @@ struct EngineState {
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
+    float pill_off_x = 0.0f, pill_off_y = 0.0f;
+    bool dragging_pill = false;
     float menu_x = -1.0f, menu_y = -1.0f;
     bool dragging_menu = false;
     float drag_off_x = 0.0f, drag_off_y = 0.0f;
@@ -579,8 +583,49 @@ static void TouchThreadMain() {
     { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); g_eng.touch_dev_name = dev_name; }
     if (fd < 0) return;
 
-    int cur_slot = 0, raw_x = 0, raw_y = 0;
-    bool slot0_down = false, dirty = false;
+    struct MtSlot {
+        bool down = false;
+        int x = 0;
+        int y = 0;
+        bool has_pos = false;
+    };
+    static constexpr int kMaxSlots = 10;
+    MtSlot slots[kMaxSlots]{};
+    int cur_slot = 0;
+    int active_slot = -1;
+    bool active_dirty = false;
+    bool pending_lift = false;
+    int lift_x = 0, lift_y = 0;
+
+    auto map_and_push = [&](int rx, int ry, bool down) {
+        const float nx = std::clamp(static_cast<float>(rx - min_x) / static_cast<float>(std::max(1, max_x - min_x)), 0.0f, 1.0f);
+        const float ny = std::clamp(static_cast<float>(ry - min_y) / static_cast<float>(std::max(1, max_y - min_y)), 0.0f, 1.0f);
+        const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
+        const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
+        int rot = g_eng.display_rot.load(std::memory_order_relaxed);
+        const int rot_ov = g_eng.touch_rot_override.load(std::memory_order_relaxed);
+        if (rot_ov >= 0 && rot_ov <= 3) rot = rot_ov;
+        float sx = nx * sw, sy = ny * sh;
+        if (rot == 1) { sx = ny * sw; sy = (1.0f - nx) * sh; }
+        else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
+        else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
+        {
+            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+            // Coalesce consecutive move events while preserving every down/up state transition!
+            if (down && !g_eng.touch_queue.empty() && g_eng.touch_queue.back().down &&
+                g_eng.touch_queue.size() >= 2 && g_eng.touch_queue[g_eng.touch_queue.size() - 2].down) {
+                g_eng.touch_queue.back().x = sx;
+                g_eng.touch_queue.back().y = sy;
+            } else if (g_eng.touch_queue.size() < 96) {
+                g_eng.touch_queue.push_back(TouchEvent{ sx, sy, down });
+            }
+            g_eng.touch_active = down;
+            g_eng.last_touch_x = sx;
+            g_eng.last_touch_y = sy;
+        }
+        g_eng.touch_dirty.store(true, std::memory_order_release);
+    };
+
     while (g_eng.running.load(std::memory_order_relaxed)) {
         struct pollfd pfd{ fd, POLLIN, 0 };
         if (poll(&pfd, 1, 50) <= 0) continue;
@@ -591,35 +636,54 @@ static void TouchThreadMain() {
         for (size_t i = 0; i < cnt; ++i) {
             const auto& e = evs[i];
             if (e.type == EV_ABS) {
-                if (e.code == ABS_MT_SLOT) cur_slot = e.value;
-                else if (cur_slot == 0) {
-                    if (e.code == ABS_MT_TRACKING_ID) { slot0_down = (e.value >= 0); dirty = true; }
-                    else if (e.code == ABS_MT_POSITION_X) { raw_x = e.value; dirty = true; }
-                    else if (e.code == ABS_MT_POSITION_Y) { raw_y = e.value; dirty = true; }
+                if (e.code == ABS_MT_SLOT) {
+                    cur_slot = std::clamp(static_cast<int>(e.value), 0, kMaxSlots - 1);
+                } else if (e.code == ABS_MT_TRACKING_ID) {
+                    if (e.value >= 0) {
+                        const bool was_down = slots[cur_slot].down;
+                        slots[cur_slot].down = true;
+                        // Switch focus to newly pressed finger so tapping pill/menu works even while holding joystick!
+                        if (!was_down || active_slot < 0) {
+                            active_slot = cur_slot;
+                            active_dirty = true;
+                        }
+                    } else {
+                        slots[cur_slot].down = false;
+                        if (cur_slot == active_slot) {
+                            pending_lift = true;
+                            lift_x = slots[cur_slot].x;
+                            lift_y = slots[cur_slot].y;
+                            active_slot = -1;
+                        }
+                    }
+                } else if (e.code == ABS_MT_POSITION_X) {
+                    slots[cur_slot].x = e.value;
+                    slots[cur_slot].has_pos = true;
+                    if (cur_slot == active_slot) active_dirty = true;
+                } else if (e.code == ABS_MT_POSITION_Y) {
+                    slots[cur_slot].y = e.value;
+                    slots[cur_slot].has_pos = true;
+                    if (cur_slot == active_slot) active_dirty = true;
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
-                slot0_down = (e.value != 0); dirty = true;
-            } else if (e.type == EV_SYN && e.code == SYN_REPORT && dirty) {
-                dirty = false;
-                const float nx = std::clamp(static_cast<float>(raw_x - min_x) / static_cast<float>(std::max(1, max_x - min_x)), 0.0f, 1.0f);
-                const float ny = std::clamp(static_cast<float>(raw_y - min_y) / static_cast<float>(std::max(1, max_y - min_y)), 0.0f, 1.0f);
-                const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
-                const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
-                int rot = g_eng.display_rot.load(std::memory_order_relaxed);
-                const int rot_ov = g_eng.touch_rot_override.load(std::memory_order_relaxed);
-                if (rot_ov >= 0 && rot_ov <= 3) rot = rot_ov;
-                float sx = nx * sw, sy = ny * sh;
-                if (rot == 1) { sx = ny * sw; sy = (1.0f - nx) * sh; }
-                else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
-                else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
-                {
-                    std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-                    if (g_eng.touch_queue.size() < 64) g_eng.touch_queue.push_back(TouchEvent{ sx, sy, slot0_down });
-                    g_eng.touch_active = slot0_down;
-                    g_eng.last_touch_x = sx;
-                    g_eng.last_touch_y = sy;
+                if (e.value == 0) {
+                    if (active_slot >= 0) {
+                        pending_lift = true;
+                        lift_x = slots[active_slot].x;
+                        lift_y = slots[active_slot].y;
+                        active_slot = -1;
+                    }
+                    for (int s = 0; s < kMaxSlots; ++s) slots[s].down = false;
                 }
-                g_eng.touch_dirty.store(true, std::memory_order_release);
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                if (pending_lift) {
+                    pending_lift = false;
+                    map_and_push(lift_x, lift_y, false);
+                }
+                if (active_dirty && active_slot >= 0 && slots[active_slot].down && slots[active_slot].has_pos) {
+                    active_dirty = false;
+                    map_and_push(slots[active_slot].x, slots[active_slot].y, true);
+                }
             }
         }
     }
@@ -753,7 +817,7 @@ static bool ReadPawnFieldTransform(const byte_mem::Client& cli, uint64_t pawn,
 static void DumpCodmLiveProbe(const WorldSnapshot& ws) {
     FILE* f = std::fopen(kProbeOutPath, "wb");
     if (!f) { SetToast("Probe dump failed"); return; }
-    std::fprintf(f, "=== BYTE CODM Stage 3.1 Live Probe (INI=%d Ver=%s) ===\n",
+    std::fprintf(f, "=== BYTE CODM Stage 3.2 Live Probe (INI=%d Ver=%s) ===\n",
                  ws.ini_loaded ? 1 : 0, ws.ini_ver.empty() ? "default" : ws.ini_ver.c_str());
     std::fprintf(f, "PID=%d Pkg=%s Unity=0x%llx MatchGame=0x%llx LocalPawn=0x%llx Cam=0x%llx HasVP=%d\n",
                  ws.codm_pid, ws.pkg_name.c_str(),
@@ -1111,55 +1175,159 @@ static void DrawOutlinedText(ImDrawList* dl, const ImVec2& pos, float sz, ImU32 
     DrawUiText(dl, pos, sz, col, txt, bold);
 }
 
+static inline ImVec2 CalcTextSz(const char* txt, float sz, bool bold = false) {
+    ImFont* f = bold ? g_eng.title_font : g_eng.body_font;
+    if (!f) f = ImGui::GetFont();
+    return f->CalcTextSizeA(sz, FLT_MAX, 0.0f, txt);
+}
+
+static inline void DrawStudioRect(ImDrawList* d, ImVec2 p0, ImVec2 p1, float r,
+                                  ImU32 fill, ImU32 border, float border_th,
+                                  bool dark, float ui_alpha, bool shadow = false) {
+    if (shadow) {
+        const ImU32 sh = WithAlphaU32(dark ? IM_COL32(0, 0, 0, 255) : IM_COL32(20, 24, 38, 255),
+                                      (dark ? 0.36f : 0.16f) * ui_alpha);
+        d->AddRectFilled(ImVec2(p0.x, p0.y + 3.0f), ImVec2(p1.x, p1.y + 5.0f), sh, r + 1.0f);
+    }
+    if ((fill >> 24) > 0) d->AddRectFilled(p0, p1, fill, r);
+    if ((border >> 24) > 0 && border_th > 0.05f) d->AddRect(p0, p1, border, r, 0, border_th);
+}
+
+static inline bool IsScrollSafeTap(const ScrollState& st) {
+    return !st.dragging && !st.suppress_clicks &&
+           ImGui::IsItemHovered() && ImGui::IsMouseReleased(0);
+}
+
+static void UpdateSmoothTouchScroll(ScrollState& st, ImVec2 pane_pos, ImVec2 pane_size, float S, int active_page) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (st.last_page != active_page) {
+        st.last_page = active_page;
+        st.active = st.dragging = st.suppress_clicks = st.slider_locked = false;
+        st.velocity = 0.0f;
+        ImGui::SetScrollY(0.0f);
+    }
+    st.suppress_clicks = false;
+    const float maxScroll = ImGui::GetScrollMaxY();
+    const bool inside = io.MousePos.x >= pane_pos.x && io.MousePos.x <= pane_pos.x + pane_size.x &&
+                        io.MousePos.y >= pane_pos.y && io.MousePos.y <= pane_pos.y + pane_size.y;
+    if (ImGui::IsMouseClicked(0)) {
+        st.slider_locked = false;
+        if (inside && maxScroll > 1.0f) {
+            st.active = true; st.dragging = false;
+            st.start_pos = st.last_pos = io.MousePos;
+            st.velocity = 0.0f;
+        } else {
+            st.active = st.dragging = false;
+        }
+    }
+    if (st.active) {
+        if (st.slider_locked) {
+            st.active = st.dragging = false;
+            st.velocity = 0.0f;
+        } else if (ImGui::IsMouseDown(0)) {
+            const float dyT = std::fabs(io.MousePos.y - st.start_pos.y);
+            const float dxT = std::fabs(io.MousePos.x - st.start_pos.x);
+            if (!st.dragging && dyT > 12.0f * S && dyT >= dxT * 0.80f) st.dragging = true;
+            if (st.dragging) {
+                const float dy = st.last_pos.y - io.MousePos.y;
+                if (std::fabs(dy) > 0.01f) {
+                    ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + dy, 0.0f, maxScroll));
+                    st.velocity = st.velocity * 0.35f + (dy / std::max(io.DeltaTime, 1.0f / 240.0f)) * 0.65f;
+                }
+            }
+            st.last_pos = io.MousePos;
+        } else {
+            if (st.dragging) st.suppress_clicks = true;
+            st.active = st.dragging = false;
+        }
+    } else if (!ImGui::IsMouseDown(0) && std::fabs(st.velocity) > 8.0f && maxScroll > 1.0f) {
+        const float dt = std::clamp(io.DeltaTime, 1.0f / 240.0f, 0.05f);
+        const float nextY = ImGui::GetScrollY() + st.velocity * dt;
+        if (nextY <= 0.0f || nextY >= maxScroll) {
+            ImGui::SetScrollY(std::clamp(nextY, 0.0f, maxScroll));
+            st.velocity = 0.0f;
+        } else {
+            ImGui::SetScrollY(nextY);
+            st.velocity *= std::exp(-7.5f * dt);
+        }
+    } else if (!ImGui::IsMouseDown(0)) {
+        st.velocity = 0.0f;
+        st.slider_locked = false;
+    }
+}
+
 static bool DrawToggleRow(ImDrawList* dl, const char* id, const char* label, bool& val,
-                          float w, float h, float S, ImU32 accent, ImU32 ink, ImU32 trackBg, bool dark, float op) {
+                          float w, float h, float S, ImU32 accent, ImU32 ink, ImU32 trackBg,
+                          bool dark, float op, const ScrollState& sc) {
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
-    if (clicked) { val = !val; g_eng.cfg_dirty.store(true, std::memory_order_release); }
-    DrawUiText(dl, ImVec2(p0.x + 4.0f * S, p0.y + (h - 14.0f * S) * 0.5f), 13.5f * S, ink, label, false);
-    const float pw = 38.0f * S, ph = 21.0f * S;
-    const ImVec2 sp0(p0.x + w - pw - 4.0f * S, p0.y + (h - ph) * 0.5f);
+    const ImVec2 p1(p0.x + w, p0.y + h);
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool tap = IsScrollSafeTap(sc);
+    if (tap) { val = !val; g_eng.cfg_dirty.store(true, std::memory_order_release); }
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDown(0) && !sc.dragging) {
+        dl->AddRectFilled(p0, p1, WithAlphaU32(accent, 0.11f * op), 10.0f * S);
+    }
+    const float cy = p0.y + h * 0.5f;
+    const float fsz = 14.2f * S;
+    const ImVec2 tsz = CalcTextSz(label, fsz, true);
+    DrawUiText(dl, ImVec2(p0.x + 6.0f * S, cy - tsz.y * 0.5f), fsz, ink, label, true);
+    const float pw = 46.0f * S, ph = 26.0f * S;
+    const ImVec2 sp0(p1.x - pw - 6.0f * S, cy - ph * 0.5f);
     const ImVec2 sp1(sp0.x + pw, sp0.y + ph);
     dl->AddRectFilled(sp0, sp1, val ? WithAlphaU32(accent, op) : trackBg, ph * 0.5f);
     const float r = ph * 0.39f;
     const float kx = val ? (sp1.x - ph * 0.5f) : (sp0.x + ph * 0.5f);
-    dl->AddCircleFilled(ImVec2(kx, sp0.y + ph * 0.5f), r, dark ? IM_COL32(250, 250, 255, 255) : IM_COL32(255, 255, 255, 255), 16);
-    return clicked;
+    dl->AddCircleFilled(ImVec2(kx, cy + 1.0f), r, IM_COL32(0, 0, 0, 42), 18);
+    dl->AddCircleFilled(ImVec2(kx, cy), r, IM_COL32(255, 255, 255, 255), 18);
+    const ImU32 divC = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 34, 58, 255), (dark ? 0.08f : 0.07f) * op);
+    dl->AddLine(ImVec2(p0.x + 4.0f * S, p1.y), ImVec2(p1.x - 4.0f * S, p1.y), divC, 1.0f);
+    return tap;
 }
 
 static void DrawSliderRow(ImDrawList* dl, const char* id, const char* label, float& val, float vmin, float vmax,
-                          const char* fmt, float w, float S, ImU32 accent, ImU32 ink, ImU32 muted, ImU32 trackBg, float op) {
+                          const char* fmt, float w, float S, ImU32 accent, ImU32 ink, ImU32 muted,
+                          ImU32 trackBg, float op, ScrollState& sc) {
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const float h = 38.0f * S;
+    const float h = 48.0f * S;
     ImGui::InvisibleButton(id, ImVec2(w, h));
-    if (ImGui::IsItemActive()) {
-        const float mx = ImGui::GetIO().MousePos.x;
-        const float t = std::clamp((mx - p0.x) / std::max(1.0f, w), 0.0f, 1.0f);
-        val = vmin + t * (vmax - vmin);
-        g_eng.cfg_dirty.store(true, std::memory_order_release);
+    if (ImGui::IsItemActive() && !sc.dragging) {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        const float dx = std::fabs(mp.x - sc.start_pos.x);
+        const float dy = std::fabs(mp.y - sc.start_pos.y);
+        if (dx > 5.0f * S && dx >= dy) sc.slider_locked = true;
+        if (sc.slider_locked || (dx < 6.0f * S && dy < 10.0f * S)) {
+            const float tL = p0.x + 8.0f * S, tR = p0.x + w - 8.0f * S;
+            const float t = std::clamp((mp.x - tL) / std::max(1.0f, tR - tL), 0.0f, 1.0f);
+            val = vmin + t * (vmax - vmin);
+            g_eng.cfg_dirty.store(true, std::memory_order_release);
+        }
     }
-    DrawUiText(dl, ImVec2(p0.x + 4.0f * S, p0.y + 2.0f * S), 12.6f * S, ink, label, false);
+    DrawUiText(dl, ImVec2(p0.x + 6.0f * S, p0.y + 4.0f * S), 13.0f * S, ink, label, true);
     char vb[32]; std::snprintf(vb, sizeof(vb), fmt, val);
-    ImFont* f = g_eng.body_font ? g_eng.body_font : ImGui::GetFont();
-    const ImVec2 vsz = f->CalcTextSizeA(12.2f * S, FLT_MAX, 0.0f, vb);
-    DrawUiText(dl, ImVec2(p0.x + w - vsz.x - 4.0f * S, p0.y + 2.0f * S), 12.2f * S, muted, vb, false);
-    const float ty = p0.y + 25.0f * S;
+    const ImVec2 vsz = CalcTextSz(vb, 12.8f * S, true);
+    DrawUiText(dl, ImVec2(p0.x + w - vsz.x - 6.0f * S, p0.y + 4.0f * S), 12.8f * S, WithAlphaU32(accent, op), vb, true);
+    const float ty = p0.y + 32.0f * S;
+    const float tL = p0.x + 8.0f * S, tR = p0.x + w - 8.0f * S;
     const float t = std::clamp((val - vmin) / std::max(0.001f, vmax - vmin), 0.0f, 1.0f);
-    dl->AddRectFilled(ImVec2(p0.x + 4.0f * S, ty - 3.0f * S), ImVec2(p0.x + w - 4.0f * S, ty + 3.0f * S), trackBg, 3.0f * S);
-    dl->AddRectFilled(ImVec2(p0.x + 4.0f * S, ty - 3.0f * S), ImVec2(p0.x + 4.0f * S + (w - 8.0f * S) * t, ty + 3.0f * S), WithAlphaU32(accent, op), 3.0f * S);
-    dl->AddCircleFilled(ImVec2(p0.x + 4.0f * S + (w - 8.0f * S) * t, ty), 7.0f * S, WithAlphaU32(accent, op), 16);
+    dl->AddRectFilled(ImVec2(tL, ty - 3.5f * S), ImVec2(tR, ty + 3.5f * S), trackBg, 3.5f * S);
+    dl->AddRectFilled(ImVec2(tL, ty - 3.5f * S), ImVec2(tL + (tR - tL) * t, ty + 3.5f * S), WithAlphaU32(accent, op), 3.5f * S);
+    dl->AddCircleFilled(ImVec2(tL + (tR - tL) * t, ty), 8.5f * S, WithAlphaU32(accent, op), 18);
+    dl->AddCircleFilled(ImVec2(tL + (tR - tL) * t, ty), 4.0f * S, IM_COL32(255, 255, 255, 255), 14);
+    (void)muted;
 }
 
 static bool DrawPillBtn(ImDrawList* dl, const char* id, const char* label, float w, float h, float S,
-                        ImU32 bg, ImU32 fg, ImU32 border) {
+                        ImU32 bg, ImU32 fg, ImU32 border, const ScrollState* sc = nullptr) {
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
-    dl->AddRectFilled(p0, ImVec2(p0.x + w, p0.y + h), bg, 10.0f * S);
-    if (border) dl->AddRect(p0, ImVec2(p0.x + w, p0.y + h), border, 10.0f * S, 0, 1.0f);
-    ImFont* f = g_eng.body_font ? g_eng.body_font : ImGui::GetFont();
-    const ImVec2 tsz = f->CalcTextSizeA(12.6f * S, FLT_MAX, 0.0f, label);
-    DrawUiText(dl, ImVec2(p0.x + (w - tsz.x) * 0.5f, p0.y + (h - tsz.y) * 0.5f), 12.6f * S, fg, label, true);
-    return clicked;
+    const ImVec2 p1(p0.x + w, p0.y + h);
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool tap = sc ? IsScrollSafeTap(*sc) : (ImGui::IsItemHovered() && ImGui::IsMouseReleased(0));
+    const bool pressed = ImGui::IsItemHovered() && ImGui::IsMouseDown(0) && (!sc || !sc->dragging);
+    dl->AddRectFilled(p0, p1, pressed ? WithAlphaU32(bg, 0.80f) : bg, h * 0.34f);
+    if (border) dl->AddRect(p0, p1, border, h * 0.34f, 0, 1.1f);
+    const ImVec2 tsz = CalcTextSz(label, 13.2f * S, true);
+    DrawUiText(dl, ImVec2(p0.x + (w - tsz.x) * 0.5f, p0.y + (h - tsz.y) * 0.5f), 13.2f * S, fg, label, true);
+    return tap;
 }
 
 // =========================================================================
@@ -1352,32 +1520,93 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
     ImDrawList* fg = ImGui::GetForegroundDrawList();
     const bool dark = IsDarkTheme(cfg.theme_id);
     const ImU32 accent = ThemeAccentCol(cfg.theme_id);
-    const float op = cfg.ui_alpha;
+    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
 
-    // 1. Dynamic Island Pill (top-center, tap to toggle menu)
-    const float pillW = 148.0f * S, pillH = 30.0f * S;
-    const ImVec2 pp0((sw - pillW) * 0.5f, 10.0f * S);
-    ImGui::SetNextWindowPos(pp0, ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(pillW, pillH), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    if (ImGui::Begin("##codm_island", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar)) {
-        if (ImGui::InvisibleButton("##codm_pill_btn", ImVec2(pillW, pillH))) {
-            cfg.menu_open = !cfg.menu_open;
-            g_eng.cfg_dirty.store(true, std::memory_order_release);
+    // 0. Draggable 2D Radar touch zone (when radar is ON)
+    if (cfg.radar_enabled && ws.has_local_pos && g_eng.radar_x >= 0.0f) {
+        const float rsz = cfg.radar_size * S;
+        ImGui::SetNextWindowPos(ImVec2(g_eng.radar_x, g_eng.radar_y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(rsz, rsz), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        if (ImGui::Begin("##codm_radar_drag", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::InvisibleButton("##codm_radar_hit", ImVec2(rsz, rsz));
+            if (ImGui::IsItemActivated()) {
+                g_eng.dragging_radar = true;
+                g_eng.radar_off_x = ImGui::GetIO().MousePos.x - g_eng.radar_x;
+                g_eng.radar_off_y = ImGui::GetIO().MousePos.y - g_eng.radar_y;
+            }
+            if (g_eng.dragging_radar) {
+                if (ImGui::IsMouseDown(0)) {
+                    g_eng.radar_x = ImGui::GetIO().MousePos.x - g_eng.radar_off_x;
+                    g_eng.radar_y = ImGui::GetIO().MousePos.y - g_eng.radar_off_y;
+                } else {
+                    g_eng.dragging_radar = false;
+                }
+            }
         }
-        const ImU32 pbg = WithAlphaU32(dark ? IM_COL32(18, 22, 32, 240) : IM_COL32(250, 252, 255, 242), op);
-        const ImU32 pfg = dark ? IM_COL32(246, 248, 255, 255) : IM_COL32(20, 24, 34, 255);
-        fg->AddRectFilled(pp0, ImVec2(pp0.x + pillW, pp0.y + pillH), pbg, pillH * 0.5f);
-        fg->AddRect(pp0, ImVec2(pp0.x + pillW, pp0.y + pillH), WithAlphaU32(accent, 0.7f * op), pillH * 0.5f, 0, 1.2f);
-        fg->AddCircleFilled(ImVec2(pp0.x + 14.0f * S, pp0.y + pillH * 0.5f), 4.2f * S,
-                            ws.codm_pid > 0 ? IM_COL32(58, 218, 128, 255) : IM_COL32(246, 178, 56, 255), 14);
-        DrawUiText(fg, ImVec2(pp0.x + 25.0f * S, pp0.y + (pillH - 13.0f * S) * 0.5f), 13.0f * S, pfg, "BYTE CODM", true);
+        ImGui::End();
+        ImGui::PopStyleVar(2);
     }
-    ImGui::End();
-    ImGui::PopStyleVar(2);
+
+    // 1. Big, Easy-to-Tap, Draggable Dynamic Island Pill (246x46 + 12px invisible touch halo!)
+    {
+        const float pillW = 246.0f * S, pillH = 46.0f * S, halo = 12.0f * S;
+        const ImVec2 winSz(pillW + halo * 2.0f, pillH + halo * 2.0f);
+        const float baseX = (sw - winSz.x) * 0.5f;
+        const float baseY = 14.0f * S;
+        const ImVec2 winPos(std::clamp(baseX + g_eng.pill_off_x, 2.0f, std::max(2.0f, sw - winSz.x - 2.0f)),
+                            std::clamp(baseY + g_eng.pill_off_y, 2.0f, std::max(2.0f, sh - winSz.y - 2.0f)));
+
+        ImGui::SetNextWindowPos(winPos, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(winSz, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        if (ImGui::Begin("##codm_island", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            // Full window (pill + 12px touch halo) is tappable for effortless thumb hits!
+            ImGui::SetCursorScreenPos(winPos);
+            ImGui::InvisibleButton("##codm_pill_btn", winSz);
+            if (ImGui::IsItemActivated()) g_eng.dragging_pill = false;
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 12.0f * S)) {
+                g_eng.dragging_pill = true;
+                g_eng.pill_off_x += ImGui::GetIO().MouseDelta.x;
+                g_eng.pill_off_y += ImGui::GetIO().MouseDelta.y;
+            }
+            if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(0) && !g_eng.dragging_pill) {
+                cfg.menu_open = !cfg.menu_open;
+                g_eng.cfg_dirty.store(true, std::memory_order_release);
+            }
+
+            const ImVec2 p(winPos.x + halo, winPos.y + halo);
+            const ImVec2 q(p.x + pillW, p.y + pillH);
+            const ImU32 fill = WithAlphaU32(IM_COL32(16, 18, 26, 255), 0.95f * op);
+            const ImU32 brd  = WithAlphaU32(cfg.menu_open ? accent : IM_COL32(255, 255, 255, 255),
+                                            (cfg.menu_open ? 0.80f : 0.18f) * op);
+            const ImU32 inkP = WithAlphaU32(IM_COL32(246, 248, 254, 255), 0.98f * op);
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            DrawStudioRect(d, p, q, pillH * 0.5f, fill, brd, 1.35f, true, op, true);
+
+            const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
+            const float lpx = 15.0f * S;
+            const ImVec2 tsz = CalcTextSz(lbl, lpx, true);
+            const float dotR = 4.6f * S;
+            const float totalW = dotR * 2.0f + 10.0f * S + tsz.x;
+            const float sx = p.x + (pillW - totalW) * 0.5f;
+            const float cy = p.y + pillH * 0.5f;
+            const ImU32 dotCol = (g_eng.record_pid.load() > 0)
+                ? WithAlphaU32(IM_COL32(255, 68, 84, 255), op)
+                : (ws.codm_pid > 0 ? WithAlphaU32(IM_COL32(74, 222, 128, 255), op)
+                                   : WithAlphaU32(IM_COL32(246, 178, 56, 255), op));
+            d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 16);
+            DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, inkP, lbl, true);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
 
     // 2. Toast banner
     {
@@ -1398,11 +1627,11 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
 
     if (!cfg.menu_open) return;
 
-    const float mw = std::min(sw - 28.0f * S, 620.0f * S);
-    const float mh = std::min(sh - 96.0f * S, 420.0f * S);
-    if (g_eng.menu_x < 0.0f) { g_eng.menu_x = (sw - mw) * 0.5f; g_eng.menu_y = (sh - mh) * 0.5f; }
+    const float mw = std::min(sw - 22.0f * S, 660.0f * S);
+    const float mh = std::min(sh - 96.0f * S, 456.0f * S);
+    if (g_eng.menu_x < 0.0f) { g_eng.menu_x = (sw - mw) * 0.5f; g_eng.menu_y = std::max(72.0f * S, (sh - mh) * 0.5f); }
     g_eng.menu_x = std::clamp(g_eng.menu_x, 8.0f * S, std::max(8.0f * S, sw - mw - 8.0f * S));
-    g_eng.menu_y = std::clamp(g_eng.menu_y, 44.0f * S, std::max(44.0f * S, sh - mh - 8.0f * S));
+    g_eng.menu_y = std::clamp(g_eng.menu_y, 68.0f * S, std::max(68.0f * S, sh - mh - 8.0f * S));
 
     const ImVec2 pos(g_eng.menu_x, g_eng.menu_y);
     const ImU32 cardBg  = WithAlphaU32(dark ? IM_COL32(18, 22, 32, 246) : IM_COL32(248, 250, 255, 246), op);
@@ -1421,13 +1650,12 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(pos, ImVec2(pos.x + mw, pos.y + mh), cardBg, 18.0f * S);
-        dl->AddRect(pos, ImVec2(pos.x + mw, pos.y + mh), border, 18.0f * S, 0, 1.2f);
+        DrawStudioRect(dl, pos, ImVec2(pos.x + mw, pos.y + mh), 18.0f * S, cardBg, border, 1.25f, dark, op, true);
 
-        // Top Bar (Drag handle + Tabs)
-        const float topH = 48.0f * S;
+        // Top Bar (Drag handle + Generous Pill Tabs)
+        const float topH = 54.0f * S;
         ImGui::SetCursorScreenPos(pos);
-        ImGui::InvisibleButton("##codm_drag_bar", ImVec2(140.0f * S, topH));
+        ImGui::InvisibleButton("##codm_drag_bar", ImVec2(170.0f * S, topH));
         if (ImGui::IsItemActivated()) {
             g_eng.dragging_menu = true;
             g_eng.drag_off_x = ImGui::GetIO().MousePos.x - g_eng.menu_x;
@@ -1441,142 +1669,179 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 16.0f * S, pos.y + 15.0f * S), 15.5f * S, ink, "BYTE CODM · 3.1", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "BYTE CODM · 3.2", true);
 
         static const char* kTabs[4] = { "Home", "Visuals", "Radar", "Settings" };
-        const float tabW = 78.0f * S, tabH = 28.0f * S;
-        float tx = pos.x + mw - (4 * tabW + 3 * 6.0f * S) - 16.0f * S;
+        const float tabW = 86.0f * S, tabH = 34.0f * S;
+        float tx = pos.x + mw - (4 * tabW + 3 * 6.0f * S) - 14.0f * S;
         for (int i = 0; i < 4; ++i) {
             const bool sel = (cfg.active_page == i);
             ImGui::SetCursorScreenPos(ImVec2(tx, pos.y + 10.0f * S));
             char tid[24]; std::snprintf(tid, sizeof(tid), "##ctab_%d", i);
             if (DrawPillBtn(dl, tid, kTabs[i], tabW, tabH, S,
                             sel ? WithAlphaU32(accent, op) : panelBg,
-                            sel ? IM_COL32(255, 255, 255, 255) : ink, sel ? 0 : border)) {
+                            sel ? IM_COL32(255, 255, 255, 255) : ink, sel ? 0 : border, nullptr)) {
                 cfg.active_page = i;
             }
             tx += tabW + 6.0f * S;
         }
 
-        // Body (Two-column layout)
+        // Body (Two scroll-enabled columns with kinetic finger-drag scroll!)
         const float pad = 14.0f * S;
-        const float bodyY = pos.y + topH + 6.0f * S;
+        const float bodyY = pos.y + topH + 4.0f * S;
         const float bodyH = mh - topH - 18.0f * S;
         const float colW = (mw - pad * 3.0f) * 0.5f;
 
-        dl->AddRectFilled(ImVec2(pos.x + pad, bodyY), ImVec2(pos.x + pad + colW, bodyY + bodyH), panelBg, 14.0f * S);
-        dl->AddRectFilled(ImVec2(pos.x + pad * 2.0f + colW, bodyY), ImVec2(pos.x + mw - pad, bodyY + bodyH), panelBg, 14.0f * S);
+        const ImVec2 lp0(pos.x + pad, bodyY);
+        const ImVec2 rp0(pos.x + pad * 2.0f + colW, bodyY);
+        dl->AddRectFilled(lp0, ImVec2(lp0.x + colW, bodyY + bodyH), panelBg, 14.0f * S);
+        dl->AddRectFilled(rp0, ImVec2(rp0.x + colW, bodyY + bodyH), panelBg, 14.0f * S);
 
-        ImGui::SetCursorScreenPos(ImVec2(pos.x + pad + 10.0f * S, bodyY + 10.0f * S));
-        if (ImGui::BeginChild("##codm_left", ImVec2(colW - 20.0f * S, bodyH - 20.0f * S), false)) {
+        const ImVec2 lPanePos(lp0.x + 10.0f * S, bodyY + 10.0f * S);
+        const ImVec2 lPaneSz(colW - 20.0f * S, bodyH - 20.0f * S);
+        ImGui::SetCursorScreenPos(lPanePos);
+        if (ImGui::BeginChild("##codm_left", lPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
+            UpdateSmoothTouchScroll(g_eng.scroll_l, lPanePos, lPaneSz, S, cfg.active_page);
             ImDrawList* ld = ImGui::GetWindowDrawList();
-            const float lw = colW - 24.0f * S;
-            const float rh = 34.0f * S;
+            const float lw = lPaneSz.x - 4.0f * S;
+            const float rh = 46.0f * S;
             if (cfg.active_page == 0) {
                 char buf[128];
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.0f * S, ink, "Live Engine Telemetry", true);
-                ImGui::Dummy(ImVec2(1, 22.0f * S));
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Live Engine Telemetry", true);
+                ImGui::Dummy(ImVec2(1, 24.0f * S));
                 std::snprintf(buf, sizeof(buf), "Status: %s", ws.status.c_str());
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, buf); ImGui::Dummy(ImVec2(1, 18.0f * S));
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, muted, buf); ImGui::Dummy(ImVec2(1, 19.0f * S));
                 std::snprintf(buf, sizeof(buf), "PID: %d (%s)", ws.codm_pid, ws.pkg_name.empty() ? "none" : ws.pkg_name.c_str());
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, buf); ImGui::Dummy(ImVec2(1, 18.0f * S));
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, muted, buf); ImGui::Dummy(ImVec2(1, 19.0f * S));
                 std::snprintf(buf, sizeof(buf), "Offsets INI: %s (%s)", ws.ini_loaded ? "LOADED" : "DEFAULTS",
                               ws.ini_ver.empty() ? "1.6.59" : ws.ini_ver.c_str());
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, ws.ini_loaded ? IM_COL32(48, 200, 118, 255) : muted, buf);
-                ImGui::Dummy(ImVec2(1, 18.0f * S));
-                std::snprintf(buf, sizeof(buf), "VP:%s | Enemies:%zu (raw=%d a=%d d=%d p=%d)", ws.has_vp ? "OK" : "OFF", ws.enemies.size(), ws.raw_list_cnt, ws.drop_alive, ws.drop_dead, ws.drop_pos);
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, buf); ImGui::Dummy(ImVec2(1, 24.0f * S));
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, ws.ini_loaded ? IM_COL32(48, 200, 118, 255) : muted, buf);
+                ImGui::Dummy(ImVec2(1, 19.0f * S));
+                std::snprintf(buf, sizeof(buf), "VP:%s | Enemies:%zu (raw=%d a=%d d=%d p=%d)",
+                              ws.has_vp ? "OK" : "OFF", ws.enemies.size(), ws.raw_list_cnt, ws.drop_alive, ws.drop_dead, ws.drop_pos);
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, buf); ImGui::Dummy(ImVec2(1, 26.0f * S));
 
-                if (DrawPillBtn(ld, "##p_combat", "Quick Preset: Combat ESP", lw, 38.0f * S, S, WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0)) {
+                if (DrawPillBtn(ld, "##p_combat", "Quick Preset: Combat ESP", lw, 44.0f * S, S,
+                                WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_l)) {
                     cfg.esp_enabled = true; cfg.esp_box = true; cfg.esp_skeleton = true;
                     cfg.esp_health = true; cfg.esp_name = true; cfg.esp_distance = true;
                     cfg.esp_count = true; cfg.esp_alert = true;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                     SetToast("Preset: Combat ESP ON");
                 }
-                ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(ld, "##p_alloff", "Panic: All OFF (Zero Idle)", lw, 38.0f * S, S, trackBg, ink, border)) {
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
+                if (DrawPillBtn(ld, "##p_alloff", "Panic: All OFF (Zero Idle)", lw, 44.0f * S, S,
+                                trackBg, ink, border, &g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.radar_enabled = false; cfg.esp_threat_warn = false;
                     cfg.crosshair_fov = false;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                     SetToast("All features OFF (Idle)");
                 }
             } else if (cfg.active_page == 1) {
-                DrawToggleRow(ld, "##v_en",   "Master ESP",       cfg.esp_enabled, lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##v_box",  "2D Box",           cfg.esp_box,     lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##v_fill", "Filled Box",       cfg.esp_filled_box, lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##v_skel", "3D Skeleton",      cfg.esp_skeleton, lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##v_hp",   "Health Bar",       cfg.esp_health,  lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##v_nm",   "Player Name",      cfg.esp_name,    lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##v_dist", "Distance",         cfg.esp_distance, lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##v_skl",  "BR Class / Skill", cfg.esp_skill,   lw, rh, S, accent, ink, trackBg, dark, op);
+                DrawToggleRow(ld, "##v_en",   "Master ESP",       cfg.esp_enabled,    lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_box",  "2D Box",           cfg.esp_box,        lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_fill", "Filled Box",       cfg.esp_filled_box, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_skel", "3D Skeleton",      cfg.esp_skeleton,   lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_hp",   "Health Bar",       cfg.esp_health,     lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_nm",   "Player Name",      cfg.esp_name,       lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_dist", "Distance",         cfg.esp_distance,   lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_skl",  "BR Class / Skill", cfg.esp_skill,      lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
-                DrawToggleRow(ld, "##r_en",   "2D Circular Radar", cfg.radar_enabled, lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##r_rot",  "Rotate With View",  cfg.radar_rotate,  lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawSliderRow(ld, "##r_rng",  "Radar Range",       cfg.radar_range, 40.0f, 320.0f, "%.0fm", lw, S, accent, ink, muted, trackBg, op);
-                DrawSliderRow(ld, "##r_sz",   "Radar Size",        cfg.radar_size, 120.0f, 280.0f, "%.0fpx", lw, S, accent, ink, muted, trackBg, op);
+                DrawToggleRow(ld, "##r_en",   "2D Circular Radar", cfg.radar_enabled, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##r_rot",  "Rotate With View",  cfg.radar_rotate,  lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawSliderRow(ld, "##r_rng",  "Radar Range",       cfg.radar_range, 40.0f, 320.0f, "%.0fm",  lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##r_sz",   "Radar Size",        cfg.radar_size, 120.0f, 280.0f, "%.0fpx", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
             } else {
-                DrawToggleRow(ld, "##s_sp",   "Streamproof",      cfg.streamproof,    lw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(ld, "##s_td",   "Touch Debug Dot",  cfg.show_touch_dot, lw, rh, S, accent, ink, trackBg, dark, op);
-                if (DrawToggleRow(ld, "##s_st", "Stretch Screen", cfg.stretch_enabled, lw, rh, S, accent, ink, trackBg, dark, op)) {
+                DrawToggleRow(ld, "##s_sp",   "Streamproof",      cfg.streamproof,    lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##s_td",   "Touch Debug Dot",  cfg.show_touch_dot, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                if (DrawToggleRow(ld, "##s_st", "Stretch Screen", cfg.stretch_enabled, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l)) {
                     ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
                 }
-                DrawSliderRow(ld, "##s_op",   "UI Opacity",       cfg.ui_alpha, 0.50f, 1.0f, "%.2f", lw, S, accent, ink, muted, trackBg, op);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawSliderRow(ld, "##s_op",   "UI Opacity",       cfg.ui_alpha, 0.55f, 1.0f, "%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                static const char* kRotLbl[5] = { "Touch Rot: Auto", "Touch Rot: 0 deg", "Touch Rot: 90 deg", "Touch Rot: 180 deg", "Touch Rot: 270 deg" };
+                const int ridx = std::clamp(cfg.touch_rot_override + 1, 0, 4);
+                if (DrawPillBtn(ld, "##s_rot", kRotLbl[ridx], lw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.touch_rot_override = (cfg.touch_rot_override >= 3) ? -1 : (cfg.touch_rot_override + 1);
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
             }
+            ImGui::Dummy(ImVec2(1, 10.0f * S));
         }
         ImGui::EndChild();
 
-        ImGui::SetCursorScreenPos(ImVec2(pos.x + pad * 2.0f + colW + 10.0f * S, bodyY + 10.0f * S));
-        if (ImGui::BeginChild("##codm_right", ImVec2(colW - 20.0f * S, bodyH - 20.0f * S), false)) {
+        const ImVec2 rPanePos(rp0.x + 10.0f * S, bodyY + 10.0f * S);
+        const ImVec2 rPaneSz(colW - 20.0f * S, bodyH - 20.0f * S);
+        ImGui::SetCursorScreenPos(rPanePos);
+        if (ImGui::BeginChild("##codm_right", rPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
+            UpdateSmoothTouchScroll(g_eng.scroll_r, rPanePos, rPaneSz, S, cfg.active_page);
             ImDrawList* rd = ImGui::GetWindowDrawList();
-            const float rw = colW - 24.0f * S;
-            const float rh = 34.0f * S;
+            const float rw = rPaneSz.x - 4.0f * S;
+            const float rh = 46.0f * S;
             if (cfg.active_page == 0) {
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.0f * S, ink, "Quick Actions", true);
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Quick Actions", true);
                 ImGui::Dummy(ImVec2(1, 24.0f * S));
-                if (DrawPillBtn(rd, "##h_ini", "Reload Offsets + Skills INI", rw, 38.0f * S, S, WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0)) {
+                if (DrawPillBtn(rd, "##h_ini", "Reload Offsets + Skills INI", rw, 42.0f * S, S,
+                                WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
                     g_eng.reload_ini_req.store(true, std::memory_order_release);
                 }
-                ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(rd, "##h_sav", "Save Config", rw, 38.0f * S, S, trackBg, ink, border)) {
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
+                if (DrawPillBtn(rd, "##h_sav", "Save Config", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
                     SaveConfigToFile(cfg);
                 }
-                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
                 const bool isRec = (g_eng.record_pid.load() > 0);
-                if (DrawPillBtn(rd, "##h_rec", isRec ? "Stop Screen Record" : "Start Screen Record", rw, 38.0f * S, S,
-                                isRec ? IM_COL32(226, 56, 72, 255) : trackBg, isRec ? IM_COL32(255, 255, 255, 255) : ink, border)) {
+                if (DrawPillBtn(rd, "##h_rec", isRec ? "Stop Screen Record" : "Start Screen Record", rw, 42.0f * S, S,
+                                isRec ? IM_COL32(226, 56, 72, 255) : trackBg,
+                                isRec ? IM_COL32(255, 255, 255, 255) : ink, border, &g_eng.scroll_r)) {
                     ToggleRootScreenRecord();
                 }
-                ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(rd, "##h_prb", "Dump Live Probe", rw, 38.0f * S, S, trackBg, ink, border)) {
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
+                if (DrawPillBtn(rd, "##h_prb", "Dump Live Probe", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
                     g_eng.dump_probe_req.store(true, std::memory_order_release);
                 }
             } else if (cfg.active_page == 1) {
-                DrawToggleRow(rd, "##v_ln",   "Snaplines",        cfg.esp_line,        rw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(rd, "##v_cnt",  "Enemy Counter",    cfg.esp_count,       rw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(rd, "##v_alrt", "Offscreen Arrows", cfg.esp_alert,       rw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(rd, "##v_thr",  "Threat Warning",   cfg.esp_threat_warn, rw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(rd, "##v_hb",   "Hide Bots",        cfg.esp_hide_bots,   rw, rh, S, accent, ink, trackBg, dark, op);
-                DrawToggleRow(rd, "##v_xh",   "Crosshair / FOV",  cfg.crosshair_fov,   rw, rh, S, accent, ink, trackBg, dark, op);
-                DrawSliderRow(rd, "##v_md",   "Max ESP Distance", cfg.max_dist, 60.0f, 500.0f, "%.0fm", rw, S, accent, ink, muted, trackBg, op);
-                DrawSliderRow(rd, "##v_st",   "Skeleton Width",   cfg.skel_thick, 1.0f, 3.5f, "%.1fpx", rw, S, accent, ink, muted, trackBg, op);
+                DrawToggleRow(rd, "##v_ln",   "Snaplines",        cfg.esp_line,        rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_cnt",  "Enemy Counter",    cfg.esp_count,       rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_alrt", "Offscreen Arrows", cfg.esp_alert,       rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_thr",  "Threat Warning",   cfg.esp_threat_warn, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_hb",   "Hide Bots",        cfg.esp_hide_bots,   rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_xh",   "Crosshair / FOV",  cfg.crosshair_fov,   rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                if (DrawPillBtn(rd, "##v_bst", cfg.esp_box_style == 0 ? "Box Style: Corner" : "Box Style: Full Box",
+                                rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.esp_box_style = (cfg.esp_box_style == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                static const char* kLineLbl[3] = { "Snapline: Top", "Snapline: Center", "Snapline: Bottom" };
+                if (DrawPillBtn(rd, "##v_lnt", kLineLbl[std::clamp(cfg.esp_line_target, 0, 2)],
+                                rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.esp_line_target = (cfg.esp_line_target + 1) % 3;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                DrawSliderRow(rd, "##v_md", "Max ESP Distance", cfg.max_dist, 60.0f, 500.0f, "%.0fm", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##v_st", "Skeleton Width",   cfg.skel_thick, 1.0f, 3.5f, "%.1fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.0f * S, ink, "Radar Position", true);
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Radar Position (or Drag)", true);
                 ImGui::Dummy(ImVec2(1, 24.0f * S));
-                if (DrawPillBtn(rd, "##r_tl", "Top-Left", rw, 36.0f * S, S, trackBg, ink, border)) {
+                if (DrawPillBtn(rd, "##r_tl", "Snap Top-Left", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
                     g_eng.radar_x = 24.0f * S; g_eng.radar_y = 90.0f * S;
                 }
-                ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(rd, "##r_tr", "Top-Right", rw, 36.0f * S, S, trackBg, ink, border)) {
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
+                if (DrawPillBtn(rd, "##r_tr", "Snap Top-Right", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
                     g_eng.radar_x = sw - cfg.radar_size * S - 24.0f * S; g_eng.radar_y = 90.0f * S;
                 }
-                ImGui::Dummy(ImVec2(1, 8.0f * S));
-                DrawSliderRow(rd, "##r_td", "Threat Alert Dist", cfg.threat_dist_m, 10.0f, 80.0f, "%.0fm", rw, S, accent, ink, muted, trackBg, op);
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
+                DrawSliderRow(rd, "##r_td", "Threat Alert Dist", cfg.threat_dist_m, 10.0f, 80.0f, "%.0fm", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
             } else {
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.0f * S, ink, "Studio Theme", true);
-                ImGui::Dummy(ImVec2(1, 20.0f * S));
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Studio Theme", true);
+                ImGui::Dummy(ImVec2(1, 22.0f * S));
                 static const char* kTh[THEME_COUNT] = { "Dawn", "Sky", "Night", "Amber", "Cyan", "Emerald", "Light Glass", "Sakura" };
-                const float tw = (rw - 8.0f * S) * 0.5f, th = 30.0f * S;
+                const float tw = (rw - 8.0f * S) * 0.5f, th = 36.0f * S;
                 for (int ti = 0; ti < THEME_COUNT; ti += 2) {
                     const ImVec2 r0 = ImGui::GetCursorScreenPos();
                     for (int k = 0; k < 2 && (ti + k) < THEME_COUNT; ++k) {
@@ -1586,26 +1851,29 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                         const bool sel = (cfg.theme_id == idx);
                         if (DrawPillBtn(rd, bid, kTh[idx], tw, th, S,
                                         sel ? WithAlphaU32(ThemeAccentCol(idx), op) : trackBg,
-                                        sel ? IM_COL32(255, 255, 255, 255) : ink, sel ? 0 : border)) {
+                                        sel ? IM_COL32(255, 255, 255, 255) : ink, sel ? 0 : border, &g_eng.scroll_r)) {
                             cfg.theme_id = idx;
                         }
                     }
-                    ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + th + 6.0f * S));
+                    ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + th + 7.0f * S));
                 }
-                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
                 const ImVec2 b0 = ImGui::GetCursorScreenPos();
-                if (DrawPillBtn(rd, "##s_rst", "Reset Defaults", tw, 36.0f * S, S, trackBg, ink, border)) {
+                if (DrawPillBtn(rd, "##s_rst", "Reset Defaults", tw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
                     const int kt = cfg.theme_id; const float ka = cfg.ui_alpha;
                     cfg = OverlayConfig{}; cfg.menu_open = true; cfg.active_page = 3;
                     cfg.theme_id = kt; cfg.ui_alpha = ka;
+                    g_eng.pill_off_x = 0.0f; g_eng.pill_off_y = 0.0f;
                     ApplyStretchScreenState(false, 0);
                     SetToast("Defaults restored (All OFF)");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(b0.x + tw + 8.0f * S, b0.y));
-                if (DrawPillBtn(rd, "##s_exit", "Exit Overlay", tw, 36.0f * S, S, IM_COL32(220, 48, 66, 255), IM_COL32(255, 255, 255, 255), 0)) {
+                if (DrawPillBtn(rd, "##s_exit", "Exit Overlay", tw, 42.0f * S, S,
+                                IM_COL32(220, 48, 66, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
                     g_eng.exit_requested.store(true); g_eng.running.store(false);
                 }
             }
+            ImGui::Dummy(ImVec2(1, 10.0f * S));
         }
         ImGui::EndChild();
     }
@@ -1653,7 +1921,7 @@ static void RenderThreadMain() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    io.MouseDragThreshold = 4.0f;
+    io.MouseDragThreshold = 10.0f;
 
     ImFontConfig fc; fc.FontDataOwnedByAtlas = false; fc.OversampleH = 2; fc.OversampleV = 1;
     g_eng.body_font  = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(StudioUI::RegularFontData), StudioUI::RegularFontDataSize, 24.0f, &fc);
@@ -1691,13 +1959,26 @@ static void RenderThreadMain() {
         if (w <= 0 || h <= 0) { std::this_thread::sleep_for(std::chrono::milliseconds(16)); continue; }
         io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
 
+        // Frame-split touch drain: NEVER collapse down=true followed by down=false into the same ImGui frame!
+        // Guarantees Frame N sees hover+press and Frame N+1 sees hover+release on even a 10ms thumb tap.
         std::vector<TouchEvent> tevs;
+        bool has_more_touch = false;
         bool t_active = false; float t_x = 0.0f, t_y = 0.0f;
         {
             std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-            tevs.swap(g_eng.touch_queue);
             t_active = g_eng.touch_active; t_x = g_eng.last_touch_x; t_y = g_eng.last_touch_y;
+            if (!g_eng.touch_queue.empty()) {
+                size_t take = 0;
+                const bool first_down = g_eng.touch_queue[0].down;
+                while (take < g_eng.touch_queue.size() && g_eng.touch_queue[take].down == first_down) {
+                    ++take;
+                }
+                tevs.assign(g_eng.touch_queue.begin(), g_eng.touch_queue.begin() + static_cast<ptrdiff_t>(take));
+                g_eng.touch_queue.erase(g_eng.touch_queue.begin(), g_eng.touch_queue.begin() + static_cast<ptrdiff_t>(take));
+                has_more_touch = !g_eng.touch_queue.empty();
+            }
         }
+        if (has_more_touch) g_eng.touch_dirty.store(true, std::memory_order_release);
         for (const auto& te : tevs) {
             io.AddMousePosEvent(te.x, te.y);
             io.AddMouseButtonEvent(0, te.down);
@@ -1755,8 +2036,14 @@ static void RenderThreadMain() {
         }
 
         eglSwapBuffers(dpy, egl_surf);
-        if (!cfg.esp_enabled && !cfg.radar_enabled && !cfg.menu_open && !g_eng.touch_dirty.exchange(false)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const bool any_vis = cfg.esp_enabled || cfg.radar_enabled || cfg.menu_open || cfg.crosshair_fov || cfg.esp_threat_warn;
+        if (!any_vis && !has_more_touch && !g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel)) {
+            // Wake within <= 6ms the instant a finger touches the screen!
+            for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
+                if (g_eng.touch_dirty.load(std::memory_order_acquire) ||
+                    g_eng.cfg_dirty.load(std::memory_order_relaxed)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(6));
+            }
         }
     }
 
