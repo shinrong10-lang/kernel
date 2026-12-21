@@ -1,4 +1,4 @@
-// BYTE Engineering — Call of Duty: Mobile (Unity IL2CPP) Stage 3.0 Pure-External Visuals Overlay
+// BYTE Engineering — Call of Duty: Mobile (Unity IL2CPP) Stage 3.1 Pure-External Visuals Overlay
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Strict All-OFF on boot (True Zero-Background Idle: 0 ioctls / 0 /proc scans until enabled)
 // Shares ByteOverlayHost.java + StudioFonts + LUV/EUN StudioUI (EGL + GLES3 + Dear ImGui)
@@ -199,6 +199,12 @@ struct WorldSnapshot {
     bool has_local_pos = false;
     byte_mem::Vec3 local_pos{};
     std::string status = "Idle (All OFF)";
+    int raw_list_cnt = 0;
+    int drop_alive = 0;
+    int drop_dead = 0;
+    int drop_pos = 0;
+    int drop_dist = 0;
+    int drop_self = 0;
     std::vector<EnemySnap> enemies;
 };
 
@@ -747,7 +753,7 @@ static bool ReadPawnFieldTransform(const byte_mem::Client& cli, uint64_t pawn,
 static void DumpCodmLiveProbe(const WorldSnapshot& ws) {
     FILE* f = std::fopen(kProbeOutPath, "wb");
     if (!f) { SetToast("Probe dump failed"); return; }
-    std::fprintf(f, "=== BYTE CODM Stage 3.0 Live Probe (INI=%d Ver=%s) ===\n",
+    std::fprintf(f, "=== BYTE CODM Stage 3.1 Live Probe (INI=%d Ver=%s) ===\n",
                  ws.ini_loaded ? 1 : 0, ws.ini_ver.empty() ? "default" : ws.ini_ver.c_str());
     std::fprintf(f, "PID=%d Pkg=%s Unity=0x%llx MatchGame=0x%llx LocalPawn=0x%llx Cam=0x%llx HasVP=%d\n",
                  ws.codm_pid, ws.pkg_name.c_str(),
@@ -756,6 +762,9 @@ static void DumpCodmLiveProbe(const WorldSnapshot& ws) {
                  static_cast<unsigned long long>(ws.local_pawn),
                  static_cast<unsigned long long>(ws.native_cam),
                  ws.has_vp ? 1 : 0);
+    std::fprintf(f, "EnemyList: raw=%d drawn=%zu (drop: self=%d alive=%d dead=%d pos=%d dist=%d)\n",
+                 ws.raw_list_cnt, ws.enemies.size(),
+                 ws.drop_self, ws.drop_alive, ws.drop_dead, ws.drop_pos, ws.drop_dist);
     std::fprintf(f, "Enemies (%zu):\n", ws.enemies.size());
     for (const auto& e : ws.enemies) {
         std::fprintf(f, "  nick=%s bot=%d hp=%.0f/%.0f dist=%.1fm ult=%d wild=%d small=%d\n",
@@ -874,15 +883,36 @@ static void ReaderThreadMain() {
                 ws.local_pawn = byte_mem::Client::UntagUserPtr(ws.local_pawn);
             }
 
+            // In Story/PVE modes, LocalCtrl+0x70 can hold PVEPlayerController whose +0x78 is the real StoryPlayerPawn!
+            if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
+                ws.has_local_pos = ReadPawnFieldTransform(cli, ws.local_pawn, co.pawn_mesh, co, ws.local_pos);
+                if (!ws.has_local_pos) {
+                    ws.has_local_pos = ReadPawnFieldTransform(cli, ws.local_pawn, co.pawn_head_bone, co, ws.local_pos);
+                }
+                if (!ws.has_local_pos) {
+                    uint64_t unwrapped = 0;
+                    if (cli.Read<uint64_t>(ws.local_pawn + 0x78ULL, unwrapped)) {
+                        unwrapped = byte_mem::Client::UntagUserPtr(unwrapped);
+                        if (byte_mem::Client::IsLikelyUserPtr(unwrapped)) {
+                            byte_mem::Vec3 upos{};
+                            if (ReadPawnFieldTransform(cli, unwrapped, co.pawn_mesh, co, upos) ||
+                                ReadPawnFieldTransform(cli, unwrapped, co.pawn_head_bone, co, upos)) {
+                                ws.local_pawn = unwrapped;
+                                ws.local_pos = upos;
+                                ws.has_local_pos = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             uint32_t local_player_id = 0;
-            int32_t local_team_id = -1;
             if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
                 uint64_t lp_info = 0;
                 if (cli.Read<uint64_t>(ws.local_pawn + co.pawn_player_info, lp_info)) {
                     lp_info = byte_mem::Client::UntagUserPtr(lp_info);
                     if (byte_mem::Client::IsLikelyUserPtr(lp_info)) {
                         cli.Read<uint32_t>(lp_info + co.info_player_id, local_player_id);
-                        cli.Read<int32_t>(lp_info + co.info_team_id, local_team_id);
                     }
                 }
             }
@@ -903,12 +933,6 @@ static void ReaderThreadMain() {
                 }
             }
 
-            if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
-                ws.has_local_pos = ReadPawnFieldTransform(cli, ws.local_pawn, co.pawn_mesh, co, ws.local_pos);
-                if (!ws.has_local_pos) {
-                    ws.has_local_pos = ReadPawnFieldTransform(cli, ws.local_pawn, co.pawn_head_bone, co, ws.local_pos);
-                }
-            }
             if (!ws.has_local_pos && ws.has_cam_pos) {
                 ws.local_pos = ws.cam_pos;
                 ws.has_local_pos = true;
@@ -924,6 +948,7 @@ static void ReaderThreadMain() {
                         cli.Read<uint64_t>(list_ptr + 0x10ULL, items);
                         cli.Read<int32_t>(list_ptr + 0x18ULL, count);
                         items = byte_mem::Client::UntagUserPtr(items);
+                        ws.raw_list_cnt = count;
                         if (byte_mem::Client::IsLikelyUserPtr(items) && count > 0 && count <= 128) {
                             const int n = std::min(count, 64);
                             std::vector<uint64_t> pawns(static_cast<size_t>(n), 0ULL);
@@ -932,21 +957,24 @@ static void ReaderThreadMain() {
                                 for (int i = 0; i < n; ++i) {
                                     const uint64_t pawn = byte_mem::Client::UntagUserPtr(pawns[static_cast<size_t>(i)]);
                                     if (!byte_mem::Client::IsLikelyUserPtr(pawn)) continue;
-                                    if (ws.local_pawn != 0 && pawn == ws.local_pawn) continue;
+                                    if (ws.local_pawn != 0 && pawn == ws.local_pawn) { ++ws.drop_self; continue; }
 
                                     uint8_t alive = 0, is_bot = 0, is_dead = 0;
                                     cli.Read<uint8_t>(pawn + co.pawn_is_alive, alive);
-                                    if (alive == 0) continue;
+                                    if (alive == 0) { ++ws.drop_alive; continue; }
 
                                     uint64_t pinfo = 0;
                                     cli.Read<uint64_t>(pawn + co.pawn_player_info, pinfo);
                                     pinfo = byte_mem::Client::UntagUserPtr(pinfo);
                                     if (byte_mem::Client::IsLikelyUserPtr(pinfo)) {
                                         cli.Read<uint8_t>(pinfo + co.info_is_dead, is_dead);
-                                        if (is_dead != 0) continue;
+                                        if (is_dead != 0) { ++ws.drop_dead; continue; }
                                         if (local_player_id != 0) {
                                             uint32_t pid_val = 0;
-                                            if (cli.Read<uint32_t>(pinfo + co.info_player_id, pid_val) && pid_val == local_player_id) continue;
+                                            if (cli.Read<uint32_t>(pinfo + co.info_player_id, pid_val) && pid_val == local_player_id) {
+                                                ++ws.drop_self;
+                                                continue;
+                                            }
                                         }
                                     }
 
@@ -957,9 +985,11 @@ static void ReaderThreadMain() {
                                     es.pawn = pawn;
                                     es.is_bot = (is_bot != 0);
 
-                                    const bool head_ok = ReadPawnFieldTransform(cli, pawn, co.pawn_head_bone, co, es.head);
-                                    const bool root_ok = ReadPawnFieldTransform(cli, pawn, co.pawn_mesh, co, es.root);
-                                    if (!head_ok && !root_ok) continue;
+                                    bool head_ok = ReadPawnFieldTransform(cli, pawn, co.pawn_head_bone, co, es.head);
+                                    bool root_ok = ReadPawnFieldTransform(cli, pawn, co.pawn_mesh, co, es.root);
+                                    if (!head_ok) head_ok = ReadPawnFieldTransform(cli, pawn, co.pawn_neck_bone, co, es.head);
+                                    if (!root_ok) root_ok = ReadPawnFieldTransform(cli, pawn, co.pawn_hips_bone, co, es.root);
+                                    if (!head_ok && !root_ok) { ++ws.drop_pos; continue; }
                                     if (!head_ok) es.head = { es.root.x, es.root.y + 1.65f, es.root.z };
                                     if (!root_ok) es.root = { es.head.x, es.head.y - 1.65f, es.head.z };
                                     if (std::fabs(es.head.y - es.root.y) < 0.25f || std::fabs(es.head.y - es.root.y) > 2.6f) {
@@ -968,7 +998,7 @@ static void ReaderThreadMain() {
 
                                     if (ws.has_local_pos) {
                                         es.dist = Vec3Dist(ws.local_pos, es.root);
-                                        if (es.dist > cfg.max_dist && !dump_req) continue;
+                                        if (es.dist > cfg.max_dist && !dump_req) { ++ws.drop_dist; continue; }
                                     }
 
                                     uint64_t ainfo = 0;
@@ -982,9 +1012,9 @@ static void ReaderThreadMain() {
                                     if (!std::isfinite(es.max_hp) || es.max_hp < 1.0f || es.max_hp > 2000.0f) es.max_hp = 100.0f;
                                     if (!std::isfinite(es.hp) || es.hp < 0.0f) es.hp = es.max_hp;
 
+                                    // NOTE: BaseGame::EnemyPawns already contains ONLY hostile pawns (do NOT filter team_id == 0!)
                                     if (byte_mem::Client::IsLikelyUserPtr(pinfo)) {
                                         cli.Read<int32_t>(pinfo + co.info_team_id, es.team_id);
-                                        if (local_team_id >= 0 && es.team_id == local_team_id) continue;
                                         uint64_t nick_ptr = 0;
                                         if (cli.Read<uint64_t>(pinfo + co.info_nick_name, nick_ptr)) {
                                             cli.ReadIl2CppString(nick_ptr, es.nick, 24);
@@ -1411,7 +1441,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 16.0f * S, pos.y + 15.0f * S), 15.5f * S, ink, "BYTE CODM · 3.0", true);
+        DrawUiText(dl, ImVec2(pos.x + 16.0f * S, pos.y + 15.0f * S), 15.5f * S, ink, "BYTE CODM · 3.1", true);
 
         static const char* kTabs[4] = { "Home", "Visuals", "Radar", "Settings" };
         const float tabW = 78.0f * S, tabH = 28.0f * S;
@@ -1454,7 +1484,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                               ws.ini_ver.empty() ? "1.6.59" : ws.ini_ver.c_str());
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, ws.ini_loaded ? IM_COL32(48, 200, 118, 255) : muted, buf);
                 ImGui::Dummy(ImVec2(1, 18.0f * S));
-                std::snprintf(buf, sizeof(buf), "Camera VP: %s | Enemies: %zu", ws.has_vp ? "OK" : "OFF", ws.enemies.size());
+                std::snprintf(buf, sizeof(buf), "VP:%s | Enemies:%zu (raw=%d a=%d d=%d p=%d)", ws.has_vp ? "OK" : "OFF", ws.enemies.size(), ws.raw_list_cnt, ws.drop_alive, ws.drop_dead, ws.drop_pos);
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, buf); ImGui::Dummy(ImVec2(1, 24.0f * S));
 
                 if (DrawPillBtn(ld, "##p_combat", "Quick Preset: Combat ESP", lw, 38.0f * S, S, WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0)) {
