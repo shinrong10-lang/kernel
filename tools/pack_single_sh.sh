@@ -18,7 +18,7 @@ TMP_TGZ="$(mktemp)"
 trap 'rm -f "$TMP_TGZ"' EXIT
 
 # Pack all payload binaries cleanly at archive root
-tar -C "$PAYLOAD_DIR" -czf "$TMP_TGZ" .
+(cd "$PAYLOAD_DIR" && tar --owner=0 --group=0 --numeric-owner -czf "$TMP_TGZ" *)
 
 mkdir -p "$(dirname "$OUT_SH")"
 
@@ -76,7 +76,7 @@ extract_payload() {
     mkdir -p "$STAGE_DIR"
     chmod 700 "$STAGE_DIR" 2>/dev/null || true
 
-    if ! sed '1,/^__BYTE_PAYLOAD__$/d' "$SCRIPT_PATH" | base64 -d | gzip -dc | tar -xf - -C "$STAGE_DIR"; then
+    if ! sed '1,/^__BYTE_PAYLOAD__$/d' "$SCRIPT_PATH" | base64 -d | gzip -dc | tar -xof - -C "$STAGE_DIR"; then
         echo "[ERROR] Failed to unpack embedded payload (corrupted file or missing base64/gzip/tar)."
         cleanup_stage
         exit 1
