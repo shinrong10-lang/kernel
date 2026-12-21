@@ -51,7 +51,7 @@ mkdir -p "$OUT_DIR"
 chown 0:0 "$BIN" 2>/dev/null || true
 chmod 755 "$BIN" 2>/dev/null || true
 
-echo "[BYTE] CODM Auto-Offset Updater v1.3 (100% Read-Only, Page-Safe Batched)"
+echo "[BYTE] CODM Auto-Offset Updater v1.4 (100% Read-Only, Page-Safe Batched)"
 echo "[BYTE] Detected Package: $DETECT_PKG | Version: $VER_NAME (code $VER_CODE)"
 echo "[BYTE] Driver Node     : /dev/$DEV_NAME"
 
