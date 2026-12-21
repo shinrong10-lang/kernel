@@ -1,21 +1,17 @@
-// BYTE Engineering — Call of Duty: Mobile (Unity IL2CPP ARM64) Root Auto-Offset Updater v1.1
+// BYTE Engineering — Call of Duty: Mobile (Unity IL2CPP ARM64) Root Auto-Offset Updater v1.2
 // 100% READ-ONLY (Zero Memory Writes, Zero .text Patches, Zero Ptrace).
 //
-// v1.1 Hardened & Optimized Architecture:
-//   - ELF64-verified libunity.so executable cluster anchoring + guard-gap-safe [anon:.bss] capture
-//   - Page-by-page (4 KiB) batched .data/.bss scanner (128 pages/ioctl via BYTE_IOC_BATCH_READ):
-//     unmapped/demand-zero pages never abort neighboring mapped pages
-//   - Negative cache + batched Il2CppClass header filtering (zero duplicate probing)
-//   - Bulk FieldInfo[] read + batched MethodInfo/string reads (10x fewer ioctls than v1.0)
-//   - ReadCodeBytes() with automatic ReadTextPatch() read-only GUP fault-in fallback for cold .text pages
-//   - Independent static_fields calibration for LocalCtrl (+0x0..+0x38) + deduplicated 0x080..0x200 Camera scan
-//   - Core-verification safety tag (CORE_VERIFIED=1/0) so scripts never blindly overwrite a working .ini from lobby
-//
-// Emits:
-//   - codm_offsets.ini       (hot-loaded by libbyte_overlay.so Stage 2.14 — NO recompile needed)
-//   - codm_offsets.hpp       (drop-in replacement for overlay/codm_offsets.hpp)
-//   - codm_offsets.cpp       (separate-TU offset definitions)
-//   - codm_update_report.txt (full [OK] / [FALLBACK] verification log + diagnostics)
+// v1.2 Live-Calibrated Fixes (verified against Garena CODM 1.6.59 /proc/<pid>/maps):
+//   - Anchors libunity.so base on the lowest file-offset=0 mapping of the executable cluster
+//     (cross-checked against kernel BYTE_IOC_MOD_BASE) so guard pages between r--p and r-xp
+//     never shift unity_base by +0x307F000.
+//   - Captures ALL rw-p/rwxp segments inside [min_u, max_u] across intermediate guard pages
+//     and split [anon:.bss] gaps (covering NativeMainCamera @ +0xF7FAF70).
+//   - Supports BOTH 2-hop (CODM `{ rva, 0x0, 0x78, 0x8 }` Il2CppClass**) AND 1-hop (Il2CppClass*)
+//     TypeInfo slots across default checks and the full .data/.bss scan.
+//   - Auto-probes Il2CppClass header layout + emits [DIAG] qword/string dump on live MatchGame
+//     if TiMi customizes class metadata offsets.
+//   - Disables blind camera .bss scan when LocalPawn position is unavailable (eliminates false positives).
 
 #include <algorithm>
 #include <array>
@@ -197,107 +193,99 @@ static bool IsValidIdentStr(const std::string& s, bool allow_empty = false, bool
     return true;
 }
 
-// Read-only .text reader: tries fast physical walk first, falls back to ReadTextPatch() (GUP fault-in, ZERO writes!)
 static bool ReadCodeBytes(const byte_mem::Client& cli, uint64_t va, void* out_buf, uint32_t size) {
     if (cli.ReadRaw(va, out_buf, size)) return true;
     return cli.ReadTextPatch(va, out_buf, size);
 }
 
 struct MemRegion {
-    uint64_t start = 0;
-    uint64_t end   = 0;
+    uint64_t start   = 0;
+    uint64_t end     = 0;
+    uint64_t file_off = 0;
     std::string perms;
     std::string path;
 };
 
-// Fix #3: ELF64-verified executable cluster anchoring + guard-page-safe contiguous [anon:.bss] capture!
-static bool ParseUnityRegions(int32_t pid, const byte_mem::Client& cli,
-                              uint64_t& out_base, uint64_t& out_span,
-                              std::vector<MemRegion>& out_rw_regions) {
+// v1.2 Fix: Anchor on the true ELF base (lowest file_off==0 mapping of target_path, bridging guard pages
+// between r--p and r-xp) and collect ALL rw-p/rwxp mappings across [min_u, max_u] including mid-.bss gaps!
+static bool ParseUnityRegionsFromLines(const std::vector<MemRegion>& all,
+                                       uint64_t kernel_base_hint,
+                                       uint64_t& out_base, uint64_t& out_span,
+                                       std::vector<MemRegion>& out_rw_regions) {
     out_base = 0;
     out_span = 0;
     out_rw_regions.clear();
-    char path[64];
-    std::snprintf(path, sizeof(path), "/proc/%d/maps", pid);
-    std::ifstream f(path);
-    if (!f.is_open()) return false;
 
-    std::vector<MemRegion> all;
-    std::string line;
-    while (std::getline(f, line)) {
-        uint64_t s = 0, e = 0;
-        char perms[8]{};
-        char rest[256]{};
-        if (std::sscanf(line.c_str(), "%" SCNx64 "-%" SCNx64 " %7s %*x %*x:%*x %*u %255[^\n]",
-                        &s, &e, perms, rest) < 3) continue;
-        std::string p = rest;
-        while (!p.empty() && (p.front() == ' ' || p.front() == '\t')) p.erase(p.begin());
-        all.push_back(MemRegion{ s, e, perms, p });
-    }
-
-    // Locate the executable (`r-xp` / `--xp`) mapping of libunity.so first so duplicate APK mappings are ignored!
+    // 1. Find executable libunity.so mapping (prefer cluster starting at kernel_base_hint if provided)
     int exec_idx = -1;
     for (size_t i = 0; i < all.size(); ++i) {
-        if (all[i].path.find("libunity.so") != std::string::npos &&
-            all[i].perms.size() >= 3 && all[i].perms[2] == 'x') {
-            exec_idx = static_cast<int>(i);
-            break;
+        if (all[i].path.find("libunity.so") == std::string::npos) continue;
+        if (all[i].perms.size() >= 3 && all[i].perms[2] == 'x') {
+            if (kernel_base_hint != 0 && all[i].start >= kernel_base_hint &&
+                all[i].start - kernel_base_hint <= (128ULL << 20)) {
+                exec_idx = static_cast<int>(i);
+                break;
+            }
+            if (exec_idx < 0) exec_idx = static_cast<int>(i);
         }
     }
     if (exec_idx < 0) return false;
 
     const std::string target_path = all[static_cast<size_t>(exec_idx)].path;
-    // Walk backward from exec_idx within contiguous cluster (gap <= 2 MiB) to find the real ELF base
-    size_t start_idx = static_cast<size_t>(exec_idx);
-    while (start_idx > 0) {
-        const auto& prev = all[start_idx - 1];
-        const auto& cur  = all[start_idx];
-        if (prev.path != target_path) break;
-        if (cur.start > prev.end && (cur.start - prev.end) > (2ULL << 20)) break;
-        --start_idx;
-    }
 
-    uint64_t min_u = all[start_idx].start;
-    uint64_t max_u = all[start_idx].end;
-    uint64_t cur_end = max_u;
+    // 2. Find true ELF base (min_u) and high-water mark (max_u) for this loaded libunity.so cluster.
+    //    Bridge guard pages / anonymous .bss gaps between segments of the exact same `target_path`!
+    uint64_t min_u = all[static_cast<size_t>(exec_idx)].start;
+    uint64_t max_u = all[static_cast<size_t>(exec_idx)].end;
 
-    // Verify ELF64 header at min_u (optional sanity check; read-only)
-    Elf64_Ehdr ehdr{};
-    if (ReadCodeBytes(cli, min_u, &ehdr, sizeof(ehdr)) &&
-        std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
-        ehdr.e_ident[EI_CLASS] == ELFCLASS64 && ehdr.e_machine == EM_AARCH64) {
-        // Compute tight PT_LOAD high watermark if program headers are readable
-        if (ehdr.e_phnum > 0 && ehdr.e_phnum <= 32 && ehdr.e_phentsize == sizeof(Elf64_Phdr)) {
-            std::vector<Elf64_Phdr> phs(ehdr.e_phnum);
-            if (ReadCodeBytes(cli, min_u + ehdr.e_phoff, phs.data(),
-                              static_cast<uint32_t>(phs.size() * sizeof(Elf64_Phdr)))) {
-                for (const auto& ph : phs) {
-                    if (ph.p_type == PT_LOAD) {
-                        const uint64_t seg_end = min_u + ph.p_vaddr + ph.p_memsz;
-                        if (seg_end > max_u) max_u = seg_end;
-                    }
-                }
-            }
+    // Walk backward across guard pages to the lowest mapping of `target_path` (typically file_off == 0, r--p)
+    uint64_t back_anchor = min_u;
+    for (int i = exec_idx - 1; i >= 0; --i) {
+        const auto& r = all[static_cast<size_t>(i)];
+        if (r.path != target_path) {
+            if (back_anchor > r.end && (back_anchor - r.end) > (64ULL << 20)) break;
+            continue;
         }
+        if (back_anchor > r.end && (back_anchor - r.end) > (64ULL << 20)) break;
+        min_u = r.start;
+        back_anchor = r.start;
+        if (r.file_off == 0) break; // Found ELF header mapping (offset 0x0)!
     }
 
-    // Walk forward through the loaded libunity.so cluster + contiguous [anon:.bss] (bridging <=64 KiB guard gaps)
-    for (size_t i = start_idx; i < all.size(); ++i) {
+    // Walk forward across guard pages & mid-.bss gaps to the highest mapping of `target_path`
+    uint64_t fwd_anchor = max_u;
+    size_t last_lib_idx = static_cast<size_t>(exec_idx);
+    for (size_t i = static_cast<size_t>(exec_idx) + 1; i < all.size(); ++i) {
         const auto& r = all[i];
-        if (i > start_idx) {
-            const bool same_lib = (r.path == target_path);
-            const bool is_bss = r.path.empty() || r.path.find("[anon:.bss]") != std::string::npos;
-            const bool is_guard = (r.perms.size() >= 3 && r.perms[0] == '-' && r.perms[1] == '-' &&
-                                   (r.end - r.start) <= (64ULL << 10));
-            const uint64_t gap = (r.start >= cur_end) ? (r.start - cur_end) : 0ULL;
-            const uint64_t max_gap = same_lib ? (4ULL << 20) : (64ULL << 10);
-            if (gap > max_gap) break;
-            if (!same_lib && !is_bss && !is_guard) break;
-            if (is_bss && !same_lib && (r.end - r.start) > (64ULL << 20)) break;
-            if (r.end > cur_end) cur_end = r.end;
+        if (r.start > fwd_anchor && (r.start - fwd_anchor) > (32ULL << 20)) break;
+        if (r.path == target_path) {
             if (r.end > max_u) max_u = r.end;
-            if (is_guard) continue;
+            fwd_anchor = max_u;
+            last_lib_idx = i;
         }
+    }
+
+    // Extend max_u across any immediately contiguous [anon:.bss] right after last_lib_idx
+    uint64_t tail_end = max_u;
+    for (size_t i = last_lib_idx + 1; i < all.size() && i <= last_lib_idx + 8; ++i) {
+        const auto& r = all[i];
+        const bool is_guard = (r.perms.size() >= 3 && r.perms[0] == '-' && r.perms[1] == '-' &&
+                               (r.end - r.start) <= (64ULL << 10));
+        const bool is_bss = r.path.empty() || r.path.find("[anon:.bss]") != std::string::npos;
+        if (r.start > tail_end && (r.start - tail_end) > (64ULL << 10)) break;
+        if (is_guard) { tail_end = r.end; continue; }
+        if (is_bss && r.perms.size() >= 2 && r.perms[0] == 'r' && r.perms[1] == 'w' &&
+            (r.end - r.start) <= (64ULL << 20)) {
+            if (r.end > max_u) max_u = r.end;
+            tail_end = r.end;
+        } else {
+            break;
+        }
+    }
+
+    // 3. Collect EVERY rw-p / rwxp mapping inside [min_u, max_u] (including mid-.bss between split segments!)
+    for (const auto& r : all) {
+        if (r.end <= min_u || r.start >= max_u) continue;
         if (r.perms.size() >= 2 && r.perms[0] == 'r' && r.perms[1] == 'w' &&
             (r.end - r.start) <= (64ULL << 20)) {
             out_rw_regions.push_back(r);
@@ -307,6 +295,55 @@ static bool ParseUnityRegions(int32_t pid, const byte_mem::Client& cli,
     if (max_u <= min_u || out_rw_regions.empty()) return false;
     out_base = min_u;
     out_span = max_u - min_u;
+    return true;
+}
+
+static bool ParseUnityRegions(int32_t pid, const byte_mem::Client& cli,
+                              uint64_t& out_base, uint64_t& out_span,
+                              std::vector<MemRegion>& out_rw_regions) {
+    uint64_t k_base = 0, k_sz = 0;
+    cli.GetModuleBase("libunity.so", k_base, k_sz);
+
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    std::ifstream f(path);
+    if (!f.is_open()) return false;
+
+    std::vector<MemRegion> all;
+    std::string line;
+    while (std::getline(f, line)) {
+        uint64_t s = 0, e = 0, foff = 0;
+        char perms[8]{};
+        char rest[256]{};
+        if (std::sscanf(line.c_str(), "%" SCNx64 "-%" SCNx64 " %7s %" SCNx64 " %*x:%*x %*u %255[^\n]",
+                        &s, &e, perms, &foff, rest) < 4) continue;
+        std::string p = rest;
+        while (!p.empty() && (p.front() == ' ' || p.front() == '\t')) p.erase(p.begin());
+        all.push_back(MemRegion{ s, e, foff, perms, p });
+    }
+
+    if (!ParseUnityRegionsFromLines(all, k_base, out_base, out_span, out_rw_regions)) return false;
+
+    // Cross-check ELF64 magic at out_base (read-only)
+    Elf64_Ehdr ehdr{};
+    if (ReadCodeBytes(cli, out_base, &ehdr, sizeof(ehdr)) &&
+        std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
+        ehdr.e_ident[EI_CLASS] == ELFCLASS64 && ehdr.e_machine == EM_AARCH64) {
+        if (ehdr.e_phnum > 0 && ehdr.e_phnum <= 32 && ehdr.e_phentsize == sizeof(Elf64_Phdr)) {
+            std::vector<Elf64_Phdr> phs(ehdr.e_phnum);
+            if (ReadCodeBytes(cli, out_base + ehdr.e_phoff, phs.data(),
+                              static_cast<uint32_t>(phs.size() * sizeof(Elf64_Phdr)))) {
+                uint64_t elf_end = out_base + out_span;
+                for (const auto& ph : phs) {
+                    if (ph.p_type == PT_LOAD) {
+                        const uint64_t seg_end = out_base + ph.p_vaddr + ph.p_memsz;
+                        if (seg_end > elf_end) elf_end = seg_end;
+                    }
+                }
+                out_span = elf_end - out_base;
+            }
+        }
+    }
     return true;
 }
 
@@ -436,33 +473,62 @@ struct ReflectedMethod {
 struct ClassInfoEntry {
     uint64_t klass = 0;
     uint64_t bss_slot_rva = 0;
+    bool is_two_hop = false;
     std::string name;
     std::string ns;
     std::string image;
 };
 
+// Flexible Il2CppClass header probe: supports standard (name@+0x10, ns@+0x18) AND custom TiMi layouts
+// where Il2CppImage->name may live at +0x00 or +0x08 (or be absent while name+ns are valid)!
 static bool ProbeIl2CppClassHeader(const byte_mem::Client& cli, uint64_t klass,
-                                   std::string& out_name, std::string& out_ns, std::string& out_img) {
+                                   std::string& out_name, std::string& out_ns, std::string& out_img,
+                                   uint32_t name_off = 0x10U, uint32_t ns_off = 0x18U) {
     klass = Untag(klass);
     if (!IsLikelyPtr(klass)) return false;
-    uint64_t hdr[6]{};
+    uint64_t hdr[8]{};
     if (!cli.ReadRaw(klass, hdr, sizeof(hdr))) return false;
     const uint64_t img_ptr  = Untag(hdr[0]);
-    const uint64_t name_ptr = Untag(hdr[2]);
-    const uint64_t ns_ptr   = Untag(hdr[3]);
-    if (!IsLikelyPtr(img_ptr) || !IsLikelyPtr(name_ptr)) return false;
+    const uint64_t name_ptr = Untag(hdr[name_off / 8U]);
+    const uint64_t ns_ptr   = Untag(hdr[ns_off / 8U]);
+    if (!IsLikelyPtr(name_ptr)) return false;
     if (!ReadCString(cli, name_ptr, out_name, 64) || !IsValidIdentStr(out_name, false, false)) return false;
     out_ns.clear();
     if (IsLikelyPtr(ns_ptr)) {
         if (!ReadCString(cli, ns_ptr, out_ns, 64) || !IsValidIdentStr(out_ns, true, true)) return false;
     }
     out_img.clear();
-    uint64_t img_name_ptr = 0;
-    if (cli.Read<uint64_t>(img_ptr, img_name_ptr) && IsLikelyPtr(img_name_ptr)) {
-        std::string in;
-        if (ReadCString(cli, img_name_ptr, in, 64) && IsValidIdentStr(in, false, true)) out_img = in;
+    if (IsLikelyPtr(img_ptr)) {
+        uint64_t img_q[2]{};
+        if (cli.ReadRaw(img_ptr, img_q, sizeof(img_q))) {
+            for (int k = 0; k < 2; ++k) {
+                std::string in;
+                if (IsLikelyPtr(img_q[k]) && ReadCString(cli, img_q[k], in, 64) && IsValidIdentStr(in, false, true)) {
+                    out_img = in;
+                    break;
+                }
+            }
+        }
     }
-    return !out_img.empty();
+    // Accept if we found a valid image string OR if both name (+0x10) and valid namespace pointer exist
+    return !out_img.empty() || IsLikelyPtr(ns_ptr);
+}
+
+static void DumpLiveKlassDiag(const byte_mem::Client& cli, const char* tag, uint64_t klass, ReportLog& log) {
+    klass = Untag(klass);
+    if (!IsLikelyPtr(klass)) return;
+    uint64_t q[16]{};
+    if (!cli.ReadRaw(klass, q, sizeof(q))) return;
+    log.Printf("[DIAG] %s klass=0x%llx first 16 qwords:\n", tag, static_cast<unsigned long long>(klass));
+    for (int i = 0; i < 16; ++i) {
+        const uint64_t v = Untag(q[i]);
+        std::string s;
+        if (IsLikelyPtr(v) && ReadCString(cli, v, s, 48) && !s.empty() && IsValidIdentStr(s, false, true)) {
+            log.Printf("       +0x%02X = 0x%llx -> \"%s\"\n", i * 8, static_cast<unsigned long long>(v), s.c_str());
+        } else {
+            log.Printf("       +0x%02X = 0x%llx\n", i * 8, static_cast<unsigned long long>(q[i]));
+        }
+    }
 }
 
 static void CalibrateIl2CppLayout(const byte_mem::Client& cli, uint64_t sample_klass,
@@ -473,12 +539,28 @@ static void CalibrateIl2CppLayout(const byte_mem::Client& cli, uint64_t sample_k
     uint8_t buf[0x140]{};
     if (!cli.ReadRaw(sample_klass, buf, sizeof(buf))) return;
 
-    for (uint32_t off = 0x28U; off <= 0x78U; off += 8U) {
+    // Auto-detect name_off / ns_off if +0x10 doesn't hold a valid identifier string
+    {
+        std::string tn, tns, timg;
+        if (!ProbeIl2CppClassHeader(cli, sample_klass, tn, tns, timg, lay.name_off, lay.ns_off)) {
+            for (uint32_t no : { 0x10U, 0x08U, 0x18U, 0x20U, 0x28U }) {
+                uint64_t np = 0; std::memcpy(&np, buf + no, 8);
+                std::string s;
+                if (IsLikelyPtr(np) && ReadCString(cli, np, s, 64) && IsValidIdentStr(s, false, false)) {
+                    lay.name_off = no;
+                    lay.ns_off   = no + 8U;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (uint32_t off = 0x28U; off <= 0x88U; off += 8U) {
         uint64_t p = 0; std::memcpy(&p, buf + off, 8);
         p = Untag(p);
         if (!IsLikelyPtr(p) || p == sample_klass) continue;
         std::string pn, pns, pimg;
-        if (ProbeIl2CppClassHeader(cli, p, pn, pns, pimg)) {
+        if (ProbeIl2CppClassHeader(cli, p, pn, pns, pimg, lay.name_off, lay.ns_off)) {
             if (pn == "Object" || pn == "MonoBehaviour" || pn == "BaseGame" ||
                 pn == "Behaviour" || pn == "Component" || pn.find("Pawn") != std::string::npos ||
                 pn.find("Game") != std::string::npos || pn.find("Controller") != std::string::npos) {
@@ -489,7 +571,7 @@ static void CalibrateIl2CppLayout(const byte_mem::Client& cli, uint64_t sample_k
         }
     }
 
-    for (uint32_t off = 0x40U; off <= 0xC0U && lay.fields_off == 0; off += 8U) {
+    for (uint32_t off = 0x38U; off <= 0xC8U && lay.fields_off == 0; off += 8U) {
         uint64_t p = 0; std::memcpy(&p, buf + off, 8);
         p = Untag(p);
         if (!IsLikelyPtr(p)) continue;
@@ -513,7 +595,7 @@ static void CalibrateIl2CppLayout(const byte_mem::Client& cli, uint64_t sample_k
         }
     }
 
-    for (uint32_t off = 0x48U; off <= 0xD0U && lay.methods_off == 0; off += 8U) {
+    for (uint32_t off = 0x40U; off <= 0xD8U && lay.methods_off == 0; off += 8U) {
         if (off == lay.fields_off || off == lay.parent_off) continue;
         uint64_t p = 0; std::memcpy(&p, buf + off, 8);
         p = Untag(p);
@@ -555,7 +637,7 @@ static void CalibrateIl2CppLayout(const byte_mem::Client& cli, uint64_t sample_k
             if (Untag(fp) != sample_klass) break;
             real_fc++;
         }
-        for (uint32_t off = 0x90U; off + 2U <= sizeof(buf); off += 2U) {
+        for (uint32_t off = 0x80U; off + 2U <= sizeof(buf); off += 2U) {
             uint16_t v = 0; std::memcpy(&v, buf + off, 2);
             if (real_fc > 0 && static_cast<int>(v) == real_fc) { lay.field_count_off = off; break; }
         }
@@ -576,7 +658,7 @@ static void CalibrateIl2CppLayout(const byte_mem::Client& cli, uint64_t sample_k
             if (!ReadCString(cli, np, mn, 64) || !IsValidIdentStr(mn, false, true)) break;
             real_mc++;
         }
-        for (uint32_t off = 0x90U; off + 2U <= sizeof(buf); off += 2U) {
+        for (uint32_t off = 0x80U; off + 2U <= sizeof(buf); off += 2U) {
             if (off == lay.field_count_off) continue;
             uint16_t v = 0; std::memcpy(&v, buf + off, 2);
             if (real_mc > 0 && static_cast<int>(v) == real_mc) { lay.method_count_off = off; break; }
@@ -585,13 +667,12 @@ static void CalibrateIl2CppLayout(const byte_mem::Client& cli, uint64_t sample_k
 
     if (lay.fields_off != 0 || lay.methods_off != 0) {
         lay.calibrated = true;
-        log.Printf("[IL2CPP] Layout calibrated: parent=+0x%X fields=+0x%X(stride=0x%X,cnt@+0x%X=%d) methods=+0x%X(name@+0x%X,cnt@+0x%X=%d) static_fields=+0x%X\n",
-                   lay.parent_off, lay.fields_off, lay.field_stride, lay.field_count_off, real_fc,
+        log.Printf("[IL2CPP] Layout calibrated: name=+0x%X parent=+0x%X fields=+0x%X(stride=0x%X,cnt@+0x%X=%d) methods=+0x%X(name@+0x%X,cnt@+0x%X=%d) static_fields=+0x%X\n",
+                   lay.name_off, lay.parent_off, lay.fields_off, lay.field_stride, lay.field_count_off, real_fc,
                    lay.methods_off, lay.method_name_off, lay.method_count_off, real_mc, lay.static_fields_off);
     }
 }
 
-// Fix #6: Bulk FieldInfo[] read + batched name & Il2CppType::attrs reads!
 static std::vector<ReflectedField> ReflectClassFields(const byte_mem::Client& cli, uint64_t leaf_klass,
                                                       const Il2CppLayout& lay, int max_depth = 8) {
     std::vector<ReflectedField> out;
@@ -599,7 +680,7 @@ static std::vector<ReflectedField> ReflectClassFields(const byte_mem::Client& cl
     uint64_t cur = Untag(leaf_klass);
     for (int d = 0; d < max_depth && IsLikelyPtr(cur); ++d) {
         std::string cname, cns, cimg;
-        if (!ProbeIl2CppClassHeader(cli, cur, cname, cns, cimg)) break;
+        if (!ProbeIl2CppClassHeader(cli, cur, cname, cns, cimg, lay.name_off, lay.ns_off)) break;
         if (cname == "Object" || cname == "ValueType") break;
 
         uint64_t farr = 0;
@@ -614,7 +695,6 @@ static std::vector<ReflectedField> ReflectClassFields(const byte_mem::Client& cl
             const size_t raw_bytes = static_cast<size_t>(limit) * lay.field_stride;
             std::vector<uint8_t> fraw(raw_bytes, 0);
 
-            // Bulk read FieldInfo[] (page-safe fallback if tail crosses an unmapped page when fcnt == 0)
             bool bulk_ok = cli.ReadRaw(farr, fraw.data(), static_cast<uint32_t>(raw_bytes));
             struct RawFieldItem { uint64_t name_ptr; uint64_t type_ptr; int32_t off; };
             std::vector<RawFieldItem> valid_items;
@@ -675,7 +755,6 @@ static std::vector<ReflectedField> ReflectClassFields(const byte_mem::Client& cl
     return out;
 }
 
-// Fix #6: Batched MethodInfo struct + method name reads (128 ops/ioctl via Client::BatchRead)!
 static std::vector<ReflectedMethod> ReflectClassMethods(const byte_mem::Client& cli, uint64_t leaf_klass,
                                                         uint64_t unity_base, uint64_t unity_span,
                                                         const Il2CppLayout& lay, int max_depth = 8) {
@@ -684,7 +763,7 @@ static std::vector<ReflectedMethod> ReflectClassMethods(const byte_mem::Client& 
     uint64_t cur = Untag(leaf_klass);
     for (int d = 0; d < max_depth && IsLikelyPtr(cur); ++d) {
         std::string cname, cns, cimg;
-        if (!ProbeIl2CppClassHeader(cli, cur, cname, cns, cimg)) break;
+        if (!ProbeIl2CppClassHeader(cli, cur, cname, cns, cimg, lay.name_off, lay.ns_off)) break;
         if (cname == "Object" || cname == "ValueType") break;
 
         uint64_t marr = 0;
@@ -762,7 +841,6 @@ static std::vector<ReflectedMethod> ReflectClassMethods(const byte_mem::Client& 
     return out;
 }
 
-// Fix #2: All ARM64 decoders use ReadCodeBytes() (ReadRaw + read-only ReadTextPatch fault-in fallback!)
 static bool DecodeArm64TailCallB(const byte_mem::Client& cli, uint64_t unity_base, uint64_t unity_span,
                                  uint64_t fn_rva, uint64_t& out_target_rva) {
     uint32_t insns[16]{};
@@ -889,7 +967,7 @@ static bool WriteIniFile(const std::string& path, const CodmOffsetTable& o, int 
         f << k << "=0x" << std::hex << std::uppercase << v.val << std::dec
           << " # " << (v.verified ? "OK" : "FALLBACK") << " (" << v.source << ")\n";
     };
-    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.1 (100% Read-Only)\n";
+    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.2 (100% Read-Only)\n";
     f << "# LiveVerified=" << ok_cnt << "/" << tot_cnt << " CoreVerified=" << (core_ok ? 1 : 0) << "\n";
     f << "TargetPackage=" << o.target_pkg << "\n";
     f << "GameVersion=" << o.game_ver << "\n";
@@ -969,7 +1047,7 @@ static bool WriteHppFile(const std::string& path, const CodmOffsetTable& o) {
           << " // " << (v.verified ? "OK" : "FALLBACK") << " [" << v.source << "]\n";
     };
     f << "#pragma once\n#include <cstdint>\n\n";
-    f << "// Auto-generated by BYTE codm_auto_update v1.1 (100% Read-Only)\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.2 (100% Read-Only)\n";
     f << "// Package: " << o.target_pkg << " | Version: " << o.game_ver << " (" << o.ver_code << ")\n\n";
     f << "namespace codm {\n";
     e64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
@@ -1075,7 +1153,7 @@ static bool WriteCppFile(const std::string& path, const CodmOffsetTable& o) {
         f << "extern const uint64_t " << std::left << std::setw(26) << name
           << " = 0x" << std::hex << std::uppercase << v.val << "ULL;" << std::dec << "\n";
     };
-    f << "// Auto-generated by BYTE codm_auto_update v1.1 (" << o.target_pkg << " " << o.game_ver << ")\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.2 (" << o.target_pkg << " " << o.game_ver << ")\n";
     f << "#include <cstdint>\n\nnamespace codm_runtime {\n";
     d64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
     d64("kIl2CppStaticFieldsOff",    o.il2cpp_static_fields);
@@ -1158,7 +1236,7 @@ int main(int argc, char** argv) {
     }
 
     ReportLog log;
-    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.1 (100%% Read-Only, Page-Safe Batched) ===\n");
+    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.2 (100%% Read-Only, 2-Hop IL2CPP) ===\n");
 
     int32_t pid = -1;
     std::string chosen_pkg = pkg_arg;
@@ -1215,8 +1293,7 @@ int main(int argc, char** argv) {
                rw_regions.size());
 
     // =========================================================================
-    // PHASE 1 (FIX #1): Page-by-page (4 KiB) batched .data/.bss scanner!
-    // Unmapped / demand-zero pages return per-item -EFAULT and NEVER abort neighboring pages.
+    // PHASE 1: Page-by-page (4 KiB) batched .data/.bss scanner across full [min_u, max_u]
     // =========================================================================
     struct RawCand { uint64_t slot_rva; uint64_t ptr; };
     std::vector<RawCand> ptr_cands;
@@ -1246,7 +1323,7 @@ int main(int argc, char** argv) {
             pages_total += n;
             if (!cli.BatchRead(batch_ops)) continue;
             for (size_t k = 0; k < n; ++k) {
-                if (batch_ops[k].status != 0) continue; // unpaged zero page skipped cleanly!
+                if (batch_ops[k].status != 0) continue;
                 ++pages_mapped;
                 const uint8_t* pbuf = page_slab.data() + k * kPageSize;
                 const uint32_t sz = batch_ops[k].size;
@@ -1267,25 +1344,25 @@ int main(int argc, char** argv) {
                pages_mapped, pages_total, ptr_cands.size());
 
     // =========================================================================
-    // PHASE 2 (FIX #4): Batched Il2CppClass* identification + negative cache!
+    // PHASE 2: Batched 1-Hop (Il2CppClass*) AND 2-Hop (Il2CppClass**, CODM standard) discovery!
     // =========================================================================
-    std::unordered_map<uint64_t, std::array<uint64_t, 4>> hdr_cache;
-    std::vector<uint64_t> uniq_ptrs;
-    uniq_ptrs.reserve(ptr_cands.size());
+    std::unordered_map<uint64_t, std::array<uint64_t, 4>> hop1_hdrs;
+    std::vector<uint64_t> uniq_p1;
+    uniq_p1.reserve(ptr_cands.size());
     {
         std::unordered_set<uint64_t> seen_u;
         for (const auto& rc : ptr_cands) {
-            if (seen_u.insert(rc.ptr).second) uniq_ptrs.push_back(rc.ptr);
+            if (seen_u.insert(rc.ptr).second) uniq_p1.push_back(rc.ptr);
         }
     }
 
     std::vector<std::array<uint64_t, 4>> batch_hdrs(kBatchOps);
-    for (size_t base_i = 0; base_i < uniq_ptrs.size(); base_i += kBatchOps) {
-        const size_t n = std::min<size_t>(kBatchOps, uniq_ptrs.size() - base_i);
+    for (size_t base_i = 0; base_i < uniq_p1.size(); base_i += kBatchOps) {
+        const size_t n = std::min<size_t>(kBatchOps, uniq_p1.size() - base_i);
         batch_ops.clear();
         for (size_t k = 0; k < n; ++k) {
             byte_batch_item it{};
-            it.target_addr = uniq_ptrs[base_i + k];
+            it.target_addr = uniq_p1[base_i + k];
             it.user_buf    = reinterpret_cast<uint64_t>(batch_hdrs[k].data());
             it.size        = 32U;
             batch_ops.push_back(it);
@@ -1293,84 +1370,148 @@ int main(int argc, char** argv) {
         if (!cli.BatchRead(batch_ops)) continue;
         for (size_t k = 0; k < n; ++k) {
             if (batch_ops[k].status != 0) continue;
-            const auto& h = batch_hdrs[k];
-            if (IsLikelyPtr(Untag(h[0])) && IsLikelyPtr(Untag(h[2]))) {
-                hdr_cache.emplace(uniq_ptrs[base_i + k], h);
+            hop1_hdrs.emplace(uniq_p1[base_i + k], batch_hdrs[k]);
+        }
+    }
+
+    // Collect 2-hop target pointers (`p2 = *(u64*)p1`) — CODM stores `Il2CppClass**` in .data slots!
+    std::unordered_map<uint64_t, uint64_t> p1_to_p2;
+    std::vector<uint64_t> uniq_p2;
+    uniq_p2.reserve(hop1_hdrs.size());
+    {
+        std::unordered_set<uint64_t> seen_p2;
+        for (const auto& kv : hop1_hdrs) {
+            const uint64_t p2 = Untag(kv.second[0]);
+            if (!IsLikelyPtr(p2) || (p2 & 7ULL) != 0ULL) continue;
+            if (p2 >= unity_base && p2 < unity_base + unity_span) continue;
+            p1_to_p2.emplace(kv.first, p2);
+            if (!hop1_hdrs.count(p2) && seen_p2.insert(p2).second) {
+                uniq_p2.push_back(p2);
             }
         }
     }
 
-    // Batch-validate candidate Il2CppClass* name strings & Il2CppImage* pointers before full probe
+    std::unordered_map<uint64_t, std::array<uint64_t, 4>> klass_cand_hdrs;
+    for (const auto& kv : hop1_hdrs) {
+        if (IsLikelyPtr(Untag(kv.second[2]))) klass_cand_hdrs.emplace(kv.first, kv.second);
+    }
+    for (size_t base_i = 0; base_i < uniq_p2.size(); base_i += kBatchOps) {
+        const size_t n = std::min<size_t>(kBatchOps, uniq_p2.size() - base_i);
+        batch_ops.clear();
+        for (size_t k = 0; k < n; ++k) {
+            byte_batch_item it{};
+            it.target_addr = uniq_p2[base_i + k];
+            it.user_buf    = reinterpret_cast<uint64_t>(batch_hdrs[k].data());
+            it.size        = 32U;
+            batch_ops.push_back(it);
+        }
+        if (!cli.BatchRead(batch_ops)) continue;
+        for (size_t k = 0; k < n; ++k) {
+            if (batch_ops[k].status != 0) continue;
+            if (IsLikelyPtr(Untag(batch_hdrs[k][2]))) {
+                klass_cand_hdrs.emplace(uniq_p2[base_i + k], batch_hdrs[k]);
+            }
+        }
+    }
+
+    // Batch-validate candidate Il2CppClass* name strings (+0x10) and namespace (+0x18) / image (+0x00)
     std::unordered_map<std::string, std::vector<ClassInfoEntry>> classes_by_lower;
     std::unordered_map<uint64_t, ClassInfoEntry> klass_by_ptr;
     std::unordered_set<uint64_t> failed_klass_ptrs;
 
     {
         std::vector<uint64_t> cand_ks;
-        cand_ks.reserve(hdr_cache.size());
-        for (const auto& kv : hdr_cache) cand_ks.push_back(kv.first);
+        cand_ks.reserve(klass_cand_hdrs.size());
+        for (const auto& kv : klass_cand_hdrs) cand_ks.push_back(kv.first);
 
         std::vector<std::array<char, 64>> name_bufs(kBatchOps);
-        std::vector<uint64_t> img_name_ptrs(kBatchOps);
+        std::vector<std::array<char, 64>> ns_bufs(kBatchOps);
         for (size_t b = 0; b < cand_ks.size(); b += kBatchOps) {
             const size_t n = std::min<size_t>(kBatchOps, cand_ks.size() - b);
             batch_ops.clear();
             for (size_t k = 0; k < n; ++k) {
-                const auto& h = hdr_cache[cand_ks[b + k]];
+                const auto& h = klass_cand_hdrs[cand_ks[b + k]];
                 byte_batch_item itn{};
                 itn.target_addr = Untag(h[2]);
                 itn.user_buf    = reinterpret_cast<uint64_t>(name_bufs[k].data());
                 itn.size        = 63U;
                 batch_ops.push_back(itn);
 
-                byte_batch_item iti{};
-                iti.target_addr = Untag(h[0]);
-                iti.user_buf    = reinterpret_cast<uint64_t>(&img_name_ptrs[k]);
-                iti.size        = 8U;
-                batch_ops.push_back(iti);
+                byte_batch_item itns{};
+                const uint64_t nsp = Untag(h[3]);
+                itns.target_addr = IsLikelyPtr(nsp) ? nsp : 0ULL;
+                itns.user_buf    = reinterpret_cast<uint64_t>(ns_bufs[k].data());
+                itns.size        = 63U;
+                batch_ops.push_back(itns);
             }
             cli.BatchRead(batch_ops);
             for (size_t k = 0; k < n; ++k) {
                 const uint64_t kp = cand_ks[b + k];
-                if (batch_ops[k * 2U].status != 0 || batch_ops[k * 2U + 1U].status != 0) {
-                    failed_klass_ptrs.insert(kp);
-                    continue;
-                }
+                if (batch_ops[k * 2U].status != 0) { failed_klass_ptrs.insert(kp); continue; }
                 name_bufs[k][63] = '\0';
                 std::string cn;
-                if (!ParseCStringFromBuf(name_bufs[k].data(), 63, cn) || !IsValidIdentStr(cn, false, false) ||
-                    !IsLikelyPtr(Untag(img_name_ptrs[k]))) {
-                    failed_klass_ptrs.insert(kp);
-                    continue;
-                }
-                std::string cimg;
-                if (!ReadCString(cli, img_name_ptrs[k], cimg, 64) || !IsValidIdentStr(cimg, false, true)) {
+                if (!ParseCStringFromBuf(name_bufs[k].data(), 63, cn) || !IsValidIdentStr(cn, false, false)) {
                     failed_klass_ptrs.insert(kp);
                     continue;
                 }
                 std::string cns;
-                const uint64_t ns_p = Untag(hdr_cache[kp][3]);
-                if (IsLikelyPtr(ns_p)) {
-                    if (!ReadCString(cli, ns_p, cns, 64) || !IsValidIdentStr(cns, true, true)) {
+                const bool has_ns_ptr = IsLikelyPtr(Untag(klass_cand_hdrs[kp][3]));
+                if (has_ns_ptr) {
+                    if (batch_ops[k * 2U + 1U].status != 0) { failed_klass_ptrs.insert(kp); continue; }
+                    ns_bufs[k][63] = '\0';
+                    if (!ParseCStringFromBuf(ns_bufs[k].data(), 63, cns) || !IsValidIdentStr(cns, true, true)) {
                         failed_klass_ptrs.insert(kp);
                         continue;
                     }
                 }
-                klass_by_ptr.emplace(kp, ClassInfoEntry{ kp, 0ULL, cn, cns, cimg });
+                // Optional Il2CppImage* name read (+0x00 or +0x08 on image)
+                std::string cimg;
+                const uint64_t img_p = Untag(klass_cand_hdrs[kp][0]);
+                if (IsLikelyPtr(img_p)) {
+                    uint64_t iq[2]{};
+                    if (cli.ReadRaw(img_p, iq, sizeof(iq))) {
+                        for (int j = 0; j < 2; ++j) {
+                            std::string in;
+                            if (IsLikelyPtr(iq[j]) && ReadCString(cli, iq[j], in, 64) && IsValidIdentStr(in, false, true)) {
+                                cimg = in;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (cimg.empty() && !has_ns_ptr) { failed_klass_ptrs.insert(kp); continue; }
+                klass_by_ptr.emplace(kp, ClassInfoEntry{ kp, 0ULL, false, cn, cns, cimg });
             }
         }
     }
 
+    // Bind validated Il2CppClass* entries back to their .data/.bss slot RVAs (preferring 2-hop CODM slots!)
     for (const auto& rc : ptr_cands) {
-        if (failed_klass_ptrs.count(rc.ptr)) continue;
+        auto it2 = p1_to_p2.find(rc.ptr);
+        if (it2 != p1_to_p2.end()) {
+            auto kit = klass_by_ptr.find(it2->second);
+            if (kit != klass_by_ptr.end()) {
+                ClassInfoEntry ce = kit->second;
+                ce.bss_slot_rva = rc.slot_rva;
+                ce.is_two_hop   = true;
+                if (kit->second.bss_slot_rva == 0ULL) {
+                    kit->second.bss_slot_rva = rc.slot_rva;
+                    kit->second.is_two_hop   = true;
+                }
+                classes_by_lower[ToLower(ce.name)].push_back(ce);
+                continue;
+            }
+        }
         auto kit = klass_by_ptr.find(rc.ptr);
-        if (kit == klass_by_ptr.end()) continue;
-        ClassInfoEntry ce = kit->second;
-        ce.bss_slot_rva = rc.slot_rva;
-        if (kit->second.bss_slot_rva == 0ULL) kit->second.bss_slot_rva = rc.slot_rva;
-        classes_by_lower[ToLower(ce.name)].push_back(ce);
+        if (kit != klass_by_ptr.end()) {
+            ClassInfoEntry ce = kit->second;
+            ce.bss_slot_rva = rc.slot_rva;
+            ce.is_two_hop   = false;
+            if (kit->second.bss_slot_rva == 0ULL) kit->second.bss_slot_rva = rc.slot_rva;
+            classes_by_lower[ToLower(ce.name)].push_back(ce);
+        }
     }
-    log.Printf("[SCAN] Identified %zu unique Il2CppClass* TypeInfo entries (%zu non-class heap ptrs cached/skipped)\n",
+    log.Printf("[SCAN] Identified %zu unique Il2CppClass* entries (1-hop + 2-hop, %zu non-class cached/skipped)\n",
                klass_by_ptr.size(), failed_klass_ptrs.size());
 
     // =========================================================================
@@ -1397,7 +1538,8 @@ int main(int argc, char** argv) {
     try_cal_from_name("PlayerInfo");
     if (!lay.calibrated) {
         for (const auto& kv : klass_by_ptr) {
-            if (kv.second.image.find("Assembly-CSharp") != std::string::npos) {
+            if (kv.second.image.find("Assembly-CSharp") != std::string::npos ||
+                kv.second.image.find("Game") != std::string::npos) {
                 CalibrateIl2CppLayout(cli, kv.first, unity_base, unity_span, lay, log);
                 if (lay.calibrated) break;
             }
@@ -1413,7 +1555,7 @@ int main(int argc, char** argv) {
         for (int d = 0; d < 8 && IsLikelyPtr(k); ++d) {
             if (target_k != 0 && k == target_k) return true;
             std::string cn, cns, cimg;
-            if (ProbeIl2CppClassHeader(cli, k, cn, cns, cimg)) {
+            if (ProbeIl2CppClassHeader(cli, k, cn, cns, cimg, lay.name_off, lay.ns_off)) {
                 if (name_sub && ToLower(cn).find(name_sub) != std::string::npos) return true;
             }
             if (lay.parent_off == 0) break;
@@ -1437,7 +1579,7 @@ int main(int argc, char** argv) {
         return offs;
     };
 
-    auto probe_match_game_candidate = [&](uint64_t slot_rva, uint64_t klass) -> bool {
+    auto probe_match_game_candidate = [&](uint64_t slot_rva, uint64_t klass, const char* src_tag) -> bool {
         for (uint32_t sfo : build_sf_offsets()) {
             uint64_t sf = 0;
             if (!cli.Read<uint64_t>(klass + sfo, sf) || !IsLikelyPtr(sf)) continue;
@@ -1449,7 +1591,7 @@ int main(int argc, char** argv) {
                 if (obj_matches_class(inst, klass, "game")) {
                     lay.static_fields_off = sfo;
                     out.il2cpp_static_fields = { sfo, true, out.il2cpp_static_fields.desc, "LIVE_SINGLETON" };
-                    out.rva_match_game_slot  = { slot_rva, true, out.rva_match_game_slot.desc, "BSS_TYPEINFO" };
+                    out.rva_match_game_slot  = { slot_rva, true, out.rva_match_game_slot.desc, src_tag };
                     out.match_game_static_off= { ioff, true, out.match_game_static_off.desc, "LIVE_SINGLETON" };
                     match_game_klass = klass;
                     match_game_obj   = inst;
@@ -1460,37 +1602,71 @@ int main(int argc, char** argv) {
         return false;
     };
 
+    // Step 3A: Probe default baseline MatchGame slot — BOTH 2-hop (CODM `{ rva, 0x0, 0x78, 0x8 }`) AND 1-hop!
     {
-        uint64_t def_k = 0;
-        if (cli.Read<uint64_t>(unity_base + codm::kRvaMatchGameTypeInfoSlot, def_k) && IsLikelyPtr(def_k)) {
-            std::string cn, cns, cimg;
-            if (ProbeIl2CppClassHeader(cli, def_k, cn, cns, cimg) && ToLower(cn).find("game") != std::string::npos) {
-                if (!lay.calibrated) CalibrateIl2CppLayout(cli, def_k, unity_base, unity_span, lay, log);
-                probe_match_game_candidate(codm::kRvaMatchGameTypeInfoSlot, Untag(def_k));
+        uint64_t p1 = 0, p2 = 0;
+        if (cli.Read<uint64_t>(unity_base + codm::kRvaMatchGameTypeInfoSlot, p1) && IsLikelyPtr(p1)) {
+            p1 = Untag(p1);
+            if (cli.Read<uint64_t>(p1, p2) && IsLikelyPtr(p2)) {
+                p2 = Untag(p2);
+                if (!lay.calibrated) CalibrateIl2CppLayout(cli, p2, unity_base, unity_span, lay, log);
+                if (!probe_match_game_candidate(codm::kRvaMatchGameTypeInfoSlot, p2, "BSS_DEFAULT_2HOP")) {
+                    // Direct live check via overlay's exact chain `{ rva, 0x0, 0x78, 0x8 }` (works even if names are obfuscated!)
+                    uint64_t sf = 0, inst = 0;
+                    if (cli.Read<uint64_t>(p2 + codm::kIl2CppStaticFieldsOff, sf) && IsLikelyPtr(sf) &&
+                        cli.Read<uint64_t>(Untag(sf) + codm::kMatchGameStaticOff, inst) && IsLikelyPtr(inst)) {
+                        inst = Untag(inst);
+                        uint64_t ok = 0;
+                        if (cli.Read<uint64_t>(inst, ok) && IsLikelyPtr(ok)) {
+                            ok = Untag(ok);
+                            if (!lay.calibrated) CalibrateIl2CppLayout(cli, ok, unity_base, unity_span, lay, log);
+                            match_game_klass = p2;
+                            match_game_obj   = inst;
+                            out.rva_match_game_slot   = { codm::kRvaMatchGameTypeInfoSlot, true, out.rva_match_game_slot.desc, "LIVE_CHAIN_2HOP" };
+                            out.il2cpp_static_fields  = { codm::kIl2CppStaticFieldsOff,    true, out.il2cpp_static_fields.desc, "LIVE_CHAIN_2HOP" };
+                            out.match_game_static_off = { codm::kMatchGameStaticOff,       true, out.match_game_static_off.desc, "LIVE_CHAIN_2HOP" };
+                            if (!lay.calibrated) {
+                                DumpLiveKlassDiag(cli, "MatchGame_Slot_p2", p2, log);
+                                DumpLiveKlassDiag(cli, "MatchGame_Obj_klass", ok, log);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!out.rva_match_game_slot.verified) {
+                if (!lay.calibrated) CalibrateIl2CppLayout(cli, p1, unity_base, unity_span, lay, log);
+                probe_match_game_candidate(codm::kRvaMatchGameTypeInfoSlot, p1, "BSS_DEFAULT_1HOP");
             }
         }
     }
+
+    // Step 3B: Fallback scan across all discovered .data/.bss Il2CppClass* entries (preferring 2-hop slots!)
     if (!out.rva_match_game_slot.verified) {
         for (const char* cname : { "matchgame", "basegame", "battleroyalegame", "mpgame" }) {
             auto it = classes_by_lower.find(cname);
             if (it == classes_by_lower.end()) continue;
-            for (const auto& ce : it->second) {
-                if (ce.bss_slot_rva == 0) continue;
-                if (!lay.calibrated) CalibrateIl2CppLayout(cli, ce.klass, unity_base, unity_span, lay, log);
-                if (probe_match_game_candidate(ce.bss_slot_rva, ce.klass)) break;
+            for (int pass = 0; pass < 2 && !out.rva_match_game_slot.verified; ++pass) {
+                const bool want_2hop = (pass == 0);
+                for (const auto& ce : it->second) {
+                    if (ce.bss_slot_rva == 0 || ce.is_two_hop != want_2hop) continue;
+                    if (!lay.calibrated) CalibrateIl2CppLayout(cli, ce.klass, unity_base, unity_span, lay, log);
+                    if (probe_match_game_candidate(ce.bss_slot_rva, ce.klass, want_2hop ? "BSS_TYPEINFO_2HOP" : "BSS_TYPEINFO_1HOP")) break;
+                }
             }
             if (out.rva_match_game_slot.verified) break;
         }
     }
+
     if (match_game_obj != 0) {
         std::string cn, cns, cimg;
         uint64_t ok = 0; cli.Read<uint64_t>(match_game_obj, ok);
-        ProbeIl2CppClassHeader(cli, ok, cn, cns, cimg);
+        ProbeIl2CppClassHeader(cli, ok, cn, cns, cimg, lay.name_off, lay.ns_off);
         log.Printf("[MATCH] MatchGame slot=0x%llx static_fields=+0x%llx inst_off=+0x%llx obj=0x%llx (%s)\n",
                    static_cast<unsigned long long>(out.rva_match_game_slot.val),
                    static_cast<unsigned long long>(out.il2cpp_static_fields.val),
                    static_cast<unsigned long long>(out.match_game_static_off.val),
-                   static_cast<unsigned long long>(match_game_obj), cn.c_str());
+                   static_cast<unsigned long long>(match_game_obj),
+                   cn.empty() ? "unknown" : cn.c_str());
     } else {
         log.Printf("[WARN] Live MatchGame singleton not active (enter Practice Range or a Match for full live verification).\n");
     }
@@ -1508,35 +1684,40 @@ int main(int argc, char** argv) {
                 { "allvehicles", "m_allvehicles", "vehicles", "m_vehicles" }, { "vehicle" })) {
             out.base_all_vehicles = { static_cast<uint64_t>(f->offset), true, out.base_all_vehicles.desc, "IL2CPP_FIELD:" + f->name };
         }
+    }
 
-        if (match_game_obj != 0) {
-            uint64_t list_ptr = 0;
-            if (cli.Read<uint64_t>(match_game_obj + out.base_enemy_pawns.val, list_ptr) && IsLikelyPtr(list_ptr)) {
-                list_ptr = Untag(list_ptr);
-                uint64_t items = 0; int32_t cnt = 0;
-                cli.Read<uint64_t>(list_ptr + 0x10ULL, items);
-                cli.Read<int32_t>(list_ptr + 0x18ULL, cnt);
-                items = Untag(items);
-                if (IsLikelyPtr(items) && cnt > 0 && cnt <= 256) {
-                    for (int i = 0; i < std::min(cnt, 16); ++i) {
-                        uint64_t ep = 0;
-                        if (cli.Read<uint64_t>(items + 0x20ULL + static_cast<uint64_t>(i) * 8ULL, ep) && IsLikelyPtr(ep)) {
-                            enemy_pawn_obj = Untag(ep);
-                            uint64_t pk = 0;
-                            if (cli.Read<uint64_t>(enemy_pawn_obj, pk) && IsLikelyPtr(pk)) pawn_klass = Untag(pk);
-                            break;
-                        }
+    // Even if EnemyPawns wasn't reflected by name, live-verify MatchGame->EnemyPawns list!
+    if (match_game_obj != 0) {
+        uint64_t list_ptr = 0;
+        if (cli.Read<uint64_t>(match_game_obj + out.base_enemy_pawns.val, list_ptr) && IsLikelyPtr(list_ptr)) {
+            list_ptr = Untag(list_ptr);
+            uint64_t items = 0; int32_t cnt = 0;
+            cli.Read<uint64_t>(list_ptr + 0x10ULL, items);
+            cli.Read<int32_t>(list_ptr + 0x18ULL, cnt);
+            items = Untag(items);
+            if (IsLikelyPtr(items) && cnt > 0 && cnt <= 256) {
+                for (int i = 0; i < std::min(cnt, 16); ++i) {
+                    uint64_t ep = 0;
+                    if (cli.Read<uint64_t>(items + 0x20ULL + static_cast<uint64_t>(i) * 8ULL, ep) && IsLikelyPtr(ep)) {
+                        enemy_pawn_obj = Untag(ep);
+                        uint64_t pk = 0;
+                        if (cli.Read<uint64_t>(enemy_pawn_obj, pk) && IsLikelyPtr(pk)) pawn_klass = Untag(pk);
+                        break;
                     }
-                    log.Printf("[MATCH] EnemyPawns list=0x%llx count=%d sample_pawn=0x%llx\n",
-                               static_cast<unsigned long long>(list_ptr), cnt,
-                               static_cast<unsigned long long>(enemy_pawn_obj));
                 }
+                if (!out.base_enemy_pawns.verified && enemy_pawn_obj != 0) {
+                    out.base_enemy_pawns.verified = true;
+                    out.base_enemy_pawns.source   = "LIVE_ENEMY_LIST";
+                }
+                log.Printf("[MATCH] EnemyPawns list=0x%llx count=%d sample_pawn=0x%llx\n",
+                           static_cast<unsigned long long>(list_ptr), cnt,
+                           static_cast<unsigned long long>(enemy_pawn_obj));
             }
         }
     }
 
-    // Fix #5: LocalCtrl probe calibrates static_fields_off independently & checks +0x0..+0x38!
-    auto probe_local_ctrl_candidate = [&](uint64_t slot_rva, uint64_t klass) -> bool {
+    // Probe LocalCtrl (supports BOTH 2-hop and 1-hop slots + independent static_fields calibration!)
+    auto probe_local_ctrl_candidate = [&](uint64_t slot_rva, uint64_t klass, const char* src_tag) -> bool {
         const auto sf_list = out.il2cpp_static_fields.verified
             ? std::vector<uint32_t>{ lay.static_fields_off }
             : build_sf_offsets();
@@ -1569,7 +1750,7 @@ int main(int argc, char** argv) {
                                 if (!out.il2cpp_static_fields.verified) {
                                     out.il2cpp_static_fields = { sfo, true, out.il2cpp_static_fields.desc, "LIVE_LOCAL_CTRL" };
                                 }
-                                out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, "BSS_TYPEINFO" };
+                                out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, src_tag };
                                 out.local_pawn_ctrl_field = { static_cast<uint64_t>(f.offset), true, out.local_pawn_ctrl_field.desc, "IL2CPP_FIELD:" + f.name };
                                 local_ctrl_obj   = ctrl;
                                 local_pawn_obj   = cand_p;
@@ -1588,7 +1769,7 @@ int main(int argc, char** argv) {
                         if (!out.il2cpp_static_fields.verified) {
                             out.il2cpp_static_fields = { sfo, true, out.il2cpp_static_fields.desc, "LIVE_LOCAL_CTRL" };
                         }
-                        out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, "BSS_TYPEINFO" };
+                        out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, src_tag };
                         out.local_pawn_ctrl_field = { fo, true, out.local_pawn_ctrl_field.desc, "LIVE_PAWN_PTR" };
                         local_ctrl_obj   = ctrl;
                         local_pawn_obj   = cand_p;
@@ -1602,9 +1783,28 @@ int main(int argc, char** argv) {
     };
 
     {
-        uint64_t def_k = 0;
-        if (cli.Read<uint64_t>(unity_base + codm::kRvaLocalPawnTypeInfoSlot, def_k) && IsLikelyPtr(def_k)) {
-            probe_local_ctrl_candidate(codm::kRvaLocalPawnTypeInfoSlot, Untag(def_k));
+        uint64_t p1 = 0, p2 = 0;
+        if (cli.Read<uint64_t>(unity_base + codm::kRvaLocalPawnTypeInfoSlot, p1) && IsLikelyPtr(p1)) {
+            p1 = Untag(p1);
+            if (cli.Read<uint64_t>(p1, p2) && IsLikelyPtr(p2)) {
+                p2 = Untag(p2);
+                if (!probe_local_ctrl_candidate(codm::kRvaLocalPawnTypeInfoSlot, p2, "BSS_DEFAULT_2HOP")) {
+                    // Direct live check via overlay's exact chain `{ rva, 0x0, 0x78, 0x0 } -> +0x70`
+                    uint64_t sf = 0, ctrl = 0, lp = 0;
+                    if (cli.Read<uint64_t>(p2 + lay.static_fields_off, sf) && IsLikelyPtr(sf) &&
+                        cli.Read<uint64_t>(Untag(sf) + 0x0ULL, ctrl) && IsLikelyPtr(ctrl) &&
+                        cli.Read<uint64_t>(Untag(ctrl) + codm::kLocalPawnCtrlFieldOff, lp) && IsLikelyPtr(lp)) {
+                        local_ctrl_obj = Untag(ctrl);
+                        local_pawn_obj = Untag(lp);
+                        out.rva_local_pawn_slot   = { codm::kRvaLocalPawnTypeInfoSlot, true, out.rva_local_pawn_slot.desc, "LIVE_CHAIN_2HOP" };
+                        out.local_pawn_ctrl_field = { codm::kLocalPawnCtrlFieldOff,    true, out.local_pawn_ctrl_field.desc, "LIVE_CHAIN_2HOP" };
+                        if (pawn_klass == 0) { cli.Read<uint64_t>(local_pawn_obj, pawn_klass); pawn_klass = Untag(pawn_klass); }
+                    }
+                }
+            }
+            if (!out.rva_local_pawn_slot.verified) {
+                probe_local_ctrl_candidate(codm::kRvaLocalPawnTypeInfoSlot, p1, "BSS_DEFAULT_1HOP");
+            }
         }
     }
     if (!out.rva_local_pawn_slot.verified) {
@@ -1613,9 +1813,12 @@ int main(int argc, char** argv) {
             if (nm.find("local") == std::string::npos && nm.find("playercontroller") == std::string::npos &&
                 nm.find("gameplay") == std::string::npos && nm.find("battle") == std::string::npos &&
                 nm.find("pawn") == std::string::npos) continue;
-            for (const auto& ce : kv.second) {
-                if (ce.bss_slot_rva == 0) continue;
-                if (probe_local_ctrl_candidate(ce.bss_slot_rva, ce.klass)) break;
+            for (int pass = 0; pass < 2 && !out.rva_local_pawn_slot.verified; ++pass) {
+                const bool want_2hop = (pass == 0);
+                for (const auto& ce : kv.second) {
+                    if (ce.bss_slot_rva == 0 || ce.is_two_hop != want_2hop) continue;
+                    if (probe_local_ctrl_candidate(ce.bss_slot_rva, ce.klass, want_2hop ? "BSS_TYPEINFO_2HOP" : "BSS_TYPEINFO_1HOP")) break;
+                }
             }
             if (out.rva_local_pawn_slot.verified) break;
         }
@@ -1636,6 +1839,7 @@ int main(int argc, char** argv) {
     const uint64_t sample_pawn = (local_pawn_obj != 0) ? local_pawn_obj : enemy_pawn_obj;
     if (pawn_klass != 0 && !lay.calibrated) {
         CalibrateIl2CppLayout(cli, pawn_klass, unity_base, unity_span, lay, log);
+        if (!lay.calibrated) DumpLiveKlassDiag(cli, "Pawn_klass", pawn_klass, log);
     }
 
     // =========================================================================
@@ -1698,6 +1902,29 @@ int main(int argc, char** argv) {
             if (DecodeArm64TailCallB(cli, unity_base, unity_span, m->rva, impl_rva)) {
                 out.rva_weapon_firing_impl = { impl_rva, true, out.rva_weapon_firing_impl.desc, "ARM64_TAILCALL:get_IsFiring" };
             }
+        }
+    }
+
+    // Fallback ARM64 code decode directly from baseline RVAs if method reflection was stripped!
+    if (!out.pawn_aim_rot0.verified) {
+        uint32_t rot0 = 0;
+        if (DecodeArm64AimRotStore(cli, unity_base, out.rva_pawn_set_aim_rot.val, rot0)) {
+            out.pawn_aim_rot0 = { rot0,        true, out.pawn_aim_rot0.desc, "ARM64_DECODE:default_set_AimRotation" };
+            out.pawn_aim_rot1 = { rot0 + 0x10, true, out.pawn_aim_rot1.desc, "ARM64_DECODE:rot0+0x10" };
+            out.pawn_aim_rot2 = { rot0 + 0x20, true, out.pawn_aim_rot2.desc, "ARM64_DECODE:rot0+0x20" };
+            out.pawn_aim_rot3 = { rot0 + 0x30, true, out.pawn_aim_rot3.desc, "ARM64_DECODE:rot0+0x30" };
+        }
+    }
+    if (!out.rva_get_assit_impl.verified) {
+        uint64_t impl_rva = 0;
+        if (DecodeArm64TailCallB(cli, unity_base, unity_span, out.rva_get_assit_speed.val, impl_rva)) {
+            out.rva_get_assit_impl = { impl_rva, true, out.rva_get_assit_impl.desc, "ARM64_TAILCALL:default_GetAssitAimSpeed" };
+        }
+    }
+    if (!out.rva_weapon_firing_impl.verified) {
+        uint64_t impl_rva = 0;
+        if (DecodeArm64TailCallB(cli, unity_base, unity_span, out.rva_pawn_is_firing.val, impl_rva)) {
+            out.rva_weapon_firing_impl = { impl_rva, true, out.rva_weapon_firing_impl.desc, "ARM64_TAILCALL:default_get_IsFiring" };
         }
     }
 
@@ -1825,7 +2052,7 @@ int main(int argc, char** argv) {
     }
 
     // =========================================================================
-    // PHASE 5 (FIX #5): Deduplicated Native MainCamera VP Matrix Scanner (0x080..0x200)
+    // PHASE 5: Native MainCamera VP Matrix Verification (Zero False Positives!)
     // =========================================================================
     byte_mem::Vec3 ref_local_pos{};
     bool has_ref_local = false;
@@ -1833,8 +2060,10 @@ int main(int argc, char** argv) {
         uint64_t tr = 0;
         if (cli.Read<uint64_t>(local_pawn_obj + out.pawn_mesh.val, tr) && ReadLockedTransform(cli, tr, out, ref_local_pos)) {
             has_ref_local = true;
+            if (!out.pawn_mesh.verified) { out.pawn_mesh.verified = true; out.pawn_mesh.source = "LIVE_TRANSFORM"; }
         } else if (cli.Read<uint64_t>(local_pawn_obj + out.pawn_head_bone.val, tr) && ReadLockedTransform(cli, tr, out, ref_local_pos)) {
             has_ref_local = true;
+            if (!out.pawn_head_bone.verified) { out.pawn_head_bone.verified = true; out.pawn_head_bone.source = "LIVE_TRANSFORM"; }
         }
     }
 
@@ -1842,15 +2071,17 @@ int main(int argc, char** argv) {
         ncam = Untag(ncam);
         if (!IsLikelyPtr(ncam)) return false;
         std::vector<uint32_t> offs = { static_cast<uint32_t>(codm::kNativeCamVpMatrixOff) };
-        for (uint32_t o = 0x080U; o <= 0x200U; o += 0x10U) {
-            if (o != offs[0]) offs.push_back(o);
+        if (has_ref_local) {
+            for (uint32_t o = 0x080U; o <= 0x200U; o += 0x10U) {
+                if (o != offs[0]) offs.push_back(o);
+            }
         }
         for (uint32_t o : offs) {
             float m[16]{};
             byte_mem::Vec3 cpos{};
             if (!cli.ReadRaw(ncam + o, m, sizeof(m))) continue;
             if (!IsValidLiveVpMatrix(m, cpos)) continue;
-            const float err = has_ref_local ? Vec3Dist(cpos, ref_local_pos) : 5.0f;
+            const float err = has_ref_local ? Vec3Dist(cpos, ref_local_pos) : 0.0f;
             if (!has_ref_local || err <= 35.0f) { out_vp_off = o; out_err = err; return true; }
         }
         return false;
@@ -1863,19 +2094,22 @@ int main(int argc, char** argv) {
             test_cam_slot(def_cam, vpo, cerr)) {
             out.rva_native_main_cam = { codm::kRvaNativeMainCameraSlot, true, out.rva_native_main_cam.desc, "LIVE_VP_DEFAULT" };
             out.native_cam_vp_off   = { vpo, true, out.native_cam_vp_off.desc, "LIVE_VP_DEFAULT" };
+            log.Printf("[CAM] Verified NativeMainCamera slot=0x%llx vp=+0x%X (dist_to_local=%.2fm)\n",
+                       static_cast<unsigned long long>(out.rva_native_main_cam.val), vpo, cerr);
         }
     }
-    if (!out.rva_native_main_cam.verified) {
+
+    // ONLY run .data/.bss camera scan when we have a verified LocalPawn world coordinate (zero false positives!)
+    if (!out.rva_native_main_cam.verified && has_ref_local) {
         std::vector<RawCand> cam_cands;
         std::unordered_set<uint64_t> seen_cam_ptrs;
         cam_cands.reserve(4096);
         for (const auto& rc : ptr_cands) {
             if (klass_by_ptr.count(rc.ptr)) continue;
-            if (!seen_cam_ptrs.insert(rc.ptr).second) continue; // deduplicate target pointers!
+            if (!seen_cam_ptrs.insert(rc.ptr).second) continue;
             cam_cands.push_back(rc);
         }
 
-        // Probe primary +0x0C0 first (fast), then sweep 0x080..0x200 if shifted in a Unity engine update
         std::vector<uint32_t> probe_offs = { static_cast<uint32_t>(codm::kNativeCamVpMatrixOff) };
         for (uint32_t o = 0x080U; o <= 0x200U; o += 0x10U) {
             if (o != probe_offs[0]) probe_offs.push_back(o);
@@ -1902,15 +2136,15 @@ int main(int argc, char** argv) {
                     if (batch_ops[k].status != 0) continue;
                     byte_mem::Vec3 cpos{};
                     if (!IsValidLiveVpMatrix(vps[k].data(), cpos)) continue;
-                    const float err = has_ref_local ? Vec3Dist(cpos, ref_local_pos) : 10.0f;
-                    if ((!has_ref_local || err <= 35.0f) && err < best_err) {
+                    const float err = Vec3Dist(cpos, ref_local_pos);
+                    if (err <= 35.0f && err < best_err) {
                         best_err  = err;
                         best_slot = cam_cands[base_i + k].slot_rva;
                         best_vpo  = vpo;
                     }
                 }
             }
-            if (best_slot != 0) break; // stop scanning shifted VP offsets as soon as primary locks!
+            if (best_slot != 0) break;
         }
 
         if (best_slot != 0) {
@@ -1919,10 +2153,8 @@ int main(int argc, char** argv) {
             log.Printf("[CAM] Locked NativeMainCamera slot=0x%llx vp=+0x%X (dist_to_local=%.2fm)\n",
                        static_cast<unsigned long long>(best_slot), best_vpo, best_err);
         }
-    } else {
-        log.Printf("[CAM] Verified NativeMainCamera slot=0x%llx vp=+0x%llx\n",
-                   static_cast<unsigned long long>(out.rva_native_main_cam.val),
-                   static_cast<unsigned long long>(out.native_cam_vp_off.val));
+    } else if (!out.rva_native_main_cam.verified) {
+        log.Printf("[WARN] Skipped blind camera .bss scan (LocalPawn world pos unavailable — keeping safe default).\n");
     }
 
     const FieldVal* all_fields[] = {
