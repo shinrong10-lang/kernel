@@ -1,4 +1,4 @@
-// BYTE Engineering — Call of Duty: Mobile (TiMi Unity IL2CPP ARM64) Root Auto-Offset Updater v1.5
+// BYTE Engineering — Call of Duty: Mobile (TiMi Unity IL2CPP ARM64) Root Auto-Offset Updater v1.6
 // 100% READ-ONLY (Zero Memory Writes, Zero .text Patches, Zero Ptrace).
 //
 // v1.5 Complete TiMi Chain & Reflection Engine (calibrated on Garena CODM 1.6.59):
@@ -583,7 +583,7 @@ static bool ReadTimiClassName(const byte_mem::Client& cli, const TimiMetaCtx& tm
 // Never aborts on an intermediate unnamed/generic class.
 static std::vector<uint64_t> CollectTimiAncestorChain(const byte_mem::Client& cli, const TimiMetaCtx& tm,
                                                       uint64_t leaf_klass, const Il2CppLayout& lay,
-                                                      int max_depth = 16) {
+                                                      int max_depth = 16, bool include_object = false) {
     std::vector<uint64_t> chain;
     std::unordered_set<uint64_t> seen;
     leaf_klass = Untag(leaf_klass);
@@ -595,7 +595,7 @@ static std::vector<uint64_t> CollectTimiAncestorChain(const byte_mem::Client& cl
         if (!seen.insert(cur).second) break;
         std::string cn, cns;
         ReadTimiClassName(cli, tm, cur, cn, cns);
-        if (cn == "Object" || cn == "ValueType") break;
+        if (!include_object && (cn == "Object" || cn == "ValueType")) break;
         chain.push_back(cur);
 
         uint32_t par32 = 0;
@@ -628,7 +628,7 @@ static std::vector<uint64_t> CollectTimiAncestorChain(const byte_mem::Client& cl
                     if (!seen.insert(hk).second) continue;
                     std::string hn, hns;
                     ReadTimiClassName(cli, tm, hk, hn, hns);
-                    if (hn == "Object" || hn == "ValueType") continue;
+                    if (!include_object && (hn == "Object" || hn == "ValueType")) continue;
                     chain.push_back(hk);
                 }
             }
@@ -640,7 +640,7 @@ static std::vector<uint64_t> CollectTimiAncestorChain(const byte_mem::Client& cl
 static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaCtx& tm,
                                     uint64_t start_klass, uint64_t unity_base, uint64_t unity_span,
                                     Il2CppLayout& lay, ReportLog& log) {
-    auto chain = CollectTimiAncestorChain(cli, tm, start_klass, lay, 10);
+    auto chain = CollectTimiAncestorChain(cli, tm, start_klass, lay, 10, true);
     for (uint64_t cur : chain) {
         if (lay.fields_off != 0 && lay.methods_off != 0) break;
 
@@ -786,7 +786,8 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
 // Self-terminating chunked FieldInfo reader (64 fields per chunk, up to 512 per class — zero count-offset bugs!)
 static std::vector<ReflectedField> ReflectTimiFields(const byte_mem::Client& cli, const TimiMetaCtx& tm,
                                                      uint64_t leaf_klass, const Il2CppLayout& lay,
-                                                     int max_depth = 16, std::string* out_chain_log = nullptr) {
+                                                     int max_depth = 16, std::string* out_chain_log = nullptr,
+                                                     ReportLog* diag_log = nullptr) {
     std::vector<ReflectedField> out;
     if (lay.fields_off == 0) return out;
     auto chain = CollectTimiAncestorChain(cli, tm, leaf_klass, lay, max_depth);
@@ -861,6 +862,21 @@ static std::vector<ReflectedField> ReflectTimiFields(const byte_mem::Client& cli
                         ++class_fcount;
                     }
                 }
+            }
+        }
+        if (class_fcount == 0 && diag_log && fraw_ptr != 0U) {
+            const uint64_t farr = tm.DecodePtr32(fraw_ptr);
+            uint64_t hdr0 = 0; ReadPagedVal<uint64_t>(cli, cur, hdr0);
+            uint32_t d[8]{};
+            const bool r_raw = farr && cli.ReadRaw(farr, d, sizeof(d));
+            const bool r_pg  = farr && (r_raw || ReadPagedBytes(cli, farr, d, sizeof(d)));
+            if (cname == "Pawn" || cname == "PlayerPawn" || cname == "MatchGame" || cname == "StoryGame" ||
+                cname == "PVEACSPawn" || cname == "PlayerInfo" || cname == "AttackableInfo") {
+                diag_log->Printf("  [TIMI_DIAG] %s(0x%llx) hdr0=0x%llx +0x%X=0x%X->0x%llx raw=%d pg=%d: %08X %08X %08X %08X | %08X %08X %08X %08X\n",
+                                 cname.c_str(), static_cast<unsigned long long>(cur),
+                                 static_cast<unsigned long long>(hdr0), lay.fields_off, fraw_ptr,
+                                 static_cast<unsigned long long>(farr), r_raw ? 1 : 0, r_pg ? 1 : 0,
+                                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
             }
         }
         if (out_chain_log) {
@@ -1110,7 +1126,7 @@ static bool WriteIniFile(const std::string& path, const CodmOffsetTable& o, int 
         f << k << "=0x" << std::hex << std::uppercase << v.val << std::dec
           << " # " << (v.verified ? "OK" : "FALLBACK") << " (" << v.source << ")\n";
     };
-    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.5 (100% Read-Only, Full TiMi Reflection)\n";
+    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.6 (100% Read-Only, Full TiMi Reflection)\n";
     f << "# LiveVerified=" << ok_cnt << "/" << tot_cnt << " CoreVerified=" << (core_ok ? 1 : 0) << "\n";
     f << "TargetPackage=" << o.target_pkg << "\n";
     f << "GameVersion=" << o.game_ver << "\n";
@@ -1190,7 +1206,7 @@ static bool WriteHppFile(const std::string& path, const CodmOffsetTable& o) {
           << " // " << (v.verified ? "OK" : "FALLBACK") << " [" << v.source << "]\n";
     };
     f << "#pragma once\n#include <cstdint>\n\n";
-    f << "// Auto-generated by BYTE codm_auto_update v1.5 (100% Read-Only, Full TiMi Reflection)\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.6 (100% Read-Only, Full TiMi Reflection)\n";
     f << "// Package: " << o.target_pkg << " | Version: " << o.game_ver << " (" << o.ver_code << ")\n\n";
     f << "namespace codm {\n";
     e64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
@@ -1296,7 +1312,7 @@ static bool WriteCppFile(const std::string& path, const CodmOffsetTable& o) {
         f << "extern const uint64_t " << std::left << std::setw(26) << name
           << " = 0x" << std::hex << std::uppercase << v.val << "ULL;" << std::dec << "\n";
     };
-    f << "// Auto-generated by BYTE codm_auto_update v1.5 (" << o.target_pkg << " " << o.game_ver << ")\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.6 (" << o.target_pkg << " " << o.game_ver << ")\n";
     f << "#include <cstdint>\n\nnamespace codm_runtime {\n";
     d64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
     d64("kIl2CppStaticFieldsOff",    o.il2cpp_static_fields);
@@ -1379,7 +1395,7 @@ int main(int argc, char** argv) {
     }
 
     ReportLog log;
-    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.5 (100%% Read-Only, Full TiMi Reflection) ===\n");
+    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.6 (100%% Read-Only, Full TiMi Reflection) ===\n");
 
     int32_t pid = -1;
     std::string chosen_pkg = pkg_arg;
@@ -1442,7 +1458,8 @@ int main(int argc, char** argv) {
     out.tr_matrix_stride.verified = true; out.tr_matrix_stride.source = "UNITY_CORE";
 
     log.Printf("[INFO] PID=%d Package=%s Version=%s(%s)\n", pid, out.target_pkg.c_str(), ver_name.c_str(), ver_code.c_str());
-    log.Printf("[INFO] libunity.so base=0x%llx span=0x%llx rw_segments=%zu\n",
+    log.Printf("[INFO] Driver HasTextPatch=%d | libunity.so base=0x%llx span=0x%llx rw_segments=%zu\n",
+               cli.HasTextPatch() ? 1 : 0,
                static_cast<unsigned long long>(unity_base),
                static_cast<unsigned long long>(unity_span),
                rw_regions.size());
@@ -1732,7 +1749,7 @@ int main(int argc, char** argv) {
         if (ReadPagedVal<uint64_t>(cli, match_game_obj, rt_k) && tm.IsInArena(Untag(rt_k))) rt_k = Untag(rt_k);
         else rt_k = match_game_klass;
         std::string bg_chain;
-        auto bg_fields = ReflectTimiFields(cli, tm, rt_k, lay, 14, &bg_chain);
+        auto bg_fields = ReflectTimiFields(cli, tm, rt_k, lay, 14, &bg_chain, &log);
         log.Printf("[CHAIN] BaseGame: %s (total=%zu fields)\n", bg_chain.c_str(), bg_fields.size());
 
         if (const auto* f = FindFieldByNames(bg_fields,
@@ -1888,15 +1905,56 @@ int main(int argc, char** argv) {
                    lpn.empty() ? "?" : lpn.c_str());
     }
 
-    uint64_t pawn_klass = (local_pawn_klass != 0) ? local_pawn_klass : enemy_pawn_klass;
+    // Fix v1.6: In PVE/Story mode, LocalCtrl+0x70 can point to a PlayerController (whose +0x78 is the real PlayerPawn)!
+    // Always verify that `real_pawn_obj` / `pawn_klass` actually inherits from Pawn (never Controller)!
+    uint64_t real_local_pawn_obj = 0;
+    uint64_t real_local_pawn_klass = 0;
+    if (local_pawn_obj != 0) {
+        if (obj_matches_timi(local_pawn_obj, 0, "pawn")) {
+            real_local_pawn_obj   = local_pawn_obj;
+            real_local_pawn_klass = local_pawn_klass;
+        } else {
+            // Check +0x78 first (verified StoryPlayerPawn on PVEPlayerController), then scan +0x18..+0x140
+            std::vector<uint32_t> p_offs = { 0x78U };
+            for (uint32_t o = 0x18U; o <= 0x140U; o += 8U) if (o != 0x78U) p_offs.push_back(o);
+            for (uint32_t o : p_offs) {
+                uint64_t cand = 0;
+                if (ReadPagedVal<uint64_t>(cli, local_pawn_obj + o, cand) && IsLikelyPtr(cand)) {
+                    cand = Untag(cand);
+                    if (obj_matches_timi(cand, 0, "pawn")) {
+                        real_local_pawn_obj = cand;
+                        uint64_t rk = 0;
+                        if (ReadPagedVal<uint64_t>(cli, cand, rk) && tm.IsInArena(Untag(rk))) real_local_pawn_klass = Untag(rk);
+                        std::string rpn, rpns;
+                        if (real_local_pawn_klass) ReadTimiClassName(cli, tm, real_local_pawn_klass, rpn, rpns);
+                        log.Printf("[LOCAL] Unwrapped Controller+0x%X -> RealLocalPawn=0x%llx (%s)\n",
+                                   o, static_cast<unsigned long long>(real_local_pawn_obj), rpn.c_str());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    uint64_t pawn_klass = (real_local_pawn_klass != 0) ? real_local_pawn_klass : enemy_pawn_klass;
     if (pawn_klass == 0) {
         auto it = classes_by_lower.find("pawn");
         if (it != classes_by_lower.end() && !it->second.empty()) pawn_klass = it->second[0].klass;
     }
 
-    const uint64_t sample_pawn = (local_pawn_obj != 0) ? local_pawn_obj : enemy_pawn_obj;
+    const uint64_t sample_pawn = (real_local_pawn_obj != 0) ? real_local_pawn_obj : enemy_pawn_obj;
     if (pawn_klass != 0 && (lay.fields_off == 0 || lay.methods_off == 0)) {
         CalibrateTimiLayoutWalk(cli, tm, pawn_klass, unity_base, unity_span, lay, log);
+    }
+    // Apply proven TiMi 1.6.59 defaults if calibration still missed methods_off or fields_off
+    if (tm.valid && lay.fields_off == 0) {
+        lay.fields_off = 0x28U; lay.field_is_ptr32 = false; lay.field_stride = 0x20U;
+        lay.field_name_off = 0x00U; lay.field_type_off = 0x08U; lay.field_parent_off = 0x10U; lay.field_offset_off = 0x18U;
+        log.Printf("[TIMI] Using verified TiMi default Fields layout (+0x28, 32B)\n");
+    }
+    if (tm.valid && lay.methods_off == 0) {
+        lay.methods_off = 0x34U; lay.methods_arr_ptr32 = true; lay.method_name_is_ptr32 = false; lay.method_name_off = 0x10U;
+        log.Printf("[TIMI] Using verified TiMi default Methods layout (+0x34, arr32=1, nm@+0x10)\n");
     }
 
     // =========================================================================
@@ -1904,7 +1962,7 @@ int main(int argc, char** argv) {
     // =========================================================================
     if (pawn_klass != 0 && lay.fields_off != 0) {
         std::string pchain;
-        auto pfields = ReflectTimiFields(cli, tm, pawn_klass, lay, 16, &pchain);
+        auto pfields = ReflectTimiFields(cli, tm, pawn_klass, lay, 16, &pchain, &log);
         log.Printf("[CHAIN] Pawn: %s (total=%zu fields)\n", pchain.c_str(), pfields.size());
 
         auto set_pf = [&](FieldVal& dst, const std::vector<std::string>& ex, const std::vector<std::string>& sub = {}) {
@@ -1946,6 +2004,12 @@ int main(int argc, char** argv) {
         if (!out.pawn_left_ankle_bone.verified) missed_pawn_offs.push_back(codm::kPawnLeftAnkleBone);
         if (!out.pawn_right_ankle_bone.verified)missed_pawn_offs.push_back(codm::kPawnRightAnkleBone);
         if (!missed_pawn_offs.empty()) LogFieldSampleIfMissing("Pawn", pfields, missed_pawn_offs, log);
+    }
+
+    if (enemy_pawn_klass != 0 && enemy_pawn_klass != pawn_klass && lay.fields_off != 0 && !out.pawn_head_bone.verified) {
+        std::string echain;
+        auto efields = ReflectTimiFields(cli, tm, enemy_pawn_klass, lay, 16, &echain, &log);
+        log.Printf("[CHAIN] EnemyPawn: %s (total=%zu fields)\n", echain.c_str(), efields.size());
     }
 
     if (pawn_klass != 0 && lay.methods_off != 0) {
@@ -2161,12 +2225,13 @@ int main(int argc, char** argv) {
     // =========================================================================
     byte_mem::Vec3 ref_local_pos{};
     bool has_ref_local = false;
-    if (local_pawn_obj != 0) {
+    const uint64_t pos_pawn = (real_local_pawn_obj != 0) ? real_local_pawn_obj : local_pawn_obj;
+    if (pos_pawn != 0) {
         uint64_t tr = 0;
-        if (ReadPagedVal<uint64_t>(cli, local_pawn_obj + out.pawn_mesh.val, tr) && ReadLockedTransform(cli, tr, out, ref_local_pos)) {
+        if (ReadPagedVal<uint64_t>(cli, pos_pawn + out.pawn_mesh.val, tr) && ReadLockedTransform(cli, tr, out, ref_local_pos)) {
             has_ref_local = true;
             if (!out.pawn_mesh.verified) { out.pawn_mesh.verified = true; out.pawn_mesh.source = "LIVE_TRANSFORM"; }
-        } else if (ReadPagedVal<uint64_t>(cli, local_pawn_obj + out.pawn_head_bone.val, tr) && ReadLockedTransform(cli, tr, out, ref_local_pos)) {
+        } else if (ReadPagedVal<uint64_t>(cli, pos_pawn + out.pawn_head_bone.val, tr) && ReadLockedTransform(cli, tr, out, ref_local_pos)) {
             has_ref_local = true;
             if (!out.pawn_head_bone.verified) { out.pawn_head_bone.verified = true; out.pawn_head_bone.source = "LIVE_TRANSFORM"; }
         }

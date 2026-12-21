@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.1
+# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.2
 # Packs byte_mem.ko + AB overlay/updater + CODM overlay/updater into ONE interactive byte_suite.sh!
 #
 # Usage:
@@ -147,11 +147,20 @@ launch_overlay() {
     DEX_PATH="${STAGE_DIR}/byte_overlay.dex"
 
     if [ ! -f "$LIB_PATH" ]; then
-        if [ -f "${TMP_ROOT}/${LIB_FILE}" ]; then
-            cp -f "${TMP_ROOT}/${LIB_FILE}" "$LIB_PATH"
+        FOUND_EXT=""
+        for cand in "${TMP_ROOT}/${LIB_FILE}" "/sdcard/Download/${LIB_FILE}" "/sdcard/Download/out_stage2/${LIB_FILE}"; do
+            if [ -f "$cand" ]; then
+                FOUND_EXT="$cand"
+                break
+            fi
+        done
+        if [ -n "$FOUND_EXT" ]; then
+            echo "[*] Using external ${LIB_FILE} from ${FOUND_EXT}"
+            cp -f "$FOUND_EXT" "$LIB_PATH"
         else
-            echo "[ERROR] ${LIB_FILE} is not packed in this bundle."
-            echo "        Add overlay/byte_overlay.cpp to your repo and re-run GitHub Actions to include CODM overlay."
+            echo "[ERROR] ${LIB_FILE} is not packed in this bundle and not found in /data/local/tmp/ or /sdcard/Download/."
+            echo "        Fix Option A: Put your overlay/byte_overlay.cpp in the repo's overlay/ folder and re-run GitHub Actions."
+            echo "        Fix Option B: Copy your existing libbyte_overlay.so into /sdcard/Download/ or /data/local/tmp/ and re-run option 3."
             exit 1
         fi
     fi
@@ -161,8 +170,12 @@ launch_overlay() {
     fi
 
     # Install byte_skills.ini if packed for CODM and not already present
-    if [ "$LIB_FILE" = "libbyte_overlay.so" ] && [ -f "${STAGE_DIR}/byte_skills.ini" ] && [ ! -f "${TMP_ROOT}/byte_skills.ini" ]; then
-        cp -f "${STAGE_DIR}/byte_skills.ini" "${TMP_ROOT}/byte_skills.ini" 2>/dev/null || true
+    if [ "$LIB_FILE" = "libbyte_overlay.so" ] && [ ! -f "${TMP_ROOT}/byte_skills.ini" ]; then
+        if [ -f "${STAGE_DIR}/byte_skills.ini" ]; then
+            cp -f "${STAGE_DIR}/byte_skills.ini" "${TMP_ROOT}/byte_skills.ini" 2>/dev/null || true
+        elif [ -f "/sdcard/Download/byte_skills.ini" ]; then
+            cp -f "/sdcard/Download/byte_skills.ini" "${TMP_ROOT}/byte_skills.ini" 2>/dev/null || true
+        fi
     fi
 
     pkill -f ByteOverlayHost 2>/dev/null || true
