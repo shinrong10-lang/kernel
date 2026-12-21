@@ -1,4 +1,4 @@
-// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.13 Pure-External Visuals Overlay v3.13 (0.8ms CharMove+0xF4 Velocity Fast-Catch, Prone-Safe Ragdoll Guard, Live Yaw Skeletons)
+// BYTE Engineering — Arena Breakout Global (UE4) Stage 3.14 Pure-External Visuals Overlay v3.14 (Strict All-OFF Boot + Hot-Reload INI) (0.8ms CharMove+0xF4 Velocity Fast-Catch, Prone-Safe Ragdoll Guard, Live Yaw Skeletons)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection!)
 // Shares ByteOverlayHost.java + StudioFonts + LUV / EUN StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -51,7 +51,7 @@ namespace {
 
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
-static constexpr int kConfigVersion = 134;
+static constexpr int kConfigVersion = 135;
 static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/ab_offsets.ini";
 static constexpr const char* kDebugDumpPath = "/data/local/tmp/ab_live_debug.txt";
 static constexpr const char* kConfigPath = "/data/local/tmp/.ab_sys_cfg.dat";
@@ -242,20 +242,20 @@ struct OverlayConfig {
     int touch_rot_override = -1; // -1=Auto, 0..3
 
     // Players / Characters ESP (100% Read-Only)
-    bool esp_enabled = true; // Ready on launch (toggle OFF anytime in Visuals or Home preset)
-    bool esp_box = true;
+    bool esp_enabled = false; // Strict All-OFF on boot (enable in Visuals or tap a Home preset)
+    bool esp_box = false;
     int esp_box_style = 0; // 0=Corner, 1=Full Box, 2=3D Box
-    bool esp_skeleton = true;       // Real UE4 3D Skeleton (auto-calibrated BoneArray + FinalRefBoneInfo)
+    bool esp_skeleton = false;       // Real UE4 3D Skeleton (auto-calibrated BoneArray + FinalRefBoneInfo)
     float skel_thick = 1.6f;
     bool esp_filled_box = false;
     bool esp_line = false;
     int esp_line_target = 0; // 0=Top, 1=Center, 2=Bottom
-    bool esp_name = true;
+    bool esp_name = false;
     bool esp_show_ai_names = false; // OFF by default: guards show clean 'SCAV' instead of random AIName!
     bool esp_hide_ai = false;       // Hide Scavs/Guards, show Real PMCs + Bosses only
-    bool esp_distance = true;
-    bool esp_count = true;
-    bool esp_alert = true;
+    bool esp_distance = false;
+    bool esp_count = false;
+    bool esp_alert = false;
     bool esp_threat_warn = false;
     float threat_dist_m = 30.0f;
     float player_max_dist = 280.0f;
@@ -266,10 +266,10 @@ struct OverlayConfig {
 
     // Loot / Container / Throwable ESP (100% Read-Only, Rarity & Category Picker)
     bool loot_containers = false;
-    bool loot_corpses = true;        // Show lootable dead bodies as Corpse tag (never red hostile!)
+    bool loot_corpses = false;        // Show lootable dead bodies as Corpse tag (never red hostile!)
     bool loot_items = false;         // Real Ground & Desk Loot (PersistentLevel + SyncDummyNetItems)
     bool loot_show_spawn_spots = false; // OFF by default: hides empty LootLoose_* map spawn markers!
-    bool loot_throwables = true;
+    bool loot_throwables = false;
     // Rarity filter ("what rarity to show")
     bool loot_rarity_gold   = true;  // Red / Gold (Safes, Airdrops, Contraband, Keys, High Loot)
     bool loot_rarity_purple = true;  // Purple (Weapon Cases, PCs, Briefcases, Cash Reg, Rare Desk Items)
@@ -433,6 +433,7 @@ struct EngineState {
 
     // Stretch screen tracker
     std::atomic<bool> dump_debug_req{false};
+    std::atomic<bool> reload_ini_req{false};
     std::atomic<bool> stretch_applied{false};
     int applied_stretch_preset = -1;
     int phys_disp_w = 0;
@@ -3448,7 +3449,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               const std::vector<CachedStaticLoot>& sub_loot) {
     FILE* f = std::fopen(kDebugDumpPath, "wb");
     if (!f) { SetToast("Debug write failed"); return; }
-    std::fprintf(f, "=== BYTE Arena Breakout v3.13 Live Raid Debug ===\n");
+    std::fprintf(f, "=== BYTE Arena Breakout v3.14 Live Raid Debug ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
@@ -4202,6 +4203,12 @@ static void ReaderThreadMain() {
         g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
         g_eng.touch_rot_override.store(cfg.touch_rot_override, std::memory_order_relaxed);
 
+        if (g_eng.reload_ini_req.exchange(false, std::memory_order_acq_rel)) {
+            ro = LoadRuntimeOffsets();
+            verified_loc_off = static_cast<uint32_t>(ro.scene_rel_loc);
+            cached_gworld = 0; cached_cam_mgr = 0; cached_local_ps = 0; cached_dummy_mgr = 0;
+            SetToast(ro.loaded_ini ? "Reloaded ab_offsets.ini!" : "No ab_offsets.ini (using defaults)");
+        }
         const bool dump_req        = g_eng.dump_debug_req.load(std::memory_order_relaxed);
         const bool want_radar_loot = cfg.radar_enabled && cfg.radar_show_loot;
         const bool want_chars      = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn || dump_req;
@@ -4229,7 +4236,8 @@ static void ReaderThreadMain() {
             // Interruptible 150ms idle sleep (wakes within 15ms the instant user toggles any feature or opens menu!)
             for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
                 if (g_eng.cfg_dirty.exchange(false, std::memory_order_acq_rel) ||
-                    g_eng.dump_debug_req.load(std::memory_order_relaxed)) break;
+                    g_eng.dump_debug_req.load(std::memory_order_relaxed) ||
+                    g_eng.reload_ini_req.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
             }
             continue;
@@ -6518,9 +6526,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("BYTE UE4 · v3.13")
+        // Right: Brand Signature ("BYTE UE4 · v3.14")
         {
-            const char* brand = "BYTE UE4 · v3.13";
+            const char* brand = "BYTE UE4 · v3.14";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
@@ -6843,6 +6851,12 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
                 ImGui::Dummy(ImVec2(1.0f, 10.0f * S));
                 const float ah = 42.0f * S;
+                const ImVec2 b0ini = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##s_rini", "Reload ab_offsets.ini", rw, ah, S,
+                                   trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.reload_ini_req.store(true, std::memory_order_release);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(b0ini.x, b0ini.y + ah + 8.0f * S));
                 const ImVec2 b1 = ImGui::GetCursorScreenPos();
                 if (DrawActionPill("##s_rst", "Reset Defaults", chipW, ah, S,
                                    trackBg, ink, border, dark, op, g_eng.scroll_r)) {

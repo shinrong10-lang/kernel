@@ -10,11 +10,11 @@ on:
       hide_module:
         description: "Hide module from lsmod/sysfs (0=test/rmmod OK, 1=stealth)"
         required: true
-        default: "0"
+        default: "1"
       silent_log:
         description: "Strip all dmesg logs (0=verbose, 1=silent)"
         required: true
-        default: "0"
+        default: "1"
 
 jobs:
   build_ko:
@@ -26,28 +26,53 @@ jobs:
       - name: Build byte_mem.ko (GKI android14-6.1 ARM64)
         run: |
           cd driver
-          make BYTE_HIDE_MODULE=${{ github.event.inputs.hide_module || '0' }} \
-               BYTE_SILENT_LOG=${{ github.event.inputs.silent_log || '0' }}
+          make BYTE_HIDE_MODULE=${{ github.event.inputs.hide_module || '1' }} \
+               BYTE_SILENT_LOG=${{ github.event.inputs.silent_log || '1' }}
           ls -lh byte_mem.ko
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_mem_ko-android14-6.1-v3_3
+          name: part_ko
           path: driver/byte_mem.ko
 
-  build_ab_overlay:
+  build_updaters:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build AB & CODM Auto-Offset Updaters (ARM64 NDK stripped)
+        run: |
+          set -e
+          mkdir -p out_updaters
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          STRIP="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+
+          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
+            -Iinclude -Iclient client/ab_auto_update.cpp -o out_updaters/ab_auto_update
+          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
+            -Iinclude -Iclient -Ioverlay client/codm_auto_update.cpp -o out_updaters/codm_auto_update
+          "$STRIP" --strip-unneeded out_updaters/ab_auto_update out_updaters/codm_auto_update
+          chmod 755 out_updaters/ab_auto_update out_updaters/codm_auto_update
+          ls -lh out_updaters/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part_updaters
+          path: out_updaters/
+
+  build_overlays:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Fetch Dear ImGui v1.91.5
-        run: |
-          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
-      - name: Build libab_overlay.so (ARM64 static C++) & byte_overlay.dex
+        run: git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+      - name: Build AB Overlay (v3.14 All-OFF Boot), Shared byte_overlay.dex, & Optional CODM Overlay (Stage 2.14)
         run: |
           set -e
-          mkdir -p out_ab_overlay build_java
+          mkdir -p out_overlays build_java
           NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+          STRIP="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 
+          # 1. Arena Breakout Global Overlay v3.13 (100% Read-Only)
           "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
             -shared -fPIC -static-libstdc++ -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 \
             -DIMGUI_IMPL_OPENGL_ES3 \
@@ -59,79 +84,65 @@ jobs:
             third_party/imgui/imgui_tables.cpp \
             third_party/imgui/imgui_widgets.cpp \
             third_party/imgui/backends/imgui_impl_opengl3.cpp \
-            -lEGL -lGLESv3 -landroid -llog -o out_ab_overlay/libab_overlay.so
+            -lEGL -lGLESv3 -landroid -llog -o out_overlays/libab_overlay.so
+          "$STRIP" --strip-unneeded out_overlays/libab_overlay.so
 
-          if strings out_ab_overlay/libab_overlay.so | grep -q "libc++_shared.so"; then
-            echo "ERROR: libab_overlay.so still references libc++_shared.so!"
-            exit 1
+          # 2. Optional CODM Overlay Stage 2.14 (auto-patched & built if overlay/byte_overlay.cpp is present!)
+          if [ -f overlay/byte_overlay.cpp ]; then
+            python3 tools/patch_byte_overlay_stage214.py overlay/byte_overlay.cpp
+            "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
+              -shared -fPIC -static-libstdc++ -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 \
+              -DIMGUI_IMPL_OPENGL_ES3 \
+              -Iinclude -Iclient -Ioverlay -Ithird_party/imgui -Ithird_party/imgui/backends \
+              overlay/byte_overlay.cpp \
+              overlay/StudioFonts.cpp \
+              third_party/imgui/imgui.cpp \
+              third_party/imgui/imgui_draw.cpp \
+              third_party/imgui/imgui_tables.cpp \
+              third_party/imgui/imgui_widgets.cpp \
+              third_party/imgui/backends/imgui_impl_opengl3.cpp \
+              -lEGL -lGLESv3 -landroid -llog -o out_overlays/libbyte_overlay.so
+            "$STRIP" --strip-unneeded out_overlays/libbyte_overlay.so
+            [ -f overlay/byte_skills.ini ] && cp overlay/byte_skills.ini out_overlays/byte_skills.ini
           fi
 
+          # 3. Shared SurfaceControl DEX Host
           ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -n 1)
           D8_BIN=$(ls -1 "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -n 1)
           javac -source 11 -target 11 -cp "$ANDROID_JAR" -d build_java overlay/ByteOverlayHost.java
-          "$D8_BIN" --min-api 29 --output out_ab_overlay/ build_java/*.class
-          mv out_ab_overlay/classes.dex out_ab_overlay/byte_overlay.dex
-          cp overlay/run_ab_overlay.sh out_ab_overlay/run_ab_overlay.sh
-          chmod 755 out_ab_overlay/run_ab_overlay.sh
-          ls -lh out_ab_overlay/
+          "$D8_BIN" --min-api 29 --output out_overlays/ build_java/*.class
+          mv out_overlays/classes.dex out_overlays/byte_overlay.dex
+          ls -lh out_overlays/
       - uses: actions/upload-artifact@v4
         with:
-          name: ab_overlay-arm64-v3_13
-          path: out_ab_overlay/
+          name: part_overlays
+          path: out_overlays/
 
-  build_ab_auto_update:
+  pack_single_sh:
+    needs: [build_ko, build_updaters, build_overlays]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build ab_auto_update (Arena Breakout Root Auto-Offset Updater ARM64)
+      - uses: actions/download-artifact@v4
+        with:
+          name: part_ko
+          path: stage_bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: part_updaters
+          path: stage_bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: part_overlays
+          path: stage_bundle
+      - name: Pack ONE Self-Extracting Interactive byte_suite.sh
         run: |
-          mkdir -p out_ab_auto_update
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
-            -Iinclude -Iclient client/ab_auto_update.cpp -o out_ab_auto_update/ab_auto_update
-          cp client/update_ab_offsets.sh out_ab_auto_update/update_ab_offsets.sh
-          chmod 755 out_ab_auto_update/ab_auto_update out_ab_auto_update/update_ab_offsets.sh
-          ls -lh out_ab_auto_update/
+          set -e
+          mkdir -p out_single_sh
+          ls -lh stage_bundle/
+          bash tools/pack_single_sh.sh stage_bundle out_single_sh/byte_suite.sh
+          ls -lh out_single_sh/byte_suite.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: ab_auto_update-arm64-v1_8
-          path: out_ab_auto_update/
-
-  build_ab_sdk_dump:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build ab_sdk_dump (Arena Breakout UE4 Reflection + Skeleton Dumper ARM64)
-        run: |
-          mkdir -p out_ab_sdk
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
-            -Iinclude -Iclient -Ioverlay client/ab_sdk_dump.cpp -o out_ab_sdk/ab_sdk_dump
-          cp client/run_ab_sdk_dump.sh out_ab_sdk/run_ab_sdk_dump.sh
-          chmod 755 out_ab_sdk/ab_sdk_dump out_ab_sdk/run_ab_sdk_dump.sh
-          ls -lh out_ab_sdk/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ab_sdk_dump-arm64-v1_4
-          path: out_ab_sdk/
-
-  build_ab_probe:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build ab_probe (Arena Breakout UE4 Read-Only ARM64 NDK)
-        run: |
-          mkdir -p out_ab_probe
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-          "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ \
-            -Iinclude -Iclient client/ab_probe.cpp -o out_ab_probe/ab_probe
-          cp client/run_ab_probe.sh out_ab_probe/run_ab_probe.sh
-          chmod 755 out_ab_probe/ab_probe out_ab_probe/run_ab_probe.sh
-          ls -lh out_ab_probe/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ab_probe-arm64-v1_1
-          path: out_ab_probe/
+          name: byte_suite_single_sh-v1_1
+          path: out_single_sh/byte_suite.sh
