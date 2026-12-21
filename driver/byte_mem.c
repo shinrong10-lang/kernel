@@ -3,7 +3,7 @@
  * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v4.1.1
  *
  * Layer 3 (BYTE-KCLOAK-v4.1.1): deviceless handshake via nf_register_sockopt().
- *   - No miscdevice registered: no /dev/* node, no /proc/misc row, no
+ *   - No miscdevice registered: no /dev/<name> node, no /proc/misc row, no
  *     /sys/class/misc/<name>/ directory, no dev_name module parameter,
  *     no MODULE_AUTHOR / MODULE_DESCRIPTION in .modinfo.
  *   - No kprobe / BRK trap on every prctl() call on the device.
@@ -47,6 +47,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/slab.h>
+#include <linux/socket.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
