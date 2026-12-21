@@ -49,7 +49,6 @@
 
 namespace {
 
-static constexpr float kPi = 3.14159265358979323846f;
 static constexpr int kConfigVersion = 301;
 static constexpr const char* kCodmOffsetsIniPath = "/data/local/tmp/codm_offsets.ini";
 static constexpr const char* kSkillMapPath       = "/data/local/tmp/byte_skills.ini";

@@ -144,5 +144,5 @@ jobs:
           ls -lh out_single_sh/byte_suite.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_suite_single_sh-v1_2
+          name: byte_suite_single_sh-v1_2_1
           path: out_single_sh/byte_suite.sh
