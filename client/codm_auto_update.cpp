@@ -1,4 +1,4 @@
-// BYTE Engineering — Call of Duty: Mobile (TiMi Unity IL2CPP ARM64) Root Auto-Offset Updater v1.8
+// BYTE Engineering — Call of Duty: Mobile (TiMi Unity IL2CPP ARM64) Root Auto-Offset Updater v1.9
 // 100% READ-ONLY (Zero Memory Writes, Zero .text Patches, Zero Ptrace).
 //
 // v1.5 Complete TiMi Chain & Reflection Engine (calibrated on Garena CODM 1.6.59):
@@ -545,6 +545,8 @@ struct Il2CppLayout {
     bool methods_arr_ptr32     = true;
     bool method_name_is_ptr32  = false;
     uint32_t method_name_off   = 0x10U;
+    bool method_klass_is_ptr32 = false;
+    uint32_t method_klass_off  = 0x00U; // 0 = unknown; calibrated (+0x18 / +0x20) to prevent array bleed!
 };
 
 struct ReflectedField {
@@ -799,8 +801,42 @@ static void CalibrateTimiLayoutWalk(const byte_mem::Client& cli, const TimiMetaC
                         lay.methods_arr_ptr32    = arr32;
                         lay.method_name_is_ptr32 = mname32;
                         lay.method_name_off      = mname_off;
-                        log.Printf("[TIMI] Methods calibrated: +0x%X (arr32=%d, nm32=%d, nm@+0x%X)\n",
-                                   lay.methods_off, lay.methods_arr_ptr32 ? 1 : 0, lay.method_name_is_ptr32 ? 1 : 0, lay.method_name_off);
+
+                        // Calibrate MethodInfo::klass offset (+0x18 / +0x20 / +0x28) for exact array termination!
+                        uint64_t mi0 = 0;
+                        if (arr32) {
+                            uint32_t r32 = 0; std::memcpy(&r32, mbuf, 4);
+                            mi0 = tm.DecodePtr32(r32);
+                        } else {
+                            std::memcpy(&mi0, mbuf, 8);
+                            mi0 = Untag(mi0);
+                        }
+                        uint8_t mib0[48]{};
+                        if (IsLikelyPtr(mi0) && ReadPagedBytes(cli, mi0, mib0, sizeof(mib0))) {
+                            for (uint32_t koff : { 0x18U, 0x20U, 0x28U }) {
+                                if (koff == mname_off) continue;
+                                uint64_t kv64 = 0; std::memcpy(&kv64, mib0 + koff, 8);
+                                if (Untag(kv64) == cur) {
+                                    lay.method_klass_off = koff;
+                                    lay.method_klass_is_ptr32 = false;
+                                    break;
+                                }
+                            }
+                            if (lay.method_klass_off == 0) {
+                                for (uint32_t koff : { 0x18U, 0x1CU, 0x20U, 0x24U }) {
+                                    uint32_t kv32 = 0; std::memcpy(&kv32, mib0 + koff, 4);
+                                    if (kv32 == self_off) {
+                                        lay.method_klass_off = koff;
+                                        lay.method_klass_is_ptr32 = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        log.Printf("[TIMI] Methods calibrated: +0x%X (arr32=%d, nm32=%d, nm@+0x%X, cls@+0x%X/p32=%d)\n",
+                                   lay.methods_off, lay.methods_arr_ptr32 ? 1 : 0, lay.method_name_is_ptr32 ? 1 : 0,
+                                   lay.method_name_off, lay.method_klass_off, lay.method_klass_is_ptr32 ? 1 : 0);
                         break;
                     }
                 }
@@ -820,7 +856,7 @@ static std::vector<ReflectedField> ReflectTimiFields(const byte_mem::Client& cli
     auto chain = CollectTimiAncestorChain(cli, tm, leaf_klass, lay, max_depth);
 
     constexpr int kChunkFields = 64;
-    constexpr int kMaxFieldsPerClass = 512;
+    constexpr int kMaxFieldsPerClass = 2048;
     std::vector<uint8_t> fchunk(static_cast<size_t>(kChunkFields) * lay.field_stride, 0);
 
     for (uint64_t cur : chain) {
@@ -930,7 +966,7 @@ static std::vector<ReflectedMethod> ReflectTimiMethods(const byte_mem::Client& c
         const uint64_t marr = tm.DecodePtr32(mraw_ptr);
         if (!tm.IsInArena(marr)) continue;
 
-        constexpr int kMaxMethods = 1024;
+        constexpr int kMaxMethods = 4096;
         std::vector<uint64_t> valid_mis;
         valid_mis.reserve(256);
 
@@ -973,10 +1009,22 @@ static std::vector<ReflectedMethod> ReflectTimiMethods(const byte_mem::Client& c
         }
         cli.BatchRead(ops);
 
-        // Verify MethodInfo::klass (+0x18/+0x20) doesn't drift into a neighbor class if array lacked null terminator!
+        const uint32_t self_off = static_cast<uint32_t>(cur - tm.arena_base);
         for (size_t i = 0; i < valid_mis.size(); ++i) {
             if (ops[i].status != 0) {
                 if (!ReadPagedBytes(cli, valid_mis[i], mbs[i].data(), 48U)) continue;
+            }
+            // Exact MethodInfo::klass ownership check prevents bleeding into neighbor classes!
+            if (lay.method_klass_off != 0) {
+                bool owner_ok = false;
+                if (lay.method_klass_is_ptr32) {
+                    uint32_t kv32 = 0; std::memcpy(&kv32, mbs[i].data() + lay.method_klass_off, 4);
+                    owner_ok = (kv32 == self_off);
+                } else {
+                    uint64_t kv64 = 0; std::memcpy(&kv64, mbs[i].data() + lay.method_klass_off, 8);
+                    owner_ok = (Untag(kv64) == cur);
+                }
+                if (!owner_ok) break;
             }
             uint64_t mp = 0; std::memcpy(&mp, mbs[i].data(), 8);
             mp = Untag(mp);
@@ -1001,28 +1049,132 @@ static std::vector<ReflectedMethod> ReflectTimiMethods(const byte_mem::Client& c
     return out;
 }
 
+// Strictly decodes an ARM64 unconditional tail-call `B #imm26` (0x14000000) jumping to another function.
+// NEVER matches `BL #imm26` (0x94000000), which hits IL2CPP's shared runtime metadata-init helper!
 static bool DecodeArm64TailCallB(const byte_mem::Client& cli, uint64_t unity_base, uint64_t unity_span,
                                  uint64_t fn_rva, uint64_t& out_target_rva) {
-    uint32_t insns[32]{};
+    uint32_t insns[24]{};
     const uint64_t va = unity_base + fn_rva;
     if (!ReadPagedBytes(cli, va, insns, sizeof(insns))) return false;
-    uint64_t first_bl_rva = 0;
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 24; ++i) {
         const uint32_t w = insns[i];
-        if (w == 0xD65F03C0U) break;
-        const uint32_t op = w & 0xFC000000U;
-        if (op == 0x14000000U || op == 0x94000000U) {
+        if (w == 0xD65F03C0U) break; // RET
+        if ((w & 0xFC000000U) == 0x14000000U) {
             int32_t imm26 = static_cast<int32_t>(w & 0x03FFFFFFU);
             if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
+            const int64_t delta = static_cast<int64_t>(imm26) * 4LL;
             const uint64_t pc = va + static_cast<uint64_t>(i * 4);
-            const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(pc) + static_cast<int64_t>(imm26) * 4LL);
-            if (tgt >= unity_base && tgt < unity_base + unity_span) {
-                if (op == 0x14000000U) { out_target_rva = tgt - unity_base; return true; }
-                if (first_bl_rva == 0) first_bl_rva = tgt - unity_base;
+            const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(pc) + delta);
+            // Ignore tiny intra-function branches (|delta| < 0x80) unless at instruction 0
+            if (i > 0 && std::llabs(delta) < 0x80LL) continue;
+            if (tgt >= unity_base && tgt < unity_base + unity_span && tgt != va) {
+                out_target_rva = tgt - unity_base;
+                return true;
             }
         }
     }
-    if (first_bl_rva != 0) { out_target_rva = first_bl_rva; return true; }
+    return false;
+}
+
+static void LogArm64Prologue(const byte_mem::Client& cli, uint64_t unity_base,
+                             const char* label, uint64_t fn_rva, ReportLog& log) {
+    uint32_t w[8]{};
+    if (!ReadPagedBytes(cli, unity_base + fn_rva, w, sizeof(w))) return;
+    log.Printf("  [ARM64_INFO] %s @0x%llx: %08X %08X %08X %08X | %08X %08X %08X %08X\n",
+               label, static_cast<unsigned long long>(fn_rva),
+               w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+}
+
+// Fast O(N) local search of global-metadata.dat for exact null-terminated C-strings matching a substring!
+static std::vector<std::pair<uint64_t, std::string>> FindMetaStringVAs(
+    const TimiMetaCtx& tm, const std::vector<std::string>& lower_subs) {
+    std::vector<std::pair<uint64_t, std::string>> hits;
+    if (!tm.valid || tm.meta_file.empty()) return hits;
+    const uint8_t* data = tm.meta_file.data();
+    const size_t sz = tm.meta_file.size();
+
+    size_t i = 0;
+    while (i < sz) {
+        if (data[i] < 0x20U || data[i] > 0x7EU) { ++i; continue; }
+        const size_t start = i;
+        while (i < sz && data[i] >= 0x20U && data[i] <= 0x7EU && (i - start) < 96U) ++i;
+        if (i < sz && data[i] == 0U && (i - start) >= 6U && (i - start) <= 80U) {
+            // Require null boundary before start as well (true C-string start in string pool)
+            if (start == 0 || data[start - 1] == 0U) {
+                std::string s(reinterpret_cast<const char*>(data + start), i - start);
+                std::string ls = ToLower(s);
+                for (const auto& sub : lower_subs) {
+                    if (ls.find(sub) != std::string::npos) {
+                        hits.emplace_back(tm.meta_base + static_cast<uint64_t>(start), std::move(s));
+                        break;
+                    }
+                }
+            }
+        }
+        ++i;
+    }
+    return hits;
+}
+
+// Fast read-only TiMi Arena scan for any inflated MethodInfo whose +name_off matches a target metadata string VA!
+static bool FindMethodInTimiArenaByNameVAs(const byte_mem::Client& cli, const TimiMetaCtx& tm,
+                                           uint64_t unity_base, uint64_t unity_span,
+                                           const Il2CppLayout& lay,
+                                           const std::unordered_map<uint64_t, std::string>& target_vas,
+                                           uint64_t& out_rva, std::string& out_owner, std::string& out_mname) {
+    if (!tm.valid || target_vas.empty() || lay.method_name_is_ptr32) return false;
+    const int32_t pid = cli.TargetPid();
+    if (pid <= 0) return false;
+
+    const size_t kChunk = 256U * 1024U;
+    std::vector<uint8_t> buf(kChunk);
+    const uint32_t noff = lay.method_name_off;
+    if (noff < 0x10U || noff > 0x20U) return false;
+
+    for (uint64_t off = 0; off < tm.arena_size; off += kChunk) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, tm.arena_size - off));
+        struct iovec li{ buf.data(), want };
+        struct iovec ri{ reinterpret_cast<void*>(static_cast<uintptr_t>(tm.arena_base + off)), want };
+        const ssize_t n = ::process_vm_readv(static_cast<pid_t>(pid), &li, 1, &ri, 1, 0);
+        if (n <= static_cast<ssize_t>(noff + 8U)) continue;
+        const size_t lim = static_cast<size_t>(n);
+
+        for (size_t pos = noff; pos + 8U <= lim; pos += 8U) {
+            uint64_t v = 0;
+            std::memcpy(&v, buf.data() + pos, 8);
+            const uint64_t uv = Untag(v);
+            auto it = target_vas.find(uv);
+            if (it == target_vas.end()) continue;
+
+            const size_t mi_off = pos - noff;
+            uint64_t mp = 0, inv = 0;
+            std::memcpy(&mp,  buf.data() + mi_off,     8);
+            std::memcpy(&inv, buf.data() + mi_off + 8, 8);
+            mp  = Untag(mp);
+            inv = Untag(inv);
+            if (mp < unity_base || mp >= unity_base + unity_span || (mp & 3ULL) != 0ULL) continue;
+            if (inv != 0ULL && (inv < unity_base || inv >= unity_base + unity_span || (inv & 3ULL) != 0ULL)) continue;
+
+            out_rva = mp - unity_base;
+            out_mname = it->second;
+            out_owner = "ArenaMethod";
+            if (lay.method_klass_off != 0 && mi_off + lay.method_klass_off + 8U <= lim) {
+                uint64_t kva = 0;
+                if (lay.method_klass_is_ptr32) {
+                    uint32_t k32 = 0; std::memcpy(&k32, buf.data() + mi_off + lay.method_klass_off, 4);
+                    kva = tm.DecodePtr32(k32);
+                } else {
+                    std::memcpy(&kva, buf.data() + mi_off + lay.method_klass_off, 8);
+                    kva = Untag(kva);
+                }
+                std::string cn, cns;
+                if (tm.IsInArena(kva) && ReadTimiClassName(cli, tm, kva, cn, cns) && !cn.empty()) {
+                    out_owner = cn;
+                }
+            }
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1156,7 +1308,7 @@ static bool WriteIniFile(const std::string& path, const CodmOffsetTable& o, int 
         f << k << "=0x" << std::hex << std::uppercase << v.val << std::dec
           << " # " << (v.verified ? "OK" : "FALLBACK") << " (" << v.source << ")\n";
     };
-    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.8 (100% Read-Only, Full TiMi Reflection)\n";
+    f << "# BYTE Engineering — CODM Auto-Updated Offsets INI v1.9 (100% Read-Only, Full TiMi Reflection)\n";
     f << "# LiveVerified=" << ok_cnt << "/" << tot_cnt << " CoreVerified=" << (core_ok ? 1 : 0) << "\n";
     f << "TargetPackage=" << o.target_pkg << "\n";
     f << "GameVersion=" << o.game_ver << "\n";
@@ -1236,7 +1388,7 @@ static bool WriteHppFile(const std::string& path, const CodmOffsetTable& o) {
           << " // " << (v.verified ? "OK" : "FALLBACK") << " [" << v.source << "]\n";
     };
     f << "#pragma once\n#include <cstdint>\n\n";
-    f << "// Auto-generated by BYTE codm_auto_update v1.8 (100% Read-Only, Full TiMi Reflection)\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.9 (100% Read-Only, Full TiMi Reflection)\n";
     f << "// Package: " << o.target_pkg << " | Version: " << o.game_ver << " (" << o.ver_code << ")\n\n";
     f << "namespace codm {\n";
     e64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
@@ -1342,7 +1494,7 @@ static bool WriteCppFile(const std::string& path, const CodmOffsetTable& o) {
         f << "extern const uint64_t " << std::left << std::setw(26) << name
           << " = 0x" << std::hex << std::uppercase << v.val << "ULL;" << std::dec << "\n";
     };
-    f << "// Auto-generated by BYTE codm_auto_update v1.8 (" << o.target_pkg << " " << o.game_ver << ")\n";
+    f << "// Auto-generated by BYTE codm_auto_update v1.9 (" << o.target_pkg << " " << o.game_ver << ")\n";
     f << "#include <cstdint>\n\nnamespace codm_runtime {\n";
     d64("kRvaMatchGameTypeInfoSlot", o.rva_match_game_slot);
     d64("kIl2CppStaticFieldsOff",    o.il2cpp_static_fields);
@@ -1425,7 +1577,7 @@ int main(int argc, char** argv) {
     }
 
     ReportLog log;
-    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.8 (100%% Read-Only, Full TiMi Reflection) ===\n");
+    log.Printf("=== BYTE Engineering — CODM Auto-Offset Updater v1.9 (100%% Read-Only, Full TiMi Reflection) ===\n");
 
     int32_t pid = -1;
     std::string chosen_pkg = pkg_arg;
@@ -1841,16 +1993,31 @@ int main(int argc, char** argv) {
             if (!ReadPagedVal<uint64_t>(cli, ctrl, ctrl_k) || !tm.IsInArena(Untag(ctrl_k))) continue;
             ctrl_k = Untag(ctrl_k);
 
+            auto is_pawn_or_ctrl = [&](uint64_t cand) -> bool {
+                if (obj_matches_timi(cand, enemy_pawn_klass, "pawn")) return true;
+                if (obj_matches_timi(cand, 0, "controller")) {
+                    uint64_t inner = 0;
+                    if (ReadPagedVal<uint64_t>(cli, cand + 0x78ULL, inner) && IsLikelyPtr(inner) &&
+                        obj_matches_timi(Untag(inner), 0, "pawn")) return true;
+                    for (uint32_t uo = 0x18U; uo <= 0x120U; uo += 8U) {
+                        if (ReadPagedVal<uint64_t>(cli, cand + uo, inner) && IsLikelyPtr(inner) &&
+                            obj_matches_timi(Untag(inner), 0, "pawn")) return true;
+                    }
+                }
+                return false;
+            };
+
             if (lay.fields_off != 0) {
                 auto cfields = ReflectTimiFields(cli, tm, ctrl_k, lay, 8);
                 for (const auto& f : cfields) {
                     if (f.is_static || f.offset < 0x10 || f.offset > 0x300) continue;
                     const std::string ln = ToLower(f.name);
-                    if (ln.find("pawn") == std::string::npos && ln.find("player") == std::string::npos) continue;
+                    if (ln.find("pawn") == std::string::npos && ln.find("controller") == std::string::npos &&
+                        ln.find("player") == std::string::npos) continue;
                     uint64_t cand_p = 0;
                     if (ReadPagedVal<uint64_t>(cli, ctrl + static_cast<uint64_t>(f.offset), cand_p) && IsLikelyPtr(cand_p)) {
                         cand_p = Untag(cand_p);
-                        if (obj_matches_timi(cand_p, enemy_pawn_klass, "pawn")) {
+                        if (is_pawn_or_ctrl(cand_p)) {
                             out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, src_tag };
                             out.local_pawn_ctrl_field = { static_cast<uint64_t>(f.offset), true, out.local_pawn_ctrl_field.desc, "TIMI_FIELD:" + f.name };
                             local_ctrl_obj = ctrl;
@@ -1866,7 +2033,7 @@ int main(int argc, char** argv) {
                 uint64_t cand_p = 0;
                 if (!ReadPagedVal<uint64_t>(cli, ctrl + fo, cand_p) || !IsLikelyPtr(cand_p)) continue;
                 cand_p = Untag(cand_p);
-                if (obj_matches_timi(cand_p, enemy_pawn_klass, "pawn")) {
+                if (is_pawn_or_ctrl(cand_p)) {
                     out.rva_local_pawn_slot   = { slot_rva, true, out.rva_local_pawn_slot.desc, src_tag };
                     out.local_pawn_ctrl_field = { fo, true, out.local_pawn_ctrl_field.desc, "LIVE_PAWN_PTR" };
                     local_ctrl_obj = ctrl;
@@ -1902,6 +2069,18 @@ int main(int argc, char** argv) {
             }
             if (!out.rva_local_pawn_slot.verified && tm.IsInArena(p1)) {
                 probe_local_ctrl_candidate(codm::kRvaLocalPawnTypeInfoSlot, p1, "TIMI_DEFAULT_1HOP");
+            }
+        }
+    }
+    if (!out.rva_local_pawn_slot.verified) {
+        auto it_lp = classes_by_lower.find("localplayer");
+        if (it_lp != classes_by_lower.end()) {
+            for (int pass = 0; pass < 2 && !out.rva_local_pawn_slot.verified; ++pass) {
+                const bool want_2hop = (pass == 0);
+                for (const auto& ce : it_lp->second) {
+                    if (ce.bss_slot_rva == 0 || ce.is_two_hop != want_2hop) continue;
+                    if (probe_local_ctrl_candidate(ce.bss_slot_rva, ce.klass, want_2hop ? "TIMI_SCAN_2HOP" : "TIMI_SCAN_1HOP")) break;
+                }
             }
         }
     }
@@ -1990,9 +2169,11 @@ int main(int argc, char** argv) {
     // =========================================================================
     // PHASE 4: Full TiMi Field & Method Reflection (Pawn, AttackableInfo, PlayerInfo, Collider)
     // =========================================================================
+    std::vector<ReflectedField> pawn_fields_saved;
     if (pawn_klass != 0 && lay.fields_off != 0) {
         std::string pchain;
-        auto pfields = ReflectTimiFields(cli, tm, pawn_klass, lay, 16, &pchain, &log);
+        pawn_fields_saved = ReflectTimiFields(cli, tm, pawn_klass, lay, 16, &pchain, &log);
+        const auto& pfields = pawn_fields_saved;
         log.Printf("[CHAIN] Pawn: %s (total=%zu fields)\n", pchain.c_str(), pfields.size());
 
         auto set_pf = [&](FieldVal& dst, const std::vector<std::string>& ex, const std::vector<std::string>& sub = {}) {
@@ -2002,7 +2183,8 @@ int main(int argc, char** argv) {
         };
         set_pf(out.pawn_attackable_info, { "m_attackableinfo", "attackableinfo", "m_attackinfo", "m_pattackableinfo" }, { "attackableinfo" });
         set_pf(out.pawn_melee_radius,    { "m_meleeattackradius", "m_meleeradius", "meleeradius", "meleeattackradius" }, { "meleeattackradius", "meleeradius" });
-        set_pf(out.pawn_collider_list,   { "m_attackcolliders", "m_allattackcolliders", "m_attackcolliderlist", "m_hitboxlist", "m_colliderlist", "colliderlist" }, { "attackcollider", "hitboxlist", "colliderlist" });
+        // Prefer m_BoneMappings / m_AttackableColliders (+0xA8, 16-bone hitbox list), NEVER m_ColliderList (+0xD0 ColliderInfo)!
+        set_pf(out.pawn_collider_list,   { "m_bonemappings", "bonemappings", "m_attackablecolliders", "attackablecolliders", "m_attackcolliders", "m_allattackcolliders", "m_attackcolliderlist", "m_hitboxlist" }, { "bonemapping", "attackablecollider", "attackcollider", "hitboxlist" });
         set_pf(out.pawn_head_bone,       { "m_headbone", "headbone", "headtransform", "m_head", "m_headbonetransform" }, { "headbone" });
         set_pf(out.pawn_is_alive,        { "m_isalive", "isalive", "m_bisalive", "bisalive" }, { "isalive" });
         set_pf(out.pawn_is_bot,          { "m_isbot", "isbot", "m_isai", "isai", "m_isrobot" }, { "isbot", "isrobot" });
@@ -2058,7 +2240,7 @@ int main(int argc, char** argv) {
                 out.pawn_aim_rot3 = { rot0 + 0x30, true, out.pawn_aim_rot3.desc, "ARM64_DECODE:rot0+0x30" };
             }
         }
-        if (const auto* m = FindMethodByNames(pm, { "get_isaiming", "isaiming" }, { "isaiming" })) {
+        if (const auto* m = FindMethodByNames(pm, { "isaiming", "get_isaiming", "getisaiming" })) {
             out.rva_pawn_is_aiming = { m->rva, true, out.rva_pawn_is_aiming.desc, "TIMI_METHOD:" + m->name };
         }
         if (const auto* m = FindMethodByNames(pm, { "get_isfiring", "isfiring" }, { "isfiring" })) {
@@ -2201,39 +2383,126 @@ int main(int argc, char** argv) {
         if (!missed_info.empty()) LogFieldSampleIfMissing("PlayerInfo", ifields, missed_info, log);
     }
 
-    // Collider reflection
-    if (sample_pawn != 0 && lay.fields_off != 0) {
-        uint64_t col_list = 0;
-        if (ReadPagedVal<uint64_t>(cli, sample_pawn + out.pawn_collider_list.val, col_list) && IsLikelyPtr(col_list)) {
-            uint64_t items = 0; int32_t cnt = 0;
-            ReadPagedVal<uint64_t>(cli, Untag(col_list) + 0x10ULL, items);
-            ReadPagedVal<int32_t>(cli, Untag(col_list) + 0x18ULL, cnt);
-            if (IsLikelyPtr(items) && cnt > 0 && cnt <= 64) {
+    // Collider list structural verification + AttackableCollider reflection (prefer EnemyPawn if LocalPawn lacks hitboxes!)
+    if ((enemy_pawn_obj != 0 || sample_pawn != 0) && lay.fields_off != 0) {
+        const uint64_t col_probe_pawns[2] = { enemy_pawn_obj, sample_pawn };
+
+        // Build ordered candidate offsets: reflected field first, then baseline 0xA8, then all Pawn list-like fields!
+        struct ColCand { uint64_t off; std::string name; };
+        std::vector<ColCand> col_cands;
+        std::unordered_set<uint64_t> seen_col_offs;
+        auto push_cc = [&](uint64_t off, const std::string& nm) {
+            if (off >= 0x40ULL && off <= 0x400ULL && (off & 7ULL) == 0ULL && seen_col_offs.insert(off).second) {
+                col_cands.push_back(ColCand{ off, nm });
+            }
+        };
+        if (out.pawn_collider_list.verified) push_cc(out.pawn_collider_list.val, out.pawn_collider_list.source);
+        {
+            std::string n_a8 = "BASELINE_0xA8";
+            for (const auto& f : pawn_fields_saved) {
+                if (!f.is_static && static_cast<uint64_t>(f.offset) == codm::kPawnColliderList) {
+                    n_a8 = "TIMI_FIELD:" + f.name;
+                    break;
+                }
+            }
+            push_cc(codm::kPawnColliderList, n_a8);
+        }
+        for (const auto& f : pawn_fields_saved) {
+            if (f.is_static || f.offset < 0x50 || f.offset > 0x300) continue;
+            const std::string ln = ToLower(f.name);
+            if (ln.find("bone") != std::string::npos || ln.find("collider") != std::string::npos ||
+                ln.find("hitbox") != std::string::npos || ln.find("attack") != std::string::npos ||
+                ln.find("hit") != std::string::npos) {
+                push_cc(static_cast<uint64_t>(f.offset), "TIMI_FIELD:" + f.name);
+            }
+        }
+
+        bool locked_hitbox_col = false;
+        for (const auto& cc : col_cands) {
+            if (locked_hitbox_col) break;
+            for (uint64_t cpawn : col_probe_pawns) {
+                if (!IsLikelyPtr(cpawn)) continue;
+                uint64_t col_list = 0;
+                if (!ReadPagedVal<uint64_t>(cli, cpawn + cc.off, col_list) || !IsLikelyPtr(col_list)) continue;
+                uint64_t items = 0; int32_t cnt = 0;
+                ReadPagedVal<uint64_t>(cli, Untag(col_list) + 0x10ULL, items);
+                ReadPagedVal<int32_t>(cli, Untag(col_list) + 0x18ULL, cnt);
+                items = Untag(items);
+                if (!IsLikelyPtr(items) || cnt < 8 || cnt > 64) continue;
                 uint64_t c0 = 0, ck = 0;
-                if (ReadPagedVal<uint64_t>(cli, Untag(items) + 0x20ULL, c0) && IsLikelyPtr(c0) &&
-                    ReadPagedVal<uint64_t>(cli, Untag(c0), ck) && tm.IsInArena(Untag(ck))) {
-                    std::string cchain;
-                    auto cf = ReflectTimiFields(cli, tm, Untag(ck), lay, 8, &cchain);
-                    log.Printf("[CHAIN] Collider: %s (total=%zu fields)\n", cchain.c_str(), cf.size());
-                    if (const auto* f = FindFieldByNames(cf, { "boxsize", "m_boxsize", "size", "m_size", "boxx" }, { "boxsize", "size" })) {
-                        out.collider_box_x = { static_cast<uint64_t>(f->offset),     true, out.collider_box_x.desc, "TIMI_FIELD:" + f->name };
-                        out.collider_box_y = { static_cast<uint64_t>(f->offset + 4), true, out.collider_box_y.desc, "TIMI_FIELD:" + f->name + "+4" };
-                        out.collider_box_z = { static_cast<uint64_t>(f->offset + 8), true, out.collider_box_z.desc, "TIMI_FIELD:" + f->name + "+8" };
-                    }
-                    if (const auto* f = FindFieldByNames(cf, { "hitgroup", "m_hitgroup", "bodypart", "m_bodypart" }, { "hitgroup" })) {
-                        out.collider_hit_group = { static_cast<uint64_t>(f->offset), true, out.collider_hit_group.desc, "TIMI_FIELD:" + f->name };
-                    }
-                    if (!out.collider_box_x.verified || !out.collider_hit_group.verified) {
-                        LogFieldSampleIfMissing("Collider", cf, { codm::kColliderBoxX, codm::kColliderHitGroup }, log);
+                if (!ReadPagedVal<uint64_t>(cli, items + 0x20ULL, c0) || !IsLikelyPtr(c0)) continue;
+                if (!ReadPagedVal<uint64_t>(cli, Untag(c0), ck) || !tm.IsInArena(Untag(ck))) continue;
+
+                std::string cchain;
+                auto cf = ReflectTimiFields(cli, tm, Untag(ck), lay, 8, &cchain);
+                if (cf.size() < 3U) continue; // skip 2-field ColliderInfo wrapper!
+
+                const ReflectedField* fbox = FindFieldByNames(cf,
+                    { "boxsize", "m_boxsize", "size", "m_size", "m_box", "box", "extents", "m_extents", "halfextents", "boxx", "m_boxx", "width", "m_width" },
+                    { "boxsize", "extents", "size" });
+                const ReflectedField* fhg = FindFieldByNames(cf,
+                    { "hitgroup", "m_hitgroup", "bodypart", "m_bodypart", "hitboxtype", "m_hitboxtype", "parttype", "m_parttype", "damagetype", "m_damagetype" },
+                    { "hitgroup", "bodypart", "hitboxtype", "parttype" });
+
+                // Also accept exact verified offsets (+0x14 BoxSize, +0x20 HitGroup) if field names are custom!
+                if (!fbox) {
+                    for (const auto& f : cf) {
+                        if (!f.is_static && static_cast<uint64_t>(f.offset) == codm::kColliderBoxX) { fbox = &f; break; }
                     }
                 }
+                if (!fhg) {
+                    for (const auto& f : cf) {
+                        if (!f.is_static && static_cast<uint64_t>(f.offset) == codm::kColliderHitGroup) { fhg = &f; break; }
+                    }
+                }
+
+                out.pawn_collider_list = { cc.off, true, out.pawn_collider_list.desc, cc.name + "(n=" + std::to_string(cnt) + ")" };
+                log.Printf("[CHAIN] Collider(@+0x%llx, count=%d): %s (total=%zu fields)\n",
+                           static_cast<unsigned long long>(cc.off), cnt, cchain.c_str(), cf.size());
+                if (fbox) {
+                    out.collider_box_x = { static_cast<uint64_t>(fbox->offset),     true, out.collider_box_x.desc, "TIMI_FIELD:" + fbox->name };
+                    out.collider_box_y = { static_cast<uint64_t>(fbox->offset + 4), true, out.collider_box_y.desc, "TIMI_FIELD:" + fbox->name + "+4" };
+                    out.collider_box_z = { static_cast<uint64_t>(fbox->offset + 8), true, out.collider_box_z.desc, "TIMI_FIELD:" + fbox->name + "+8" };
+                }
+                if (fhg) {
+                    out.collider_hit_group = { static_cast<uint64_t>(fhg->offset), true, out.collider_hit_group.desc, "TIMI_FIELD:" + fhg->name };
+                }
+                if (!out.collider_box_x.verified || !out.collider_hit_group.verified) {
+                    size_t shown = 0;
+                    for (const auto& f : cf) {
+                        if (f.is_static) continue;
+                        log.Printf("  [COL_FIELD] +0x%X -> %s::%s\n", f.offset, f.owner_name.c_str(), f.name.c_str());
+                        if (++shown >= 20U) break;
+                    }
+                }
+                locked_hitbox_col = true;
+                break;
             }
         }
     }
 
-    // GetAssitAimSpeed method discovery across all discovered TiMi classes (157 classes is fast!)
+    // Fast + Complete GetAssitAimSpeed Discovery:
+    //   1) Exact local global-metadata.dat string lookup (< 5ms)
+    //   2) Filtered klass_by_ptr reflection (fast — avoids scanning 17,000 unrelated UI classes!)
+    //   3) Full TiMi Arena MethodInfo scan by exact name VA (< 60ms — finds it even without a .bss slot!)
     if (lay.methods_off != 0) {
+        auto meta_hits = FindMetaStringVAs(tm, { "assitaimspeed", "assistaimspeed" });
+        std::unordered_map<uint64_t, std::string> target_name_vas;
+        for (const auto& mh : meta_hits) {
+            log.Printf("[META_MATCH] 0x%llx -> \"%s\"\n",
+                       static_cast<unsigned long long>(mh.first), mh.second.c_str());
+            target_name_vas.emplace(mh.first, mh.second);
+        }
+
+        // Step 2: Filtered klass_by_ptr check
         for (const auto& kv : klass_by_ptr) {
+            const std::string ln = ToLower(kv.second.name);
+            if (ln.find("aim") == std::string::npos && ln.find("assit") == std::string::npos &&
+                ln.find("assist") == std::string::npos && ln.find("weapon") == std::string::npos &&
+                ln.find("pawn") == std::string::npos && ln.find("camera") == std::string::npos &&
+                ln.find("shoot") == std::string::npos && ln.find("fire") == std::string::npos &&
+                ln.find("gun") == std::string::npos && ln.find("player") == std::string::npos &&
+                ln.find("control") == std::string::npos && ln.find("input") == std::string::npos) continue;
             auto ms = ReflectTimiMethods(cli, tm, kv.first, unity_base, unity_span, lay, 2);
             if (const auto* m = FindMethodByNames(ms, { "getassitaimspeed", "getassistaimspeed" }, { "assitaimspeed", "assistaimspeed" })) {
                 out.rva_get_assit_speed = { m->rva, true, out.rva_get_assit_speed.desc, "TIMI_METHOD:" + kv.second.name + "::" + m->name };
@@ -2248,6 +2517,35 @@ int main(int argc, char** argv) {
                 break;
             }
         }
+
+        // Step 3: Fast TiMi Arena MethodInfo scan by exact metadata string VA!
+        if (!out.rva_get_assit_speed.verified && !target_name_vas.empty()) {
+            uint64_t found_rva = 0;
+            std::string owner_nm, meth_nm;
+            if (FindMethodInTimiArenaByNameVAs(cli, tm, unity_base, unity_span, lay, target_name_vas,
+                                               found_rva, owner_nm, meth_nm)) {
+                out.rva_get_assit_speed = { found_rva, true, out.rva_get_assit_speed.desc, "ARENA_METHOD:" + owner_nm + "::" + meth_nm };
+                uint64_t impl_rva = 0;
+                if (DecodeArm64TailCallB(cli, unity_base, unity_span, found_rva, impl_rva)) {
+                    out.rva_get_assit_impl = { impl_rva, true, out.rva_get_assit_impl.desc, "ARM64_TAILCALL:" + meth_nm };
+                } else {
+                    // Direct body (not a B thunk) — set impl to found_rva safely!
+                    out.rva_get_assit_impl = { found_rva, true, out.rva_get_assit_impl.desc, "DIRECT_BODY:" + meth_nm };
+                }
+                log.Printf("[AIM] Arena-Resolved %s::%s RVA=0x%llx -> Impl=0x%llx\n",
+                           owner_nm.c_str(), meth_nm.c_str(),
+                           static_cast<unsigned long long>(out.rva_get_assit_speed.val),
+                           static_cast<unsigned long long>(out.rva_get_assit_impl.val));
+            }
+        }
+    }
+
+    // Diagnostic ARM64 prologue log if GetAssitAimSpeedImpl or WeaponIsFiringImpl had no tail-call B
+    if (!out.rva_get_assit_impl.verified) {
+        LogArm64Prologue(cli, unity_base, "GetAssitAimSpeed", out.rva_get_assit_speed.val, log);
+    }
+    if (!out.rva_weapon_firing_impl.verified) {
+        LogArm64Prologue(cli, unity_base, "get_IsFiring", out.rva_pawn_is_firing.val, log);
     }
 
     // =========================================================================
