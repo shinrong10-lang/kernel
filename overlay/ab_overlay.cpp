@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.24 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.25 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -2319,20 +2319,40 @@ static std::string FormatCleanLootName(const std::string& raw) {
 }
 
 static bool IsJunkOrPlaceDummyName(const std::string& nm) {
-    return nm.find("_Place") != std::string::npos ||
-           nm.find("Place_") != std::string::npos ||
-           nm.find("Pocket") != std::string::npos ||
-           nm.find("SecureContainer") != std::string::npos ||
-           nm.find("HuiLiuContainer") != std::string::npos ||
-           nm.find("EmptyHand") != std::string::npos ||
-           nm.find("MyContainer") != std::string::npos ||
-           nm.find("VestContainer") != std::string::npos ||
-           nm.find("SafeBox") != std::string::npos ||
-           nm.find("M9_Bayonet") != std::string::npos ||
-           nm.find("Throwable") != std::string::npos ||
-           nm.find("Key801") != std::string::npos ||
-           nm.find("MultiMap") != std::string::npos ||
-           nm.find("Dogtag") != std::string::npos;
+    if (nm.find("_Place") != std::string::npos ||
+        nm.find("Place_") != std::string::npos ||
+        nm.find("Pocket") != std::string::npos ||
+        nm.find("SecureContainer") != std::string::npos ||
+        nm.find("HuiLiuContainer") != std::string::npos ||
+        nm.find("EmptyHand") != std::string::npos ||
+        nm.find("MyContainer") != std::string::npos ||
+        nm.find("VestContainer") != std::string::npos ||
+        nm.find("SafeBox") != std::string::npos ||
+        nm.find("M9_Bayonet") != std::string::npos ||
+        nm.find("Throwable") != std::string::npos ||
+        nm.find("Key801") != std::string::npos ||
+        nm.find("MultiMap") != std::string::npos ||
+        nm.find("Dogtag") != std::string::npos) return true;
+    const std::string nl = ToLowerStr(nm);
+    return nl.find("env_") != std::string::npos ||
+           nl.find("_env") != std::string::npos ||
+           nl.find("farmland") != std::string::npos ||
+           nl.find("valley_") != std::string::npos ||
+           nl.find("northridge") != std::string::npos ||
+           nl.find("armory_") != std::string::npos ||
+           nl.find("terrain") != std::string::npos ||
+           nl.find("landscape") != std::string::npos ||
+           nl.find("foliage") != std::string::npos ||
+           nl.find("grass") != std::string::npos ||
+           nl.find("bush_") != std::string::npos ||
+           nl.find("tree_") != std::string::npos ||
+           nl.find("rock_") != std::string::npos ||
+           nl.find("snow_") != std::string::npos ||
+           nl.find("decal") != std::string::npos ||
+           nl.find("collision") != std::string::npos ||
+           nl.find("blocker") != std::string::npos ||
+           nl.find("building_") != std::string::npos ||
+           nl.find("road_") != std::string::npos;
 }
 
 static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRarity& out_rarity) {
@@ -2350,21 +2370,24 @@ static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRari
         if (s.size() > 2 && s.substr(s.size() - 2) == "_C") s.resize(s.size() - 2);
     }
 
-    // Strip common UE4 mesh & blueprint prefixes
-    for (int pass = 0; pass < 3; ++pass) {
+    // Strip common UE4 mesh, blueprint, and Arena Breakout barter/prop prefixes (case-insensitive)
+    for (int pass = 0; pass < 5; ++pass) {
         const char* pres[] = {
-            "SM_Prop_", "SM_Item_", "SM_Loot_", "SM_Misc_", "SM_Food_", "SM_Med_", "SM_Drug_",
-            "SM_Tool_", "SM_Key_", "SM_Armor_", "SM_Vest_", "SM_Helmet_", "SM_Weapon_", "SM_Bag_",
-            "SK_Item_", "SK_Weapon_", "SK_Armor_", "SK_Vest_", "SK_Helmet_", "SK_Bag_",
-            "BP_Weapon_", "BP_MainWeapon_", "BP_MeleeWeapon_", "BP_Bag_", "BP_Vest_", "BP_Helmet_",
-            "BP_Armor_", "BP_Med_", "BP_Drug_", "BP_Food_", "BP_Drink_", "BP_Key_", "BP_Ammo_",
-            "BP_Stock_", "BP_Mount_", "BP_Mag_", "BP_Scope_", "BP_Sight_", "BP_Muzzle_", "BP_HandGuard_",
-            "Weapon_", "SM_", "SK_", "MI_", "Item_", "Prop_", "Loot_", "BP_", "BPC_", "Uam_", "SG_", "UA_"
+            "sm_prop_", "sm_item_", "sm_loot_", "sm_misc_", "sm_food_", "sm_med_", "sm_drug_",
+            "sm_tool_", "sm_key_", "sm_armor_", "sm_vest_", "sm_helmet_", "sm_weapon_", "sm_bag_",
+            "sk_item_", "sk_weapon_", "sk_armor_", "sk_vest_", "sk_helmet_", "sk_bag_",
+            "bp_weapon_", "bp_mainweapon_", "bp_meleeweapon_", "bp_bag_", "bp_vest_", "bp_helmet_",
+            "bp_armor_", "bp_med_", "bp_drug_", "bp_food_", "bp_drink_", "bp_key_", "bp_ammo_",
+            "bp_stock_", "bp_mount_", "bp_mag_", "bp_scope_", "bp_sight_", "bp_muzzle_", "bp_handguard_",
+            "barter_bm_", "barter_hm_", "barter_e_", "barter_m_", "barter_c_", "barter_f_", "barter_t_", "barter_",
+            "prop_new_", "prop_", "chr_m01_", "chr_", "new_",
+            "weapon_", "sm_", "sk_", "mi_", "item_", "loot_", "bp_", "bpc_", "uam_", "sg_", "ua_"
         };
+        const std::string sl_cur = ToLowerStr(s);
         bool stripped = false;
         for (const char* pre : pres) {
             const size_t pl = std::strlen(pre);
-            if (s.size() > pl + 1 && s.compare(0, pl, pre) == 0) {
+            if (sl_cur.size() > pl + 1 && sl_cur.compare(0, pl, pre) == 0) {
                 s = s.substr(pl);
                 stripped = true;
                 break;
@@ -2674,7 +2697,10 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
                    clsl.find("bp_barter") != std::string::npos || clsl.find("bp_spec") != std::string::npos ||
                    clsl.find("bp_collect") != std::string::npos || clsl.find("bp_lux") != std::string::npos ||
                    clsl.find("bp_gold") != std::string::npos || clsl.find("bp_device") != std::string::npos ||
-                   clsl.find("bp_thermal") != std::string::npos || clsl.find("bp_ammo") != std::string::npos) {
+                   clsl.find("bp_thermal") != std::string::npos || clsl.find("bp_helmet") != std::string::npos ||
+                   clsl.find("bp_vest") != std::string::npos || clsl.find("bp_armor") != std::string::npos ||
+                   clsl.find("bp_chestrig") != std::string::npos || clsl.find("bp_headset") != std::string::npos ||
+                   clsl.find("bp_mask") != std::string::npos || clsl.find("bp_ammo") != std::string::npos) {
             m.is_inventory = true;
             m.is_spawn_point = is_loose_spawn;
             m.category = LCAT_GROUND;
@@ -3544,7 +3570,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
         uint32_t af = 0;
         std::string raw_nm;
         if (cli.Read<uint32_t>(asset + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
-        if (raw_nm.empty() || raw_nm == "None") return false;
+        if (raw_nm.empty() || raw_nm == "None" || IsJunkOrPlaceDummyName(raw_nm)) return false;
 
         LootRarity rar = RARITY_BLUE;
         std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
@@ -3556,18 +3582,16 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
         return true;
     };
 
-    // Generic TMap scanner: scans valid UObject* pointers inside DummyItems (+0x310) & RuntimeIDToInventory (+0x380)
-    // Supports BOTH UStaticMeshComponent*/USkeletalMeshComponent*, direct UStaticMesh* + inline FVector, AND AActor*!
-    auto scan_tmap_objects = [&](uint32_t map_off, size_t elem_stride_est, size_t max_bytes, bool parse_dummy_96) {
+    // Exact UE4 TSparseArray/TMap scanner for DummyItems (96B/slot) & RuntimeIDToInventory (24B/slot).
+    // Respects hdr.num bounds + AllocationFlags TBitArray + live-key guard -> ZERO heap over-read & ZERO freed-slot leaks!
+    auto scan_tmap_objects = [&](uint32_t map_off, size_t elem_stride, size_t max_bytes, bool parse_dummy_96) {
         Ue4TMapHeader hdr{};
         if (!cli.Read(dmgr + map_off, hdr)) return;
         if (!IsValidPtr(hdr.data) || hdr.num <= 0 || hdr.num > 4096) return;
         const uint64_t base = byte_mem::Client::UntagUserPtr(hdr.data);
 
-        // Page-safe TMap read: clamp every ReadRaw to the current 4KB page so allocations near a page end
-        // (e.g. DummyItems @ 0x...e10 with 496B left in page!) NEVER EFAULT and drop newly dropped items!
-        const int32_t elem_span = std::max(hdr.num, std::min(hdr.max_cap, 2048));
-        const size_t want_b = std::min<size_t>(static_cast<size_t>(elem_span) * elem_stride_est, max_bytes);
+        const int32_t slot_cnt = std::min<int32_t>(hdr.num, 2048);
+        const size_t want_b = std::min<size_t>(static_cast<size_t>(slot_cnt) * elem_stride, max_bytes);
         std::vector<uint8_t> raw(want_b, 0U);
         size_t got = 0;
         while (got < want_b) {
@@ -3589,26 +3613,74 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                 if (!ok_small) break;
             }
         }
-        if (got < 24U) return;
+        if (got < elem_stride) return;
 
-        // Collect unique candidate user pointers in 8-byte slots (up to 2560 ptrs -> covers all 311+ items!)
-        std::vector<uint64_t> cand_ptrs;
-        std::vector<size_t> cand_offs;
-        cand_ptrs.reserve(1024);
-        cand_offs.reserve(1024);
-        for (size_t o = 0; o + 8U <= got && cand_ptrs.size() < 2560U; o += 8U) {
-            uint64_t p = 0;
-            std::memcpy(&p, raw.data() + o, 8);
-            if (!IsValidPtr(p)) continue;
-            p = byte_mem::Client::UntagUserPtr(p);
-            if ((p & 7ULL) != 0ULL) continue; // UObjects are always >= 8-byte aligned
-            if (seen_objs.insert(p).second) {
-                cand_ptrs.push_back(p);
-                cand_offs.push_back(o);
+        // Read AllocationFlags TBitArray (inline when <=128 bits, else secondary_bits heap buffer)
+        std::vector<uint32_t> alloc_words;
+        bool has_alloc_bits = false;
+        if (hdr.num_bits >= slot_cnt && hdr.num_bits <= 4096 && hdr.max_bits >= hdr.num_bits && hdr.max_bits <= 8192) {
+            const size_t nwords = static_cast<size_t>((slot_cnt + 31) / 32);
+            if (hdr.max_bits <= 128 && nwords <= 4U) {
+                alloc_words.assign(hdr.inline_bits, hdr.inline_bits + nwords);
+                has_alloc_bits = true;
+            } else if (IsValidPtr(hdr.secondary_bits)) {
+                alloc_words.assign(nwords, 0U);
+                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(hdr.secondary_bits),
+                                alloc_words.data(), static_cast<uint32_t>(nwords * 4U))) {
+                    has_alloc_bits = true;
+                }
             }
         }
-        if (cand_ptrs.empty()) return;
+        auto slot_is_live = [&](int32_t idx, size_t off) -> bool {
+            if (has_alloc_bits) {
+                const uint32_t w = alloc_words[static_cast<size_t>(idx >> 5)];
+                if ((w & (1U << (idx & 31))) == 0U) return false;
+            }
+            // Double-check TSparseArray free-list link: live RuntimeID keys have high32 == 0 and low32 > 0
+            // (freed slots overwrite +0x00..+0x07 with FFreeListLink {int32 Prev, int32 Next} where high32 != 0!)
+            uint32_t k_lo = 0, k_hi = 0;
+            std::memcpy(&k_lo, raw.data() + off + 0, 4);
+            std::memcpy(&k_hi, raw.data() + off + 4, 4);
+            return (k_hi == 0U && k_lo != 0U);
+        };
 
+        // Collect ONLY pointers from LIVE allocated slots (exact slot layout, zero freed-slot / over-read pollution!)
+        std::vector<uint64_t> cand_ptrs;
+        std::vector<size_t> cand_offs;
+        cand_ptrs.reserve(static_cast<size_t>(slot_cnt));
+        cand_offs.reserve(static_cast<size_t>(slot_cnt));
+        const int32_t avail_slots = static_cast<int32_t>(got / elem_stride);
+        for (int32_t si = 0; si < avail_slots && cand_ptrs.size() < 2560U; ++si) {
+            const size_t off = static_cast<size_t>(si) * elem_stride;
+            if (!slot_is_live(si, off)) continue;
+            if (!parse_dummy_96) {
+                // RTToInv (24B exact): +0x00=RuntimeID(8B), +0x08=UObject*(8B), +0x10=HashNext/HashIdx(8B)
+                uint64_t p = 0;
+                std::memcpy(&p, raw.data() + off + 8U, 8);
+                if (IsValidPtr(p)) {
+                    p = byte_mem::Client::UntagUserPtr(p);
+                    if ((p & 7ULL) == 0ULL && seen_objs.insert(p).second) {
+                        cand_ptrs.push_back(p);
+                        cand_offs.push_back(off + 8U);
+                    }
+                }
+            } else {
+                // DummyItems (96B exact): scan pointer slots +0x38..+0x58 inside this LIVE slot for MeshComponent/Asset
+                for (size_t sub = 0x38U; sub + 8U <= 0x58U; sub += 8U) {
+                    uint64_t p = 0;
+                    std::memcpy(&p, raw.data() + off + sub, 8);
+                    if (!IsValidPtr(p)) continue;
+                    p = byte_mem::Client::UntagUserPtr(p);
+                    if ((p & 7ULL) != 0ULL) continue;
+                    if (seen_objs.insert(p).second) {
+                        cand_ptrs.push_back(p);
+                        cand_offs.push_back(off + sub);
+                    }
+                }
+            }
+        }
+
+        if (!cand_ptrs.empty()) {
         // Batch-read ClassPrivate (+0x10) for all candidates in ~1-2 ioctls!
         std::vector<uint64_t> cls_ptrs(cand_ptrs.size(), 0ULL);
         std::vector<byte_batch_item> batch;
@@ -3666,7 +3738,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
 
                     uint32_t af = 0; std::string raw_nm;
                     if (cli.Read<uint32_t>(obj + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
-                    if (raw_nm.empty() || raw_nm == "None") break;
+                    if (raw_nm.empty() || raw_nm == "None" || IsJunkOrPlaceDummyName(raw_nm)) break;
                     LootRarity rar = RARITY_BLUE;
                     std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
                     ActorSnap s{};
@@ -3823,18 +3895,19 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
             }
         }
 
-        // Direct 96-byte (0x60) DummyItems struct fallback (verified in dc_a_diag_3 & dc_a_diag_5!):
-        // Catches newly dropped Gold/Purple items even if their MeshComponent is still streaming or hidden!
+        } // end if (!cand_ptrs.empty())
+
+        // Direct 96-byte (0x60) DummyItems struct fallback (verified in dc_a_diag_3, 5, 6!):
+        // Uses slot_is_live() so freed slots are skipped and newly dropped Gold/Purple items show even while streaming!
         if (parse_dummy_96) {
-            for (size_t off = 0; off + 0x60U <= got; off += 0x60U) {
-                int32_t rt_id = 0, free_mark = 0;
+            for (int32_t si = 0; si < avail_slots; ++si) {
+                const size_t off = static_cast<size_t>(si) * 0x60U;
+                if (!slot_is_live(si, off)) continue;
                 uint32_t item_id = 0;
                 float loc[3] = {};
-                std::memcpy(&rt_id,     raw.data() + off + 0x00, 4);
-                std::memcpy(&free_mark, raw.data() + off + 0x04, 4);
-                std::memcpy(&item_id,   raw.data() + off + 0x08, 4);
-                std::memcpy(loc,        raw.data() + off + 0x10, 12);
-                if (rt_id <= 0 || free_mark < 0 || item_id == 0U) continue;
+                std::memcpy(&item_id, raw.data() + off + 0x08, 4);
+                std::memcpy(loc,      raw.data() + off + 0x10, 12);
+                if (item_id == 0U) continue;
                 if (!std::isfinite(loc[0]) || !std::isfinite(loc[1]) || !std::isfinite(loc[2])) continue;
                 const float mag = std::fabs(loc[0]) + std::fabs(loc[1]) + std::fabs(loc[2]);
                 if (mag < 50.0f || mag > 2000000.0f) continue;
@@ -3864,9 +3937,9 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
         }
     };
 
-    // 1. Scan active DummyItems TMap (+0x310, 96B/slot) & RuntimeIDToInventory TMap (+0x380, 24B/slot)
-    scan_tmap_objects(dc.dummy_items_off, 96U, 196608U, true);
-    scan_tmap_objects(dc.rt_to_inv_off, 32U, 131072U, false);
+    // 1. Scan active DummyItems TMap (+0x310, 96B exact) & RuntimeIDToInventory TMap (+0x380, 24B exact)
+    scan_tmap_objects(dc.dummy_items_off, 0x60U, 196608U, true);
+    scan_tmap_objects(dc.rt_to_inv_off,   0x18U, 131072U, false);
 
     // 2. Also scan ReUseStaticMeshComponents (+0x360) & ReUseSKMeshComponents (+0x370) if non-empty
     auto scan_mesh_array = [&](uint32_t arr_off, bool is_skeletal) {
@@ -6214,7 +6287,7 @@ static void ReaderThreadMain() {
                                             bool covered = false;
                                             for (const auto& ex : cached_dummy_loot) {
                                                 const float dx = di.pos.x - ex.pos.x, dy = di.pos.y - ex.pos.y, dz = di.pos.z - ex.pos.z;
-                                                if ((dx*dx + dy*dy + dz*dz) < (65.0f * 65.0f)) { covered = true; break; }
+                                                if ((dx*dx + dy*dy + dz*dz) < (18.0f * 18.0f)) { covered = true; break; }
                                             }
                                             if (!covered) cached_dummy_loot.push_back(std::move(di));
                                         }
@@ -6335,11 +6408,19 @@ static void ReaderThreadMain() {
                             kept_ent_idx.reserve(max_keep);
                             for (auto& lt : clean_loot) {
                                 int hit_k = -1;
-                                const float dedup_r2 = (lt.loot_prio == 0U) ? (75.0f * 75.0f) : (40.0f * 40.0f);
                                 for (size_t ki = 0; ki < kept_pos.size(); ++ki) {
                                     const auto& kp = kept_pos[ki];
+                                    const auto& prev_e = ws.entities[kept_ent_idx[ki]];
                                     const float dx = lt.pos.x - kp.x, dy = lt.pos.y - kp.y, dz = lt.pos.z - kp.z;
-                                    if ((dx*dx + dy*dy + dz*dz) < dedup_r2) { hit_k = static_cast<int>(ki); break; }
+                                    const float d2 = dx*dx + dy*dy + dz*dz;
+                                    float r2 = 35.0f * 35.0f;
+                                    if (lt.loot_prio == 0U) {
+                                        r2 = 75.0f * 75.0f;
+                                    } else if (lt.kind == ACTOR_LOOT_ITEM && prev_e.kind == ACTOR_LOOT_ITEM) {
+                                        // Two DIFFERENT loose items 20-35cm apart (e.g. GPU + Circuit Board) BOTH show!
+                                        r2 = (lt.label == prev_e.label) ? (35.0f * 35.0f) : (12.0f * 12.0f);
+                                    }
+                                    if (d2 < r2) { hit_k = static_cast<int>(ki); break; }
                                 }
                                 if (hit_k >= 0) {
                                     auto& prev = ws.entities[kept_ent_idx[static_cast<size_t>(hit_k)]];
@@ -7447,9 +7528,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.24")
+        // Right: Brand Signature ("STUDIO · 3.25")
         {
-            const char* brand = "STUDIO · 3.24";
+            const char* brand = "STUDIO · 3.25";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
