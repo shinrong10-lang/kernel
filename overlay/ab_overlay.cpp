@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.17 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.18 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -968,6 +968,7 @@ struct GlobalReflectionCache {
     uint32_t skel_mesh_asset_off = 0;
     uint32_t pc_player_state_off = 0;
     uint32_t pawn_player_state_off = 0;
+    uint32_t char_team_off         = 0;  // Optional reflected SGCharacter::TeamIndex / TeamId
     uint32_t actor_rep_move_off = 0;     // AActor::ReplicatedMovement (FRepMovement, Location @ +0x18)
     uint32_t char_move_comp_off = 0;     // ACharacter::CharacterMovement (UCharacterMovementComponent*)
     uint32_t move_last_loc_off  = 0;     // UCharacterMovementComponent::LastUpdateLocation (FVector)
@@ -1088,6 +1089,9 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
                 gr.char_move_comp_off = off;
             } else if ((cls_nm == "Pawn" || gr.pawn_player_state_off == 0) && pnm == "PlayerState" && ptp == "ObjectProperty") {
                 gr.pawn_player_state_off = off;
+            } else if (gr.char_team_off == 0 && ptp == "IntProperty" &&
+                       (pnm == "TeamIndex" || pnm == "TeamId" || pnm == "TeamID")) {
+                gr.char_team_off = off;
             }
         });
 
@@ -1390,15 +1394,17 @@ struct BonePair { int child = -1; int parent = -1; };
 struct BoneIndexMap {
     bool valid = false;
     int32_t bone_count = 0;
+    int32_t ref_count = 0;
     int head = -1, neck = -1, spine = -1, pelvis = -1;
     int l_sh = -1, l_el = -1, l_ha = -1;
     int r_sh = -1, r_el = -1, r_ha = -1;
     int l_hi = -1, l_kn = -1, l_fo = -1;
     int r_hi = -1, r_kn = -1, r_fo = -1;
-    // Exact anatomically verified parent-child links derived directly from FMeshBoneInfo::ParentIndex!
+    // Exact anatomically verified parent-child links (explicit limb chains verified via ParentIndex!)
     int pair_count = 0;
     BonePair pairs[kMaxSkelSegs]{};
     int max_bone_idx = 0;
+    std::string summary;
 };
 
 struct SkeletonCalib {
@@ -1446,9 +1452,14 @@ static inline byte_mem::Vec3 QuatRotateVec(float qx, float qy, float qz, float q
 }
 
 static inline byte_mem::Vec3 TransformBoneToWorld(const FTransform48& c2w, bool c2w_simd, const FTransform48& bone) {
-    const float sx = c2w_simd ? c2w.sy : c2w.sx;
-    const float sy = c2w_simd ? c2w.sz : c2w.sy;
-    const float sz = c2w_simd ? c2w.pad0 : c2w.sz;
+    float sx = c2w_simd ? c2w.sy : c2w.sx;
+    float sy = c2w_simd ? c2w.sz : c2w.sy;
+    float sz = c2w_simd ? c2w.pad0 : c2w.sz;
+    // Guard against SIMD Translation.W padding (+0x1C) corrupting bone X-scale on characters
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
+        sx < 0.5f || sx > 1.8f || sy < 0.5f || sy > 1.8f || sz < 0.5f || sz > 1.8f) {
+        sx = 1.0f; sy = 1.0f; sz = 1.0f;
+    }
     const byte_mem::Vec3 scaled{ bone.tx * sx, bone.ty * sy, bone.tz * sz };
     const byte_mem::Vec3 rot = QuatRotateVec(c2w.qx, c2w.qy, c2w.qz, c2w.qw, scaled);
     return byte_mem::Vec3{ c2w.tx + rot.x, c2w.ty + rot.y, c2w.tz + rot.z };
@@ -1588,12 +1599,43 @@ static bool TryCalibrateMeshOffsets(const byte_mem::Client& cli, uint64_t mesh,
 
 static bool IsHelperBoneName(const std::string& nm) {
     static const char* kBad[] = {
-        "twist", "ik_", "_ik", "vb_", "weapon", "gun", "prop", "finger", "thumb",
-        "index", "middle", "ring", "pinky", "toe", "ball", "eye", "jaw", "face",
-        "hair", "cloth", "bag", "pouch", "holster", "socket", "camera", "attach",
-        "aim", "look", "vest", "helmet", "end", "nub", "dummy", "clavicle"
+        "twist", "roll", "ik_", "_ik", "fk_", "_fk", "vb_", "ctrl", "driver", "helper",
+        "corrective", "target", "pole", "effector", "weapon", "gun", "rifle", "pistol",
+        "knife", "grenade", "mag", "sling", "prop", "finger", "thumb", "index", "middle",
+        "ring", "pinky", "toe", "ball", "eye", "jaw", "face", "hair", "cloth", "bag",
+        "pack", "pouch", "holster", "pad", "armor", "plate", "strap", "belt", "buckle",
+        "collar", "skirt", "coat", "gear", "socket", "camera", "attach", "aim", "look",
+        "vest", "helmet", "end", "nub", "dummy", "clavicle"
     };
     for (const char* b : kBad) if (nm.find(b) != std::string::npos) return true;
+    return false;
+}
+
+// Token-boundary side matcher: prevents "_l" matching "_lowerarm"/"_leg" and "_r" matching "_root"/"_rib"!
+static bool HasSideToken(const std::string& nm, char side) {
+    const char* word = (side == 'l') ? "left" : "right";
+    if (nm.find(word) != std::string::npos) return true;
+    auto is_sep = [](char c) { return c == '_' || c == '-' || c == ' ' || c == '.'; };
+    const size_t n = nm.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (nm[i] != side) continue;
+        const bool left_ok  = (i == 0) || is_sep(nm[i - 1]);
+        const bool right_ok = (i + 1 == n) || is_sep(nm[i + 1]) || std::isdigit(static_cast<unsigned char>(nm[i + 1]));
+        if (left_ok && right_ok) return true;
+    }
+    return false;
+}
+
+static bool IsBoneAncestor(const std::vector<int32_t>& parents, int child, int ancestor, int max_hops = 12) {
+    if (child < 0 || ancestor < 0 || child == ancestor) return false;
+    const int n = static_cast<int>(parents.size());
+    int cur = (child < n) ? parents[static_cast<size_t>(child)] : -1;
+    for (int h = 0; h < max_hops && cur >= 0 && cur < n; ++h) {
+        if (cur == ancestor) return true;
+        const int nxt = parents[static_cast<size_t>(cur)];
+        if (nxt == cur) break;
+        cur = nxt;
+    }
     return false;
 }
 
@@ -1606,14 +1648,14 @@ static bool ScanObjectForRefBoneInfo(const byte_mem::Client& cli, CachedFNamePoo
         cli.ReadRaw(obj_ptr + off, buf.data() + off, static_cast<uint32_t>(std::min<size_t>(0x400, buf.size() - off)));
     }
 
-    auto try_at = [&](uint32_t off) -> bool {
+    auto parse_at = [&](uint32_t off, int32_t max_diff, BoneIndexMap& cand_bm) -> bool {
         if (off + 16U > buf.size()) return false;
         uint64_t data = 0; int32_t cnt = 0, mx = 0;
         std::memcpy(&data, buf.data() + off, 8);
         std::memcpy(&cnt,  buf.data() + off + 8, 4);
         std::memcpy(&mx,   buf.data() + off + 12, 4);
         if (!IsValidPtr(data) || cnt < 20 || cnt > 450 || mx < cnt || mx > 1024) return false;
-        if (std::abs(cnt - bone_count) > 80) return false;
+        if (std::abs(cnt - bone_count) > max_diff) return false;
         data = byte_mem::Client::UntagUserPtr(data);
 
         for (uint32_t elem_sz : {12U, 16U}) {
@@ -1629,90 +1671,226 @@ static bool ScanObjectForRefBoneInfo(const byte_mem::Client& cli, CachedFNamePoo
             if (n0.empty() || n0 == "none") continue;
 
             std::vector<int32_t> parents(static_cast<size_t>(read_cnt), -1);
-            BoneIndexMap bm{};
-            bm.bone_count = cnt;
-            int mapped = 0;
-
+            std::vector<std::string> names(static_cast<size_t>(read_cnt));
+            int valid_topo = 0;
             for (int32_t i = 0; i < read_cnt; ++i) {
                 uint32_t fi = 0; int32_t par = -1;
                 std::memcpy(&fi,  raw.data() + static_cast<size_t>(i) * elem_sz, 4);
                 std::memcpy(&par, raw.data() + static_cast<size_t>(i) * elem_sz + 8, 4);
                 parents[static_cast<size_t>(i)] = par;
+                if (i == 0 || (par >= 0 && par < i)) valid_topo++;
+                names[static_cast<size_t>(i)] = ToLowerStr(fn.Get(cli, fi));
+            }
+            if (valid_topo < (read_cnt * 3) / 4) continue;
 
-                const std::string nm = ToLowerStr(fn.Get(cli, fi));
-                if (nm.empty() || IsHelperBoneName(nm)) continue;
+            std::vector<int> c_head, c_neck, c_spine, c_pelvis;
+            std::vector<int> c_lsh, c_lel, c_lha, c_rsh, c_rel, c_rha;
+            std::vector<int> c_lhi, c_lkn, c_lfo, c_rhi, c_rkn, c_rfo;
 
-                const bool is_l = (nm.find("_l") != std::string::npos || nm.find("left") != std::string::npos ||
-                                   nm.find("l_") == 0 || nm.find(" l ") != std::string::npos);
-                const bool is_r = (nm.find("_r") != std::string::npos || nm.find("right") != std::string::npos ||
-                                   nm.find("r_") == 0 || nm.find(" r ") != std::string::npos);
+            for (int32_t i = 0; i < read_cnt; ++i) {
+                const std::string& nm = names[static_cast<size_t>(i)];
+                if (nm.empty() || nm == "none" || IsHelperBoneName(nm)) continue;
 
-                if (bm.head < 0 && (nm == "head" || nm == "b_head" || nm == "bip001_head" || nm == "bip01_head" ||
-                                    (nm.rfind("head", 0) == 0 && nm.size() <= 7))) { bm.head = i; mapped++; }
-                else if (bm.neck < 0 && (nm.rfind("neck", 0) == 0 || nm.find("_neck") != std::string::npos)) { bm.neck = i; mapped++; }
-                else if (bm.pelvis < 0 && (nm == "pelvis" || nm == "hips" || nm.find("pelvis") != std::string::npos)) { bm.pelvis = i; mapped++; }
-                else if (nm == "spine_03" || nm == "spine_02" || nm == "spine2" || nm == "ribcage" ||
-                         nm == "bip001_spine2" || (bm.spine < 0 && nm.find("spine") != std::string::npos)) {
-                    if (bm.spine < 0) mapped++;
-                    bm.spine = i;
+                const bool is_l = HasSideToken(nm, 'l');
+                const bool is_r = HasSideToken(nm, 'r');
+
+                if (!is_l && !is_r) {
+                    if (nm == "head" || nm == "b_head" || nm == "bip001_head" || nm == "bip01_head" ||
+                        nm == "head_01" || (nm.rfind("head", 0) == 0 && nm.size() <= 7)) {
+                        c_head.push_back(i);
+                    } else if (nm == "neck" || nm == "neck_01" || nm == "b_neck" ||
+                               nm == "bip001_neck" || nm == "bip01_neck" ||
+                               nm.rfind("neck", 0) == 0 || nm.find("_neck") != std::string::npos) {
+                        c_neck.push_back(i);
+                    } else if (nm == "pelvis" || nm == "hips" || nm == "b_pelvis" ||
+                               nm == "bip001_pelvis" || nm == "bip01_pelvis" ||
+                               nm.find("pelvis") != std::string::npos) {
+                        c_pelvis.push_back(i);
+                    } else if (nm == "spine_03" || nm == "spine_02" || nm == "spine2" || nm == "ribcage" ||
+                               nm == "chest" || nm == "bip001_spine2" || nm == "bip01_spine2" ||
+                               nm.find("spine") != std::string::npos) {
+                        c_spine.push_back(i);
+                    }
                 } else if (is_l && !is_r) {
-                    if (bm.l_sh < 0 && (nm.find("upperarm") != std::string::npos || nm.find("shoulder") != std::string::npos)) { bm.l_sh = i; mapped++; }
-                    else if (bm.l_el < 0 && (nm.find("lowerarm") != std::string::npos || nm.find("forearm") != std::string::npos || nm.find("elbow") != std::string::npos)) { bm.l_el = i; mapped++; }
-                    else if (bm.l_ha < 0 && (nm.find("hand") != std::string::npos || nm.find("wrist") != std::string::npos)) { bm.l_ha = i; mapped++; }
-                    else if (bm.l_hi < 0 && (nm.find("thigh") != std::string::npos || nm.find("upleg") != std::string::npos)) { bm.l_hi = i; mapped++; }
-                    else if (bm.l_kn < 0 && (nm.find("calf") != std::string::npos || nm.find("shin") != std::string::npos || nm.find("knee") != std::string::npos)) { bm.l_kn = i; mapped++; }
-                    else if (bm.l_fo < 0 && (nm.find("foot") != std::string::npos || nm.find("ankle") != std::string::npos)) { bm.l_fo = i; mapped++; }
+                    if (nm.find("upperarm") != std::string::npos || nm.find("upper_arm") != std::string::npos || nm.find("shoulder") != std::string::npos) c_lsh.push_back(i);
+                    else if (nm.find("lowerarm") != std::string::npos || nm.find("lower_arm") != std::string::npos || nm.find("forearm") != std::string::npos || nm.find("elbow") != std::string::npos) c_lel.push_back(i);
+                    else if (nm.find("hand") != std::string::npos || nm.find("wrist") != std::string::npos) c_lha.push_back(i);
+                    else if (nm.find("thigh") != std::string::npos || nm.find("upleg") != std::string::npos) c_lhi.push_back(i);
+                    else if (nm.find("calf") != std::string::npos || nm.find("shin") != std::string::npos || nm.find("knee") != std::string::npos) c_lkn.push_back(i);
+                    else if (nm.find("foot") != std::string::npos || nm.find("ankle") != std::string::npos) c_lfo.push_back(i);
                 } else if (is_r && !is_l) {
-                    if (bm.r_sh < 0 && (nm.find("upperarm") != std::string::npos || nm.find("shoulder") != std::string::npos)) { bm.r_sh = i; mapped++; }
-                    else if (bm.r_el < 0 && (nm.find("lowerarm") != std::string::npos || nm.find("forearm") != std::string::npos || nm.find("elbow") != std::string::npos)) { bm.r_el = i; mapped++; }
-                    else if (bm.r_ha < 0 && (nm.find("hand") != std::string::npos || nm.find("wrist") != std::string::npos)) { bm.r_ha = i; mapped++; }
-                    else if (bm.r_hi < 0 && (nm.find("thigh") != std::string::npos || nm.find("upleg") != std::string::npos)) { bm.r_hi = i; mapped++; }
-                    else if (bm.r_kn < 0 && (nm.find("calf") != std::string::npos || nm.find("shin") != std::string::npos || nm.find("knee") != std::string::npos)) { bm.r_kn = i; mapped++; }
-                    else if (bm.r_fo < 0 && (nm.find("foot") != std::string::npos || nm.find("ankle") != std::string::npos)) { bm.r_fo = i; mapped++; }
+                    if (nm.find("upperarm") != std::string::npos || nm.find("upper_arm") != std::string::npos || nm.find("shoulder") != std::string::npos) c_rsh.push_back(i);
+                    else if (nm.find("lowerarm") != std::string::npos || nm.find("lower_arm") != std::string::npos || nm.find("forearm") != std::string::npos || nm.find("elbow") != std::string::npos) c_rel.push_back(i);
+                    else if (nm.find("hand") != std::string::npos || nm.find("wrist") != std::string::npos) c_rha.push_back(i);
+                    else if (nm.find("thigh") != std::string::npos || nm.find("upleg") != std::string::npos) c_rhi.push_back(i);
+                    else if (nm.find("calf") != std::string::npos || nm.find("shin") != std::string::npos || nm.find("knee") != std::string::npos) c_rkn.push_back(i);
+                    else if (nm.find("foot") != std::string::npos || nm.find("ankle") != std::string::npos) c_rfo.push_back(i);
                 }
             }
 
-            if (bm.head >= 0 && bm.pelvis >= 0 && mapped >= 6) {
-                const int core[16] = {
-                    bm.head, bm.neck, bm.spine, bm.pelvis,
-                    bm.l_sh, bm.l_el, bm.l_ha,
-                    bm.r_sh, bm.r_el, bm.r_ha,
-                    bm.l_hi, bm.l_kn, bm.l_fo,
-                    bm.r_hi, bm.r_kn, bm.r_fo
-                };
-                std::unordered_set<int> core_set;
-                for (int id : core) {
-                    if (id >= 0) {
-                        core_set.insert(id);
-                        if (id > bm.max_bone_idx) bm.max_bone_idx = id;
-                    }
+            if (c_head.empty() || c_pelvis.empty()) continue;
+
+            BoneIndexMap bm{};
+            bm.bone_count = bone_count;
+            bm.ref_count  = cnt;
+
+            // Pick pelvis -> spine -> neck -> head along ONE connected hierarchy
+            for (int p : c_pelvis) {
+                for (int h : c_head) {
+                    if (IsBoneAncestor(parents, h, p, 14)) { bm.pelvis = p; bm.head = h; break; }
                 }
-                // Build TRUE anatomical edges by walking each core bone up FMeshBoneInfo::ParentIndex!
-                for (int id : core) {
-                    if (id < 0 || id == bm.pelvis || bm.pair_count >= kMaxSkelSegs) continue;
-                    int cur = parents[static_cast<size_t>(id)];
-                    for (int hop = 0; hop < 8 && cur >= 0 && cur < read_cnt; ++hop) {
-                        if (core_set.count(cur)) {
-                            bm.pairs[bm.pair_count++] = BonePair{ id, cur };
-                            break;
+                if (bm.pelvis >= 0) break;
+            }
+            if (bm.pelvis < 0) { bm.pelvis = c_pelvis[0]; bm.head = c_head[0]; }
+
+            // Neck: ancestor of head & descendant of pelvis
+            for (int n : c_neck) {
+                if (IsBoneAncestor(parents, bm.head, n, 4) && IsBoneAncestor(parents, n, bm.pelvis, 10)) { bm.neck = n; break; }
+            }
+            if (bm.neck < 0 && !c_neck.empty()) bm.neck = c_neck[0];
+
+            // Spine: highest spine bone that is ancestor of neck/head & descendant of pelvis
+            const int spine_child = (bm.neck >= 0) ? bm.neck : bm.head;
+            for (int s : c_spine) {
+                if (IsBoneAncestor(parents, spine_child, s, 8) && IsBoneAncestor(parents, s, bm.pelvis, 8)) {
+                    bm.spine = s; // later spine index = higher chest/spine_03
+                }
+            }
+            if (bm.spine < 0 && !c_spine.empty()) bm.spine = c_spine.back();
+
+            // Helper to pick an anatomically chained limb (root -> mid -> tip) verified by ParentIndex!
+            auto pick_limb = [&](const std::vector<int>& r_cands, const std::vector<int>& m_cands,
+                                 const std::vector<int>& t_cands, int anchor, int& out_r, int& out_m, int& out_t) {
+                for (int r : r_cands) {
+                    if (anchor >= 0 && !IsBoneAncestor(parents, r, anchor, 8)) continue;
+                    for (int m : m_cands) {
+                        if (!IsBoneAncestor(parents, m, r, 4)) continue;
+                        for (int t : t_cands) {
+                            if (!IsBoneAncestor(parents, t, m, 4)) continue;
+                            out_r = r; out_m = m; out_t = t;
+                            return;
                         }
-                        cur = parents[static_cast<size_t>(cur)];
+                        if (out_r < 0) { out_r = r; out_m = m; }
+                    }
+                    if (out_r < 0) out_r = r;
+                }
+                // Fallback without strict anchor if clavicles attach elsewhere
+                if (out_r < 0) {
+                    for (int r : r_cands) {
+                        for (int m : m_cands) {
+                            if (!IsBoneAncestor(parents, m, r, 4)) continue;
+                            for (int t : t_cands) {
+                                if (!IsBoneAncestor(parents, t, m, 4)) continue;
+                                out_r = r; out_m = m; out_t = t;
+                                return;
+                            }
+                            if (out_r < 0) { out_r = r; out_m = m; }
+                        }
                     }
                 }
-                if (bm.pair_count >= 5) {
-                    bm.valid = true;
-                    io_ref_off = off;
-                    out_bm = bm;
-                    return true;
+            };
+
+            const int arm_anchor = (bm.spine >= 0) ? bm.spine : bm.pelvis;
+            pick_limb(c_lsh, c_lel, c_lha, arm_anchor, bm.l_sh, bm.l_el, bm.l_ha);
+            pick_limb(c_rsh, c_rel, c_rha, arm_anchor, bm.r_sh, bm.r_el, bm.r_ha);
+            pick_limb(c_lhi, c_lkn, c_lfo, bm.pelvis,  bm.l_hi, bm.l_kn, bm.l_fo);
+            pick_limb(c_rhi, c_rkn, c_rfo, bm.pelvis,  bm.r_hi, bm.r_kn, bm.r_fo);
+
+            auto add_pair = [&](int a, int b) {
+                if (a >= 0 && b >= 0 && a != b && bm.pair_count < kMaxSkelSegs) {
+                    bm.pairs[bm.pair_count++] = BonePair{ a, b };
                 }
+            };
+            const int upper_hub = (bm.neck >= 0) ? bm.neck : ((bm.spine >= 0) ? bm.spine : bm.head);
+            if (bm.neck >= 0) add_pair(bm.head, bm.neck);
+            if (bm.neck >= 0 && bm.spine >= 0) add_pair(bm.neck, bm.spine);
+            else if (bm.spine >= 0) add_pair(bm.head, bm.spine);
+            if (bm.spine >= 0) add_pair(bm.spine, bm.pelvis);
+            else add_pair(upper_hub, bm.pelvis);
+
+            // Explicit limb chains (never connects hand straight to pelvis or skips joints!)
+            add_pair(bm.l_sh, upper_hub); add_pair(bm.l_el, bm.l_sh); add_pair(bm.l_ha, bm.l_el);
+            add_pair(bm.r_sh, upper_hub); add_pair(bm.r_el, bm.r_sh); add_pair(bm.r_ha, bm.r_el);
+            add_pair(bm.l_hi, bm.pelvis); add_pair(bm.l_kn, bm.l_hi); add_pair(bm.l_fo, bm.l_kn);
+            add_pair(bm.r_hi, bm.pelvis); add_pair(bm.r_kn, bm.r_hi); add_pair(bm.r_fo, bm.r_kn);
+
+            const int core[16] = {
+                bm.head, bm.neck, bm.spine, bm.pelvis,
+                bm.l_sh, bm.l_el, bm.l_ha, bm.r_sh, bm.r_el, bm.r_ha,
+                bm.l_hi, bm.l_kn, bm.l_fo, bm.r_hi, bm.r_kn, bm.r_fo
+            };
+            for (int id : core) if (id > bm.max_bone_idx) bm.max_bone_idx = id;
+
+            if (bm.pair_count >= 6 && bm.max_bone_idx < bone_count) {
+                auto bn = [&](int idx) -> const char* {
+                    return (idx >= 0 && idx < read_cnt) ? names[static_cast<size_t>(idx)].c_str() : "-";
+                };
+                char sbuf[256];
+                std::snprintf(sbuf, sizeof(sbuf),
+                    "ref=%d/arr=%d off=+0x%X H=%d(%s) N=%d(%s) S=%d(%s) P=%d(%s) LA=(%d,%d,%d) RA=(%d,%d,%d) LL=(%d,%d,%d) RL=(%d,%d,%d)",
+                    cnt, bone_count, off,
+                    bm.head, bn(bm.head), bm.neck, bn(bm.neck), bm.spine, bn(bm.spine), bm.pelvis, bn(bm.pelvis),
+                    bm.l_sh, bm.l_el, bm.l_ha, bm.r_sh, bm.r_el, bm.r_ha,
+                    bm.l_hi, bm.l_kn, bm.l_fo, bm.r_hi, bm.r_kn, bm.r_fo);
+                bm.summary = sbuf;
+                bm.valid = true;
+                cand_bm = std::move(bm);
+                return true;
             }
         }
         return false;
     };
 
-    if (io_ref_off != 0 && try_at(io_ref_off)) return true;
+    // Fast path: cached offset ONLY if exact count matches
+    if (io_ref_off != 0) {
+        BoneIndexMap cached_bm{};
+        if (parse_at(io_ref_off, 0, cached_bm)) {
+            out_bm = std::move(cached_bm);
+            return true;
+        }
+    }
+
+    // Pass 1: EXACT cnt == bone_count — take the LAST match in USkeletalMesh so FinalRefBoneInfo wins over RawRefBoneInfo!
+    bool found_exact = false;
+    uint32_t exact_off = 0;
+    BoneIndexMap exact_bm{};
     for (uint32_t off = 0x040U; off + 16U <= scan_end; off += 8U) {
-        if (try_at(off)) return true;
+        BoneIndexMap tmp{};
+        if (parse_at(off, 0, tmp)) {
+            if (!found_exact || tmp.pair_count >= exact_bm.pair_count) {
+                exact_bm = std::move(tmp);
+                exact_off = off;
+                found_exact = true;
+            }
+        }
+    }
+    if (found_exact) {
+        io_ref_off = exact_off;
+        out_bm = std::move(exact_bm);
+        return true;
+    }
+
+    // Pass 2: Close count fallback (<= 16 bones delta) — pick closest count & highest pair_count
+    bool found_close = false;
+    int32_t best_diff = 999;
+    uint32_t close_off = 0;
+    BoneIndexMap close_bm{};
+    for (uint32_t off = 0x040U; off + 16U <= scan_end; off += 8U) {
+        BoneIndexMap tmp{};
+        if (parse_at(off, 16, tmp)) {
+            const int32_t diff = std::abs(tmp.ref_count - bone_count);
+            if (!found_close || diff < best_diff || (diff == best_diff && tmp.pair_count >= close_bm.pair_count)) {
+                close_bm = std::move(tmp);
+                close_off = off;
+                best_diff = diff;
+                found_close = true;
+            }
+        }
+    }
+    if (found_close) {
+        io_ref_off = close_off;
+        out_bm = std::move(close_bm);
+        return true;
     }
     return false;
 }
@@ -1800,6 +1978,8 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
                 std::isfinite(rd.tx) && std::isfinite(rd.ty) && std::isfinite(rd.tz) &&
                 std::hypot(rd.tx - out.pos.x, rd.ty - out.pos.y) < 260.0f &&
                 std::fabs(rd.tz - out.pos.z) < 260.0f) {
+                float tsx = 1, tsy = 1, tsz = 1; bool tsimd = false;
+                if (FTransformScaleOk(rd, tsx, tsy, tsz, tsimd)) use_simd = tsimd;
                 c2w = rd;
                 c2w_valid = true;
             }
@@ -1863,7 +2043,7 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
         byte_mem::Vec3 p1{}, p2{};
         if (!bone_w(bm->pairs[pi].child, p1) || !bone_w(bm->pairs[pi].parent, p2)) continue;
         const float d = std::sqrt((p1.x - p2.x)*(p1.x - p2.x) + (p1.y - p2.y)*(p1.y - p2.y) + (p1.z - p2.z)*(p1.z - p2.z));
-        if (d < 3.0f || d > 82.0f) continue;
+        if (d < 3.0f || d > 58.0f) continue;
         out.bone_segs[out.bone_seg_count++] = BoneSeg3D{ p1, p2 };
     }
 }
@@ -1898,8 +2078,8 @@ static inline bool ProjectUE4(const Ue4Camera& cam, const byte_mem::Vec3& world,
 
     const float half_w = sw * 0.5f;
     const float half_h = sh * 0.5f;
-    const float tan_hf = std::tan(std::clamp(cam.fov, 30.0f, 130.0f) * 0.5f * kDeg2Rad);
-    if (tan_hf < 0.01f) return false;
+    const float tan_hf = std::tan(std::clamp(cam.fov, 2.0f, 140.0f) * 0.5f * kDeg2Rad);
+    if (tan_hf < 0.005f) return false;
 
     // On ultrawide Android displays (e.g. 2712x1220 = 2.223), UE4 MaintainYFOV uses a 16:9 horizontal reference
     const bool use_yfov_169 = (aspect_mode == 2) || (aspect_mode == 0 && (sw / std::max(1.0f, sh)) > 1.85f);
@@ -2470,8 +2650,8 @@ static bool ReadValidPov(const byte_mem::Client& cli, uint64_t cam_mgr, uint64_t
     for (float v : raw) if (!std::isfinite(v)) return false;
     const float loc_mag = std::fabs(raw[0]) + std::fabs(raw[1]) + std::fabs(raw[2]);
     if (loc_mag < 5.0f || loc_mag > 5000000.0f) return false;
-    if (std::fabs(raw[3]) > 89.9f || std::fabs(raw[4]) > 360.5f || std::fabs(raw[5]) > 25.0f) return false;
-    if (raw[6] < 30.0f || raw[6] > 135.0f) return false;
+    if (std::fabs(raw[3]) > 89.9f || std::fabs(raw[4]) > 360.5f || std::fabs(raw[5]) > 45.0f) return false;
+    if (raw[6] < 2.0f || raw[6] > 140.0f) return false;
 
     out.valid = true;
     out.loc   = { raw[0], raw[1], raw[2] };
@@ -3479,8 +3659,13 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                  gr.char_move_comp_off, gr.move_last_loc_off, gr.move_vel_off, gr.actor_rep_move_off);
     std::fprintf(f, "WorldLvls : LevelsOff=+0x%X LoadedLevels=%d TotalActors=%d\n", levels_off, ws.level_count, ws.total_actors);
     std::fprintf(f, "FastCatch : targets=%d total_r320_hits=%llu\n", ws.fast_catch_targets, static_cast<unsigned long long>(ws.fast_catch_hits));
-    std::fprintf(f, "Skeleton  : locked=%d C2W=+0x%X BoneArr=+0x%X RefBones=+0x%X (%s)\n",
-                 sc.offsets_locked ? 1 : 0, sc.c2w_off, sc.bone_arr_off, sc.ref_bones_off, sc.diag.c_str());
+    std::fprintf(f, "Skeleton  : locked=%d C2W=+0x%X(simd=%d) BoneArr=+0x%X RefBones=+0x%X (%s)\n",
+                 sc.offsets_locked ? 1 : 0, sc.c2w_off, sc.c2w_is_simd ? 1 : 0, sc.bone_arr_off, sc.ref_bones_off, sc.diag.c_str());
+    for (const auto& skv : sc.skel_asset_cache) {
+        if (skv.second.valid && !skv.second.summary.empty()) {
+            std::fprintf(f, "  BoneMap[0x%llx]: %s\n", static_cast<unsigned long long>(skv.first), skv.second.summary.c_str());
+        }
+    }
 
     if (IsValidPtr(local_ps) || IsValidPtr(live_dummy_mgr)) {
         struct { uint64_t d; int32_t c; int32_t m; } di{}, dc{};
@@ -3740,8 +3925,10 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                 std::fprintf(f, "  %5.1fm Class=%-28s PS=0x%llx Team=%d Bot=%u DType=%u Hid=%u cRdy=%u Name='%s' Pos=(%.0f,%.0f,%.0f)\n",
                              dm, cm.name.c_str(), static_cast<unsigned long long>(dps), pteam, pbot, pdt, phid, crdy, pname.c_str(), p.x, p.y, p.z);
             } else {
-                std::fprintf(f, "  %5.1fm Class=%-26s AIName='%s' Tag='%s' SqType=%u SK=%u bAct=%u Hid=%u cRdy=%u\n",
-                             dm, cm.name.c_str(), aname.c_str(), stag.c_str(), sqt, sk, b_act, phid, crdy);
+                int32_t dbg_ait = -1;
+                cli.Read<int32_t>(ap + ro.sgai_team_index, dbg_ait);
+                std::fprintf(f, "  %5.1fm Class=%-26s AITeam=%d AIName='%s' Tag='%s' SqType=%u SK=%u bAct=%u Hid=%u cRdy=%u\n",
+                             dm, cm.name.c_str(), dbg_ait, aname.c_str(), stag.c_str(), sqt, sk, b_act, phid, crdy);
             }
             chars_p++;
         } else if ((cm.is_container || cm.is_inventory || cm.is_pickup) && loot_p < 25 && dm <= 60.0f) {
@@ -4618,14 +4805,32 @@ static void ReaderThreadMain() {
                     if (IsValidPtr(local_ps)) cached_local_ps = local_ps;
                     else if (IsValidPtr(cached_local_ps)) local_ps = cached_local_ps;
 
+                    int32_t other_team_count = 0;
                     for (int32_t t : ps_teams) {
                         if (t == local_team_idx) same_team_count++;
+                        else if (t >= 0) other_team_count++;
+                    }
+                    if (local_team_idx < 0 && ws.local_pawn != 0 && gr.char_team_off != 0) {
+                        int32_t ct = -1;
+                        if (cli.Read<int32_t>(ws.local_pawn + gr.char_team_off, ct) && ct >= 0) {
+                            local_team_idx = ct;
+                        }
+                    }
+                    (void)other_team_count;
+                }
+                // Teammate filter: supports 4-man raids, solo+AI bot squadmates (same_team_count==1),
+                // 7v5/8v8 faction modes (up to 16), and Team 0 vs Team 1 when multiple teams exist!
+                bool has_other_team = false;
+                for (const auto& kv : pawn_ps_map) {
+                    if (kv.second.team_idx >= 0 && kv.second.team_idx != local_team_idx) {
+                        has_other_team = true;
+                        break;
                     }
                 }
-                // Bulletproof teammate filter: ONLY active when NOT FFA, TeamIndex > 0, squad size 2..6, and NOT shared by everyone!
-                const bool team_filter_valid = (!is_ffa_mode) && (local_team_idx > 0) &&
-                                               (same_team_count > 1) && (same_team_count <= 6) &&
-                                               (total_ps_pawns == 0 || same_team_count < total_ps_pawns);
+                const bool deg_all_same = (total_ps_pawns >= 8 && !has_other_team);
+                const bool team_id_usable = (local_team_idx > 0) || (local_team_idx == 0 && has_other_team);
+                const bool team_filter_valid = (!is_ffa_mode) && team_id_usable && !deg_all_same &&
+                                               (same_team_count <= 16);
 
                 // 3. FAST HOT PASS (~100Hz): Batch-read ONLY PersistentLevel (Characters, Throwables, Dynamic Drops!)
                 const bool need_actors = want_any_read;
@@ -5084,6 +5289,10 @@ static void ReaderThreadMain() {
                                         int32_t ai_team = -1;
                                         cli.Read<int32_t>(ap + ro.sgai_team_index, ai_team);
                                         if (eff_team_filter && ai_team == local_team_idx) continue;
+                                        if (eff_team_filter && gr.char_team_off != 0) {
+                                            int32_t ct = -1;
+                                            if (cli.Read<int32_t>(ap + gr.char_team_off, ct) && ct == local_team_idx) continue;
+                                        }
 
                                         const bool is_boss = (cm.name.find("Boss") != std::string::npos || safe_keeper != 0U);
                                         const bool is_bot_pmc = !is_boss && (
@@ -5751,7 +5960,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                     x  = (hx + fx) * 0.5f - bW * 0.5f;
                     y  = std::min(hy, fy);
                 } else if (c_ok && cd >= 30.0f) {
-                    const float tan_hf = std::tan(std::clamp(ws.cam.fov, 30.0f, 130.0f) * 0.5f * kDeg2Rad);
+                    const float tan_hf = std::tan(std::clamp(ws.cam.fov, 2.0f, 140.0f) * 0.5f * kDeg2Rad);
                     const bool use_yfov = (cfg.w2s_aspect_mode == 2) ||
                         (cfg.w2s_aspect_mode == 0 && (sw / std::max(1.0f, sh)) > 1.85f);
                     const float focal = (use_yfov ? (sh * 0.5f * (16.0f / 9.0f)) : (sw * 0.5f)) / std::max(0.01f, tan_hf);
@@ -6576,9 +6785,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.17")
+        // Right: Brand Signature ("STUDIO · 3.18")
         {
-            const char* brand = "STUDIO · 3.17";
+            const char* brand = "STUDIO · 3.18";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
