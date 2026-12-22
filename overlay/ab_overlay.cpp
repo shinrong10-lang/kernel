@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.21 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.22 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -1482,24 +1482,29 @@ static bool BuildMeshWorldFromRoot(const byte_mem::Client& cli, uint64_t root, u
                                    const float* fallback_root_quat = nullptr) {
     float rqx = 0.0f, rqy = 0.0f, rqz = 0.0f, rqw = 1.0f;
     bool got_root_q = false;
-    // Prefer live RootComponent->ComponentToWorld.Rotation (+0x310) when normalized AND near root_pos!
+    // Prefer live RootComponent->ComponentToWorld.Rotation (+0x310) ONLY when normalized, non-identity, AND near root_pos!
+    // (dc_a_diag_3.txt proved scrubbed +0x310 holds exact identity (0,0,0,1) while +0x160 holds live yaw -126.6 deg!)
     if (c2w_off >= 0x80ULL && c2w_off <= 0x6F0ULL) {
         FTransform48 rt{};
         if (cli.Read(root + c2w_off, rt)) {
             const float qn = rt.qx*rt.qx + rt.qy*rt.qy + rt.qz*rt.qz + rt.qw*rt.qw;
+            const float q_vec = std::fabs(rt.qx) + std::fabs(rt.qy) + std::fabs(rt.qz);
             const bool t_ok = std::isfinite(rt.tx) && std::isfinite(rt.ty) && std::isfinite(rt.tz) &&
                               std::hypot(rt.tx - root_pos.x, rt.ty - root_pos.y) < 300.0f &&
                               std::fabs(rt.tz - root_pos.z) < 300.0f;
-            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f && t_ok) {
+            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f && q_vec > 0.002f && t_ok) {
                 rqx = rt.qx; rqy = rt.qy; rqz = rt.qz; rqw = rt.qw;
                 got_root_q = true;
             }
         }
     }
     if (!got_root_q && fallback_root_quat != nullptr) {
-        rqx = fallback_root_quat[0]; rqy = fallback_root_quat[1];
-        rqz = fallback_root_quat[2]; rqw = fallback_root_quat[3];
-        got_root_q = true;
+        const float fq_vec = std::fabs(fallback_root_quat[0]) + std::fabs(fallback_root_quat[1]) + std::fabs(fallback_root_quat[2]);
+        if (fq_vec > 0.002f) {
+            rqx = fallback_root_quat[0]; rqy = fallback_root_quat[1];
+            rqz = fallback_root_quat[2]; rqw = fallback_root_quat[3];
+            got_root_q = true;
+        }
     }
     if (!got_root_q) {
         float rrot[3] = { 0.0f, 0.0f, 0.0f };
@@ -1510,8 +1515,11 @@ static bool BuildMeshWorldFromRoot(const byte_mem::Client& cli, uint64_t root, u
         Ue4RotatorToQuat(rrot[0], rrot[1], rrot[2], rqx, rqy, rqz, rqw);
     }
 
+    // Verified in dc_a_diag_3.txt (Root.Yaw=-126.6, Mesh.Yaw=-7.2, Weapon.Yaw=-143.2) & video_1.mp4 00:10.0 vs 00:10.5:
+    // Arena Breakout's CharacterMesh0 skeleton is aligned at RelativeRotation=(0,0,0) (NOT -90 deg!).
+    // Accept ALL valid finite RelativeRotation values including (0,0,0) so skeletons NEVER snap 90 deg when turning stops!
     float mloc[3] = { 0.0f, 0.0f, -88.0f };
-    float mrot[3] = { 0.0f, -90.0f, 0.0f };
+    float mrot[3] = { 0.0f, 0.0f, 0.0f };
     float rd_loc[3] = {}, rd_rot[3] = {};
     if (cli.ReadRaw(mesh + loc_off, rd_loc, sizeof(rd_loc)) &&
         std::isfinite(rd_loc[0]) && std::isfinite(rd_loc[1]) && std::isfinite(rd_loc[2])) {
@@ -1520,15 +1528,10 @@ static bool BuildMeshWorldFromRoot(const byte_mem::Client& cli, uint64_t root, u
             mloc[0] = rd_loc[0]; mloc[1] = rd_loc[1]; mloc[2] = rd_loc[2];
         }
     }
-    // CRITICAL FIX: Never let an all-zero read (0,0,0) overwrite the UE4 CharacterMesh0 -90 deg Yaw!
-    // Overwriting mrot={0,-90,0} with {0,0,0} rotated every skeleton by +90 deg clockwise!
     if (cli.ReadRaw(mesh + rot_off, rd_rot, sizeof(rd_rot)) &&
-        std::isfinite(rd_rot[0]) && std::isfinite(rd_rot[1]) && std::isfinite(rd_rot[2])) {
-        const float rmag = std::fabs(rd_rot[0]) + std::fabs(rd_rot[1]) + std::fabs(rd_rot[2]);
-        if (rmag > 5.0f &&
-            std::fabs(rd_rot[0]) <= 360.0f && std::fabs(rd_rot[1]) <= 360.0f && std::fabs(rd_rot[2]) <= 360.0f) {
-            mrot[0] = rd_rot[0]; mrot[1] = rd_rot[1]; mrot[2] = rd_rot[2];
-        }
+        std::isfinite(rd_rot[0]) && std::isfinite(rd_rot[1]) && std::isfinite(rd_rot[2]) &&
+        std::fabs(rd_rot[0]) <= 360.0f && std::fabs(rd_rot[1]) <= 360.0f && std::fabs(rd_rot[2]) <= 360.0f) {
+        mrot[0] = rd_rot[0]; mrot[1] = rd_rot[1]; mrot[2] = rd_rot[2];
     }
 
     float mqx, mqy, mqz, mqw;
@@ -1997,7 +2000,8 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
         FTransform48 rd{};
         if (cli.Read(mesh + try_c2w_off, rd)) {
             const float qn = rd.qx*rd.qx + rd.qy*rd.qy + rd.qz*rd.qz + rd.qw*rd.qw;
-            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
+            const float q_vec = std::fabs(rd.qx) + std::fabs(rd.qy) + std::fabs(rd.qz);
+            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f && q_vec > 0.002f &&
                 std::isfinite(rd.tx) && std::isfinite(rd.ty) && std::isfinite(rd.tz) &&
                 std::hypot(rd.tx - out.pos.x, rd.ty - out.pos.y) < 260.0f &&
                 std::fabs(rd.tz - out.pos.z) < 260.0f) {
@@ -3467,7 +3471,7 @@ static void ReflectLiteInventoryOnce(const byte_mem::Client& cli, CachedFNamePoo
                 if (dc.lite_name_str_off == 0 && (pnl.find("name") != std::string::npos || pnl.find("asset") != std::string::npos || pnl.find("res") != std::string::npos)) dc.lite_name_str_off = po;
             } else if (pt == "NameProperty") {
                 if (dc.lite_name_fn_off == 0 && (pnl.find("name") != std::string::npos || pnl.find("row") != std::string::npos)) dc.lite_name_fn_off = po;
-            } else if (pt == "IntProperty" || pt == "UInt32Property" || pt == "Int64Property") {
+            } else if (pt == "IntProperty" || pt == "UInt32Property" || pt == "Int64Property" || pt == "UInt64Property") {
                 if (dc.lite_item_id_off == 0 && (pnl == "itemid" || pnl == "templateid" || pnl == "cfgid" || pnl == "configid" || pnl == "resid" || pnl == "id")) dc.lite_item_id_off = po;
             } else if (pt == "BoolProperty") {
                 if (dc.lite_hidden_off == 0 && (pnl == "bhidden" || pnl == "bispickedup" || pnl == "bincontainer" || pnl == "bdestroyed")) {
@@ -3738,8 +3742,8 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                 s.label = std::move(lbl); s.pos = lpos; s.dist_m = dm;
                 out_items.push_back(std::move(s));
             } else if (cnm.find("BP_") == 0 || cnm.find("SGInventory") != std::string::npos || cnm.find("Item") != std::string::npos) {
-                // Live AActor* / SGInventory* pointer inside RuntimeIDToInventory
-                if (IsJunkOrPlaceDummyName(cnm)) continue;
+                // Live AActor* / SGInventory* pointer inside RuntimeIDToInventory (never treat Characters as loose loot!)
+                if (cnm.find("Character") != std::string::npos || cnm.find("EmptyHand") != std::string::npos || IsJunkOrPlaceDummyName(cnm)) continue;
                 if (gr.has_owner) {
                     uint64_t own = 0;
                     if (cli.Read<uint64_t>(obj + gr.actor_owner_off, own) && IsValidPtr(own)) continue; // skip owned/worn gear!
@@ -5687,6 +5691,17 @@ static void ReaderThreadMain() {
                                         if (hit_v != remote_hold_cache.end() && hit_v->second.ever_r320) {
                                             es.vel = hit_v->second.vel;
                                             got_v = true;
+                                        } else if (gr.char_move_comp_off != 0 && gr.move_vel_off != 0) {
+                                            uint64_t cm_ptr = 0;
+                                            if (cli.Read<uint64_t>(ap + gr.char_move_comp_off, cm_ptr) && IsValidPtr(cm_ptr)) {
+                                                byte_mem::Vec3 mv{};
+                                                if (cli.Read(byte_mem::Client::UntagUserPtr(cm_ptr) + gr.move_vel_off, mv) &&
+                                                    std::isfinite(mv.x) && std::isfinite(mv.y) && std::isfinite(mv.z) &&
+                                                    (mv.x*mv.x + mv.y*mv.y + mv.z*mv.z) < (1200.0f * 1200.0f)) {
+                                                    es.vel = mv;
+                                                    got_v = true;
+                                                }
+                                            }
                                         }
                                         auto& vt = char_vel_map[ap];
                                         if (!got_v) {
@@ -5826,7 +5841,7 @@ static void ReaderThreadMain() {
                                     const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                     dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                 }
-                                if (dist_m < 0.75f || dist_m > cfg.player_max_dist) continue;
+                                if (dist_m < 0.25f || dist_m > cfg.player_max_dist) continue;
 
                                 all_char_ptrs.insert(ap);
                                 char_positions.push_back(pos);
@@ -5863,7 +5878,7 @@ static void ReaderThreadMain() {
                             }
 
                             // Stamp exact character pose capture time BEFORE loot work so 120Hz extrapolation matches true age!
-                            if (ws.snap_tp.time_since_epoch().count() == 0) ws.snap_tp = std::chrono::steady_clock::now();
+                            ws.snap_tp = std::chrono::steady_clock::now();
 
                             // 3c. Merge Cold Static Sub-Level Loot (pure RAM — zero syscalls!)
                             if (want_static_loot && ws.has_local_pos) {
@@ -6051,7 +6066,7 @@ static void ReaderThreadMain() {
         ws.skel_diag = skel.diag;
         ws.fast_catch_hits = fast_catch_total_hits;
         ws.fast_catch_targets = static_cast<int>(fast_catch_targets.size());
-        ws.snap_tp = std::chrono::steady_clock::now();
+        if (ws.snap_tp.time_since_epoch().count() == 0) ws.snap_tp = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lk(g_eng.snap_mtx);
             g_eng.snap = std::move(ws);
@@ -7120,9 +7135,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.21")
+        // Right: Brand Signature ("STUDIO · 3.22")
         {
-            const char* brand = "STUDIO · 3.21";
+            const char* brand = "STUDIO · 3.22";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
