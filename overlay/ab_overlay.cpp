@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.22 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.23 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -980,6 +980,9 @@ struct GlobalReflectionCache {
     bool     cmov_calibrated    = false;
     uint32_t cmov_loc_offs[4]   = {0, 0, 0, 0}; // Live LocalPos-calibrated FVector offsets inside CharacterMovement
     int      cmov_loc_cnt       = 0;
+    bool     ps_dummy_reflected = false;
+    uint32_t ps_dummy_mgr_off   = 0;
+    uint32_t ps_dummy_items_off = 0;
 };
 
 struct CachedClassMeta {
@@ -2410,7 +2413,9 @@ static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRari
                sl.find("sniper") != std::string::npos || sl.find("smg") != std::string::npos ||
                sl.find("pistol") != std::string::npos || sl.find("shotgun") != std::string::npos ||
                sl.find("medkit") != std::string::npos || sl.find("firstaid") != std::string::npos ||
-               sl.find("surgical") != std::string::npos || sl.find("chemical") != std::string::npos) {
+               sl.find("surgical") != std::string::npos || sl.find("chemical") != std::string::npos ||
+               sl.find("fuel") != std::string::npos || sl.find("battery") != std::string::npos ||
+               sl.find("energy") != std::string::npos || sl.find("gas") != std::string::npos) {
         out_rarity = RARITY_PURPLE;
     } else if (sl.find("canned") != std::string::npos || sl.find("stew") != std::string::npos ||
                sl.find("ration") != std::string::npos || sl.find("ribs") != std::string::npos ||
@@ -2506,7 +2511,10 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         cls.find("Proxy") != std::string::npos ||
         cls.find("CaptureActor") != std::string::npos ||
         cls.find("SharedSecure") != std::string::npos ||
-        cls.find("Pooled") != std::string::npos ||
+        (cls.find("Pooled") != std::string::npos &&
+         cls.find("Item") == std::string::npos && cls.find("Loot") == std::string::npos &&
+         cls.find("Inventory") == std::string::npos && cls.find("Drop") == std::string::npos &&
+         cls.find("PickUp") == std::string::npos && cls.find("Weapon") == std::string::npos) ||
         cls.find("Bullet_") != std::string::npos ||
         cls.find("Effect") != std::string::npos ||
         cls.find("GameMode") != std::string::npos ||
@@ -2750,7 +2758,7 @@ static bool ReadSceneWorldPos(const byte_mem::Client& cli, uint64_t root,
             out_pos = p;
             return true;
         }
-        return false;
+        // Fall through to Bounds.Origin (+0x138) / ComponentToWorld (+0x320) for actors with (0,0,0) RelLoc!
     }
 
     // Attached component: record AttachParent's owning actor (OuterPrivate +0x20) so we can reject worn character gear!
@@ -4008,10 +4016,11 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                              it.dist_m, static_cast<int>(it.rarity), it.label.c_str(), it.pos.x, it.pos.y, it.pos.z);
             }
         } else {
-            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx (NULL/invalid at local_ps=0x%llx + 0x%llX)\n",
+            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx (NULL at local_ps=0x%llx + 0x%llX; refl_mgr=+0x%X refl_items=+0x%X)\n",
                          static_cast<unsigned long long>(dmgr),
                          static_cast<unsigned long long>(local_ps),
-                         static_cast<unsigned long long>(ro.sgps_dummy_inv_mgr));
+                         static_cast<unsigned long long>(ro.sgps_dummy_inv_mgr),
+                         gr.ps_dummy_mgr_off, gr.ps_dummy_items_off);
         }
     } else {
         std::fprintf(f, "DummyNet  : local_ps=0x0 (PlayerState unresolved)\n");
@@ -4435,7 +4444,11 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cls) || !IsValidPtr(cls)) continue;
         uint32_t cf = 0; std::string cnm;
         if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(cls) + ab::kUObjectNamePrivate, cf)) cnm = fn.Get(cli, cf);
-        if (cnm.empty() || cnm.find("Pooled") != std::string::npos || cnm.find("Bullet_") != std::string::npos ||
+        if (cnm.empty() ||
+            (cnm.find("Pooled") != std::string::npos && cnm.find("Item") == std::string::npos &&
+             cnm.find("Loot") == std::string::npos && cnm.find("Inventory") == std::string::npos &&
+             cnm.find("Drop") == std::string::npos) ||
+            cnm.find("Bullet_") != std::string::npos ||
             cnm.find("Effect") != std::string::npos || cnm.find("Volume") != std::string::npos ||
             cnm.find("Light") != std::string::npos || cnm.find("Audio") != std::string::npos) continue;
         if (!cli.Read<uint64_t>(ap + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
@@ -4597,6 +4610,160 @@ static void BatchReadClassPtrs(const byte_mem::Client& cli,
 
 
 
+struct GUObjDummyScanner {
+    uint64_t objs_ptr = 0;
+    int32_t  num_el = 0;
+    int32_t  num_ch = 0;
+    int32_t  cursor = 0;
+    uint64_t dummy_cls_ptr = 0;
+    std::unordered_set<uint64_t> non_dummy_cls;
+    std::chrono::steady_clock::time_point last_finish_tp{};
+
+    void Reset() {
+        objs_ptr = 0; num_el = 0; num_ch = 0; cursor = 0;
+        dummy_cls_ptr = 0; non_dummy_cls.clear();
+        last_finish_tp = std::chrono::steady_clock::time_point{};
+    }
+};
+
+static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                            uint64_t ue4_base, const RuntimeOffsets& ro,
+                                            const DummyInvMgrCache& dc, GUObjDummyScanner& st,
+                                            const std::chrono::steady_clock::time_point& now) {
+    if (!ue4_base || ro.rva_guobject_objs == 0) return 0ULL;
+    if (st.objs_ptr == 0) {
+        if (st.last_finish_tp.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_finish_tp).count() < 4000) {
+            return 0ULL;
+        }
+        uint8_t hdr[32] = {};
+        if (!cli.ReadRaw(ue4_base + ro.rva_guobject_objs, hdr, sizeof(hdr))) {
+            st.last_finish_tp = now;
+            return 0ULL;
+        }
+        uint64_t op = 0; int32_t nel = 0, nch = 0;
+        std::memcpy(&op,  hdr + 0,  8);
+        std::memcpy(&nel, hdr + 20, 4);
+        std::memcpy(&nch, hdr + 28, 4);
+        op = byte_mem::Client::UntagUserPtr(op);
+        if (!IsValidPtr(op) || nel <= 0 || nel > 600000 || nch <= 0 || nch > 64) {
+            st.last_finish_tp = now;
+            return 0ULL;
+        }
+        st.objs_ptr = op; st.num_el = nel; st.num_ch = nch; st.cursor = 0;
+    }
+
+    // Time-slice: scan 2048 GUObject slots per tick (~0.8ms, zero frame drop!)
+    const int32_t end_idx = std::min<int32_t>(st.cursor + 2048, st.num_el);
+    std::vector<uint64_t> objs;
+    objs.reserve(2048);
+
+    while (st.cursor < end_idx) {
+        const int32_t ci = st.cursor / static_cast<int32_t>(ab::kUObjectChunkSize);
+        const int32_t in_off = st.cursor % static_cast<int32_t>(ab::kUObjectChunkSize);
+        if (ci >= st.num_ch) { st.cursor = st.num_el; break; }
+        uint64_t ch_ptr = 0;
+        if (!cli.Read<uint64_t>(st.objs_ptr + static_cast<uint64_t>(ci) * 8ULL, ch_ptr) || !IsValidPtr(ch_ptr)) {
+            st.cursor = (ci + 1) * static_cast<int32_t>(ab::kUObjectChunkSize);
+            continue;
+        }
+        ch_ptr = byte_mem::Client::UntagUserPtr(ch_ptr);
+        const int32_t chunk_rem = static_cast<int32_t>(ab::kUObjectChunkSize) - in_off;
+        const int32_t want_n = std::min<int32_t>(end_idx - st.cursor, chunk_rem);
+        // Read in safe 3072-byte slices (128 * 24B = 3072B)
+        int32_t done = 0;
+        uint8_t sbuf[128 * ab::kUObjectItemStride];
+        while (done < want_n) {
+            const int32_t bn = std::min<int32_t>(128, want_n - done);
+            const uint64_t addr = ch_ptr + static_cast<uint64_t>(in_off + done) * ab::kUObjectItemStride;
+            if (cli.ReadRaw(addr, sbuf, static_cast<uint32_t>(bn) * ab::kUObjectItemStride)) {
+                for (int32_t k = 0; k < bn; ++k) {
+                    uint64_t o = 0;
+                    std::memcpy(&o, sbuf + static_cast<size_t>(k) * ab::kUObjectItemStride, 8);
+                    o = byte_mem::Client::UntagUserPtr(o);
+                    if (IsValidPtr(o)) objs.push_back(o);
+                }
+            }
+            done += bn;
+        }
+        st.cursor += want_n;
+    }
+
+    if (!objs.empty()) {
+        std::vector<uint64_t> ccls;
+        BatchReadClassPtrs(cli, objs, ccls);
+        uint64_t best_mgr = 0ULL;
+        int32_t  best_score = -1;
+        for (size_t i = 0; i < objs.size(); ++i) {
+            const uint64_t cp = ccls[i];
+            if (!IsValidPtr(cp)) continue;
+            bool is_dm = (st.dummy_cls_ptr != 0 && cp == st.dummy_cls_ptr);
+            if (!is_dm) {
+                if (st.non_dummy_cls.count(cp)) continue;
+                uint32_t fi = 0; std::string cnm;
+                if (cli.Read<uint32_t>(cp + ab::kUObjectNamePrivate, fi)) cnm = fn.Get(cli, fi);
+                if (cnm.find("ClientDummyInventoryMgr") != std::string::npos ||
+                    cnm.find("DummyInventoryMgr") != std::string::npos) {
+                    st.dummy_cls_ptr = cp;
+                    is_dm = true;
+                } else {
+                    if (st.non_dummy_cls.size() < 16384U) st.non_dummy_cls.insert(cp);
+                    continue;
+                }
+            }
+            // Skip CDO (Default__SGClientDummyInventoryMgr) and prefer instance with live InvCnt / RTToInv / DummyItems!
+            uint32_t ofi = 0;
+            if (cli.Read<uint32_t>(objs[i] + ab::kUObjectNamePrivate, ofi)) {
+                const std::string onm = fn.Get(cli, ofi);
+                if (onm.rfind("Default__", 0) == 0) continue;
+            }
+            int32_t ic = 0;
+            Ue4TMapHeader dmh{}, rth{};
+            cli.Read<int32_t>(objs[i] + dc.inv_count_off, ic);
+            cli.Read(objs[i] + dc.dummy_items_off, dmh);
+            cli.Read(objs[i] + dc.rt_to_inv_off, rth);
+            const int32_t score = (ic > 0 && ic < 10000 ? ic : 0) +
+                                  (rth.num > 0 && rth.num < 4096 ? rth.num * 2 : 0) +
+                                  (dmh.num > 0 && dmh.num < 4096 ? dmh.num * 4 : 0);
+            if (score > best_score && (score > 0 || best_mgr == 0ULL)) {
+                best_score = score;
+                best_mgr = objs[i];
+            }
+        }
+        if (best_mgr != 0ULL && best_score > 0) {
+            st.objs_ptr = 0;
+            st.last_finish_tp = now;
+            return best_mgr;
+        }
+    }
+
+    if (st.cursor >= st.num_el) {
+        st.objs_ptr = 0;
+        st.last_finish_tp = now;
+    }
+    return 0ULL;
+}
+
+static void ReflectPlayerStateDummyOnce(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                        uint64_t ps, GlobalReflectionCache& gr) {
+    if (gr.ps_dummy_reflected || !IsValidPtr(ps)) return;
+    uint64_t pcls = 0;
+    if (!cli.Read<uint64_t>(ps + ab::kUObjectClassPrivate, pcls) || !IsValidPtr(pcls)) return;
+    int seen = 0;
+    ScanClassFFields(cli, fn, byte_mem::Client::UntagUserPtr(pcls), 8,
+        [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
+            seen++;
+            if (gr.ps_dummy_mgr_off == 0 && ptp == "ObjectProperty" &&
+                (pnm == "ClientDummyInventoryMgr" || pnm.find("DummyInventoryMgr") != std::string::npos)) {
+                gr.ps_dummy_mgr_off = off;
+            } else if (gr.ps_dummy_items_off == 0 && ptp == "StructProperty" &&
+                       (pnm == "SyncDummyNetItems" || pnm.find("DummyNetItems") != std::string::npos)) {
+                gr.ps_dummy_items_off = off;
+            }
+        });
+    if (seen >= 10) gr.ps_dummy_reflected = true;
+}
+
 static void ReaderThreadMain() {
     prctl(PR_SET_NAME, "Binder:2", 0, 0, 0);
     byte_mem::Client cli;
@@ -4643,6 +4810,7 @@ static void ReaderThreadMain() {
     GlobalReflectionCache gr{};
     SkeletonCalib skel{};
     DummyInvMgrCache dummy_mgr_cache{};
+    GUObjDummyScanner guobj_dummy_scan{};
     std::unordered_map<uint64_t, RemotePlayerHold> remote_hold_cache;
     struct CharVelTrack {
         byte_mem::Vec3 pos{};
@@ -4787,6 +4955,7 @@ static void ReaderThreadMain() {
                 gr = GlobalReflectionCache{};
                 skel = SkeletonCalib{};
                 dummy_mgr_cache = DummyInvMgrCache{};
+                guobj_dummy_scan.Reset();
                 remote_hold_cache.clear();
                 char_vel_map.clear();
                 decoy_zone.Reset();
@@ -4837,6 +5006,7 @@ static void ReaderThreadMain() {
                     cached_local_ps = 0;
                     cached_dummy_mgr = 0;
                     dummy_mgr_cache = DummyInvMgrCache{};
+                    guobj_dummy_scan.Reset();
                     gr.char_move_comp_off = 0;
                     gr.move_last_loc_off = 0;
                     gr.move_last_rot_off = 0;
@@ -5025,6 +5195,21 @@ static void ReaderThreadMain() {
                                     pp = byte_mem::Client::UntagUserPtr(pp);
                                     sgc = byte_mem::Client::UntagUserPtr(sgc);
                                     // Prefer active PawnPrivate (pp) over SGCharacter (sgc can lag after FFA respawn!)
+                                    if (!gr.ps_dummy_reflected) ReflectPlayerStateDummyOnce(cli, fnames, ps, gr);
+                                    const uint64_t eff_dm_off = (gr.ps_dummy_mgr_off != 0) ? gr.ps_dummy_mgr_off : ro.sgps_dummy_inv_mgr;
+                                    const uint64_t eff_di_off = (gr.ps_dummy_items_off != 0) ? gr.ps_dummy_items_off : ro.sgps_dummy_items;
+                                    if (live_dummy_mgr == 0 && eff_dm_off != 0) {
+                                        uint64_t cand_dm = 0;
+                                        if (cli.Read<uint64_t>(ps + eff_dm_off, cand_dm) && IsValidPtr(cand_dm)) {
+                                            live_dummy_mgr = byte_mem::Client::UntagUserPtr(cand_dm);
+                                        }
+                                    }
+                                    if (dummy_net_ps == 0 && eff_di_off != 0) {
+                                        struct { uint64_t d; int32_t c; int32_t m; } chk{};
+                                        if (cli.Read(ps + eff_di_off + 0x110ULL, chk) && IsValidPtr(chk.d) && chk.c > 0 && chk.c <= 512) {
+                                            dummy_net_ps = ps;
+                                        }
+                                    }
                                     const uint64_t key_pawn = IsValidPtr(pp) ? pp : (IsValidPtr(sgc) ? sgc : 0ULL);
                                     if (key_pawn == 0ULL) continue;
 
@@ -5189,6 +5374,12 @@ static void ReaderThreadMain() {
                                         else continue;
                                     }
                                     const CachedClassMeta& cm = cit->second;
+                                    if (cm.is_dummy_inv_mgr) {
+                                        int32_t ic = 0;
+                                        cli.Read<int32_t>(slice_aptrs[i] + dummy_mgr_cache.inv_count_off, ic);
+                                        if (live_dummy_mgr == 0 || ic > 0) live_dummy_mgr = slice_aptrs[i];
+                                        continue;
+                                    }
                                     if (cm.rejected || (!cm.is_container && !cm.is_inventory && !cm.is_pickup)) continue;
 
                                     const uint64_t ap = slice_aptrs[i];
@@ -5552,7 +5743,6 @@ static void ReaderThreadMain() {
                                         }
                                     }
                                     all_char_ptrs.insert(ap);
-                                    char_positions.push_back(pos);
 
                                     auto pit = pawn_ps_map.find(ap);
                                     bool is_dead = false;
@@ -5677,6 +5867,9 @@ static void ReaderThreadMain() {
                                             continue;
                                         }
                                     }
+
+                                    // Only ALIVE characters project the 85cm worn-gear bubble (never hide loot dropped next to dead bodies!)
+                                    char_positions.push_back(pos);
 
                                     if (cfg.esp_hide_ai && role == ROLE_SCAV) continue;
                                     if (dist_m > cfg.player_max_dist) continue;
@@ -5895,15 +6088,24 @@ static void ReaderThreadMain() {
                                 }
                             }
 
-                            // Resolve live SGClientDummyInventoryMgr via Triple-Path (PersistentLevel Actor -> local_ps -> PlayerArray -> gworld cache)
-                            if (live_dummy_mgr == 0 && IsValidPtr(local_ps) && ro.sgps_dummy_inv_mgr != 0) {
+                            // Resolve live SGClientDummyInventoryMgr via Quad-Path:
+                            //   1) PersistentLevel/SubLevel actor -> 2) Reflected PlayerState -> 3) gworld cache -> 4) Time-sliced GUObjectArray!
+                            const uint64_t eff_dm_off = (gr.ps_dummy_mgr_off != 0) ? gr.ps_dummy_mgr_off : ro.sgps_dummy_inv_mgr;
+                            if (live_dummy_mgr == 0 && IsValidPtr(local_ps) && eff_dm_off != 0) {
                                 uint64_t tmp = 0;
-                                if (cli.Read<uint64_t>(local_ps + ro.sgps_dummy_inv_mgr, tmp) && IsValidPtr(tmp)) {
+                                if (cli.Read<uint64_t>(local_ps + eff_dm_off, tmp) && IsValidPtr(tmp)) {
                                     live_dummy_mgr = byte_mem::Client::UntagUserPtr(tmp);
                                 }
                             }
                             if (IsValidPtr(live_dummy_mgr)) cached_dummy_mgr = live_dummy_mgr;
                             else if (IsValidPtr(cached_dummy_mgr)) live_dummy_mgr = cached_dummy_mgr;
+                            if (live_dummy_mgr == 0 && want_ground) {
+                                uint64_t found_dm = StepFindDummyMgrInGUObjects(cli, fnames, cached_ue4, ro, dummy_mgr_cache, guobj_dummy_scan, tick_now);
+                                if (IsValidPtr(found_dm)) {
+                                    live_dummy_mgr = found_dm;
+                                    cached_dummy_mgr = found_dm;
+                                }
+                            }
 
                             const uint64_t active_net_ps = IsValidPtr(dummy_net_ps) ? dummy_net_ps : local_ps;
 
@@ -7135,9 +7337,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.22")
+        // Right: Brand Signature ("STUDIO · 3.23")
         {
-            const char* brand = "STUDIO · 3.22";
+            const char* brand = "STUDIO · 3.23";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
@@ -7207,24 +7409,32 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
                 const float pg = 8.0f * S, pw3 = (lw - pg * 2.0f) / 3.0f, ph = 40.0f * S;
                 const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                const bool is_all_off   = !cfg.esp_enabled && !cfg.radar_enabled && !cfg.loot_containers && !cfg.loot_items;
+                const bool is_cbt_loot  = cfg.esp_enabled && (cfg.loot_containers || cfg.loot_items);
+                const bool is_cbt_only  = cfg.esp_enabled && !cfg.loot_containers && !cfg.loot_items;
+                const ImU32 selFill = WithAlphaU32(acc, op);
+                const ImU32 selTxt  = IM_COL32(255, 255, 255, 255);
                 if (DrawActionPill("##pr_cbt", "Combat Only", pw3, ph, S,
-                                   WithAlphaU32(acc, op), IM_COL32(255, 255, 255, 255), 0, dark, op, g_eng.scroll_l)) {
+                                   is_cbt_only ? selFill : trackBg, is_cbt_only ? selTxt : ink,
+                                   is_cbt_only ? 0 : border, dark, op, g_eng.scroll_l)) {
                     cfg.esp_enabled = true; cfg.radar_enabled = true;
-                    cfg.loot_containers = false; cfg.loot_items = false;
+                    cfg.loot_containers = false; cfg.loot_items = false; cfg.radar_show_loot = false;
                     SetToast("Preset: Combat Only");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(p0.x + pw3 + pg, p0.y));
                 if (DrawActionPill("##pr_all", "Combat + Loot", pw3, ph, S,
-                                   trackBg, ink, border, dark, op, g_eng.scroll_l)) {
+                                   is_cbt_loot ? selFill : trackBg, is_cbt_loot ? selTxt : ink,
+                                   is_cbt_loot ? 0 : border, dark, op, g_eng.scroll_l)) {
                     cfg.esp_enabled = true; cfg.radar_enabled = true;
-                    cfg.loot_containers = true; cfg.loot_items = true;
+                    cfg.loot_containers = true; cfg.loot_items = true; cfg.loot_corpses = true;
                     SetToast("Preset: Combat + Loot");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(p0.x + (pw3 + pg) * 2.0f, p0.y));
                 if (DrawActionPill("##pr_off", "All OFF", pw3, ph, S,
-                                   trackBg, ink, border, dark, op, g_eng.scroll_l)) {
+                                   is_all_off ? selFill : trackBg, is_all_off ? selTxt : ink,
+                                   is_all_off ? 0 : border, dark, op, g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.radar_enabled = false;
-                    cfg.loot_containers = false; cfg.loot_items = false;
+                    cfg.loot_containers = false; cfg.loot_items = false; cfg.radar_show_loot = false;
                     cfg.loot_corpses = false; cfg.loot_throwables = false;
                     cfg.esp_threat_warn = false; cfg.esp_count = false;
                     cfg.crosshair_fov = false; cfg.loot_show_spawn_spots = false;
