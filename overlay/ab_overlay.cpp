@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.26 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.27 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -2480,6 +2480,11 @@ static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRari
         sl.find("key") != std::string::npos || sl.find("card") != std::string::npos ||
         sl.find("targetmodule") != std::string::npos || sl.find("porcelain") != std::string::npos ||
         sl.find("utopia") != std::string::npos || sl.find("t7_") != std::string::npos ||
+        sl.find("cotton") != std::string::npos || sl.find("muffl") != std::string::npos ||
+        sl.find("soundproof") != std::string::npos || sl.find("antique") != std::string::npos ||
+        sl.find("sculpture") != std::string::npos || sl.find("crown") != std::string::npos ||
+        sl.find("chalice") != std::string::npos || sl.find("goblet") != std::string::npos ||
+        sl.find("jewel") != std::string::npos || sl.find("glider") != std::string::npos ||
         sl.find("red_") != std::string::npos || sl.find("mythic") != std::string::npos) {
         out_rarity = RARITY_GOLD;
     } else if (sl.find("badge") != std::string::npos || sl.find("jack") != std::string::npos ||
@@ -4237,6 +4242,17 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                          static_cast<unsigned long long>(local_ps),
                          static_cast<unsigned long long>(ro.sgps_dummy_inv_mgr),
                          gr.ps_dummy_mgr_off, gr.ps_dummy_items_off);
+            if (ws.ue4_base != 0 && ro.rva_guobject_objs != 0) {
+                uint8_t gh[32] = {};
+                const bool gok = cli.ReadRaw(ws.ue4_base + ro.rva_guobject_objs, gh, sizeof(gh));
+                uint64_t gop = 0; int32_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+                std::memcpy(&gop, gh + 0, 8);
+                std::memcpy(&g0,  gh + 16, 4); std::memcpy(&g1, gh + 20, 4);
+                std::memcpy(&g2,  gh + 24, 4); std::memcpy(&g3, gh + 28, 4);
+                std::fprintf(f, "  GUObjHdr(rd=%d rva=0x%llX): op=0x%llx me=%d ne=%d mc=%d nc=%d\n",
+                             gok ? 1 : 0, static_cast<unsigned long long>(ro.rva_guobject_objs),
+                             static_cast<unsigned long long>(gop), g0, g1, g2, g3);
+            }
         }
     } else {
         std::fprintf(f, "DummyNet  : local_ps=0x0 (PlayerState unresolved)\n");
@@ -4838,13 +4854,20 @@ struct GUObjDummyScanner {
     int32_t  num_el = 0;
     int32_t  num_ch = 0;
     int32_t  cursor = 0;
+    uint64_t cached_objs_ptr = 0;
+    int32_t  cached_num_el = 0;
+    int32_t  cached_num_ch = 0;
     uint64_t dummy_cls_ptr = 0;
+    uint64_t fallback_mgr = 0;
+    bool     last_hdr_ok = false;
     std::unordered_set<uint64_t> non_dummy_cls;
     std::chrono::steady_clock::time_point last_finish_tp{};
 
     void Reset() {
         objs_ptr = 0; num_el = 0; num_ch = 0; cursor = 0;
-        dummy_cls_ptr = 0; non_dummy_cls.clear();
+        cached_objs_ptr = 0; cached_num_el = 0; cached_num_ch = 0;
+        dummy_cls_ptr = 0; fallback_mgr = 0; last_hdr_ok = false;
+        non_dummy_cls.clear();
         last_finish_tp = std::chrono::steady_clock::time_point{};
     }
 };
@@ -4858,22 +4881,35 @@ static bool ReadGUObjectArrayHeader(const byte_mem::Client& cli, uint64_t objs_v
     op = byte_mem::Client::UntagUserPtr(op);
     if (!IsValidPtr(op)) return false;
 
+    // 1. Standard UE4 (Max, Num, MaxChunks, NumChunks) or swapped (Num, Max, NumChunks, MaxChunks)
+    //    NOTE: MaxElements can be 4,194,304 (64 * 65536 = 0x400000) or up to 16M!
     for (size_t i32_off : {16U, 8U}) {
         int32_t f0 = 0, f1 = 0, f2 = 0, f3 = 0;
         std::memcpy(&f0, hdr + i32_off + 0,  4);
         std::memcpy(&f1, hdr + i32_off + 4,  4);
         std::memcpy(&f2, hdr + i32_off + 8,  4);
         std::memcpy(&f3, hdr + i32_off + 12, 4);
-        // Standard (Max, Num, MaxChunks, NumChunks) or swapped (Num, Max, NumChunks, MaxChunks)
         int32_t me = f0, ne = f1, mc = f2, nc = f3;
-        if (!(me >= 4096 && me <= 4000000 && ne > 0 && ne <= me && mc >= 1 && mc <= 512 && nc >= 1 && nc <= mc)) {
+        if (!(me >= 4096 && me <= 16777216 && ne > 0 && ne <= me && mc >= 1 && mc <= 2048 && nc >= 1 && nc <= mc)) {
             me = f1; ne = f0; mc = f3; nc = f2;
-            if (!(me >= 4096 && me <= 4000000 && ne > 0 && ne <= me && mc >= 1 && mc <= 512 && nc >= 1 && nc <= mc)) {
+            if (!(me >= 4096 && me <= 16777216 && ne > 0 && ne <= me && mc >= 1 && mc <= 2048 && nc >= 1 && nc <= mc)) {
                 continue;
             }
         }
         out_op = op; out_nel = ne; out_nch = nc;
         return true;
+    }
+
+    // 2. Classic Stage 3.25 fallback (+20=NumElements, +28=NumChunks) verified via live chunks[0] pointer
+    int32_t nel = 0, nch = 0;
+    std::memcpy(&nel, hdr + 20, 4);
+    std::memcpy(&nch, hdr + 28, 4);
+    if (nel > 0 && nel <= 4000000 && nch > 0 && nch <= 256) {
+        uint64_t ch0 = 0;
+        if (cli.Read<uint64_t>(op, ch0) && IsValidPtr(ch0)) {
+            out_op = op; out_nel = nel; out_nch = nch;
+            return true;
+        }
     }
     return false;
 }
@@ -4887,7 +4923,7 @@ static void ReadGUObjectSlice(const byte_mem::Client& cli, uint64_t objs_ptr,
     const int32_t end_idx   = std::min<int32_t>(io_cursor + slice_cnt, num_el);
     out_objs.reserve(static_cast<size_t>(std::max(0, end_idx - io_cursor)));
 
-    uint8_t sbuf[64 * 64]; // Supports stride up to 64B safely in <=4KB slices
+    uint8_t sbuf[4096];
     while (io_cursor < end_idx) {
         const int32_t ci = io_cursor / static_cast<int32_t>(chunk_sz);
         const int32_t in_off = io_cursor % static_cast<int32_t>(chunk_sz);
@@ -4902,9 +4938,13 @@ static void ReadGUObjectSlice(const byte_mem::Client& cli, uint64_t objs_ptr,
         const int32_t want_n = std::min<int32_t>(end_idx - io_cursor, chunk_rem);
         int32_t done = 0;
         while (done < want_n) {
-            const int32_t bn = std::min<int32_t>(64, want_n - done);
             const uint64_t addr = ch_ptr + static_cast<uint64_t>(in_off + done) * stride;
-            if (cli.ReadRaw(addr, sbuf, static_cast<uint32_t>(bn) * stride)) {
+            const uint32_t pg_rem = static_cast<uint32_t>(0x1000ULL - (addr & 0xFFFULL));
+            // Keep reads within a single 4KB page whenever possible so one unmapped page never drops 64 slots!
+            int32_t max_in_pg = static_cast<int32_t>(pg_rem / stride);
+            int32_t bn = std::min<int32_t>({ 128, want_n - done, std::max<int32_t>(1, max_in_pg) });
+            const uint32_t rbytes = static_cast<uint32_t>(bn) * stride;
+            if (rbytes <= sizeof(sbuf) && cli.ReadRaw(addr, sbuf, rbytes)) {
                 for (int32_t k = 0; k < bn; ++k) {
                     uint64_t o = 0;
                     std::memcpy(&o, sbuf + static_cast<size_t>(k) * stride, 8);
@@ -5017,25 +5057,37 @@ static uint64_t StepFindWorldInGUObjects(const byte_mem::Client& cli, CachedFNam
 
 static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedFNamePool& fn,
                                             uint64_t ue4_base, const RuntimeOffsets& ro,
-                                            const DummyInvMgrCache& dc, GUObjDummyScanner& st,
+                                            DummyInvMgrCache& dc, GUObjDummyScanner& st,
                                             const std::chrono::steady_clock::time_point& now) {
     if (!ue4_base || ro.rva_guobject_objs == 0) return 0ULL;
     if (st.objs_ptr == 0) {
+        const int64_t wait_ms = st.last_hdr_ok ? 2500 : 250;
         if (st.last_finish_tp.time_since_epoch().count() != 0 &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_finish_tp).count() < 4000) {
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_finish_tp).count() < wait_ms) {
             return 0ULL;
         }
         uint64_t op = 0; int32_t nel = 0, nch = 0;
-        if (!ReadGUObjectArrayHeader(cli, ue4_base + ro.rva_guobject_objs, op, nel, nch)) {
+        if (ReadGUObjectArrayHeader(cli, ue4_base + ro.rva_guobject_objs, op, nel, nch)) {
+            st.cached_objs_ptr = op;
+            st.cached_num_el   = nel;
+            st.cached_num_ch   = nch;
+            st.last_hdr_ok     = true;
+        } else if (IsValidPtr(st.cached_objs_ptr) && st.cached_num_el > 0 && st.cached_num_ch > 0) {
+            // ACE transient .bss sweep fallback: reuse already-verified TUObjectArray::Objects heap ptr!
+            op = st.cached_objs_ptr; nel = st.cached_num_el; nch = st.cached_num_ch;
+            st.last_hdr_ok = true;
+        } else {
+            st.last_hdr_ok = false;
             st.last_finish_tp = now;
             return 0ULL;
         }
         st.objs_ptr = op; st.num_el = nel; st.num_ch = nch; st.cursor = 0;
+        st.fallback_mgr = 0;
     }
 
-    // Time-slice: scan 2048 GUObject slots per tick (~0.8ms, zero frame drop!)
+    // Time-slice: scan 4096 GUObject slots per tick (~1.1ms, completes full 350k scan in <0.9s!)
     std::vector<uint64_t> objs;
-    ReadGUObjectSlice(cli, st.objs_ptr, st.num_el, st.num_ch, st.cursor, 2048, objs);
+    ReadGUObjectSlice(cli, st.objs_ptr, st.num_el, st.num_ch, st.cursor, 4096, objs);
 
     if (!objs.empty()) {
         std::vector<uint64_t> ccls;
@@ -5059,20 +5111,23 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
                     continue;
                 }
             }
-            // Skip CDO (Default__SGClientDummyInventoryMgr) and prefer instance with live InvCnt / RTToInv / DummyItems!
+            // Skip CDO (Default__SGClientDummyInventoryMgr) and reflect live offsets BEFORE scoring!
             uint32_t ofi = 0;
             if (cli.Read<uint32_t>(objs[i] + g_rt_layout.uobj_name, ofi)) {
                 const std::string onm = fn.Get(cli, ofi);
                 if (onm.rfind("Default__", 0) == 0) continue;
             }
+            if (!dc.mgr_reflected) ReflectDummyInvMgrOnce(cli, fn, objs[i], dc);
+            if (st.fallback_mgr == 0ULL) st.fallback_mgr = objs[i];
+
             int32_t ic = 0;
             Ue4TMapHeader dmh{}, rth{};
             cli.Read<int32_t>(objs[i] + dc.inv_count_off, ic);
             cli.Read(objs[i] + dc.dummy_items_off, dmh);
             cli.Read(objs[i] + dc.rt_to_inv_off, rth);
-            const int32_t score = (ic > 0 && ic < 10000 ? ic : 0) +
-                                  (rth.num > 0 && rth.num < 4096 ? rth.num * 2 : 0) +
-                                  (dmh.num > 0 && dmh.num < 4096 ? dmh.num * 4 : 0);
+            const int32_t score = (ic > 0 && ic < 20000 ? ic : 0) +
+                                  (rth.num > 0 && rth.num < 8192 ? rth.num * 2 : 0) +
+                                  (dmh.num > 0 && dmh.num < 8192 ? dmh.num * 4 : 0);
             if (score > best_score && (score > 0 || best_mgr == 0ULL)) {
                 best_score = score;
                 best_mgr = objs[i];
@@ -5086,8 +5141,11 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
     }
 
     if (st.cursor >= st.num_el) {
+        const uint64_t fb = st.fallback_mgr;
         st.objs_ptr = 0;
+        st.fallback_mgr = 0;
         st.last_finish_tp = now;
+        return fb;
     }
     return 0ULL;
 }
@@ -7734,9 +7792,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.26")
+        // Right: Brand Signature ("STUDIO · 3.27")
         {
-            const char* brand = "STUDIO · 3.26";
+            const char* brand = "STUDIO · 3.27";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
