@@ -174,6 +174,8 @@ launch_overlay() {
     LABEL="$2"
 
     ensure_root
+    # Pre-launch sweep: clear any stale staging dirs or temp screenshots left by a prior crash
+    rm -rf "${TMP_ROOT}"/.rt_* "${TMP_ROOT}/.dc_tmp.png" "${TMP_ROOT}/.sys_bg_tmp.png" 2>/dev/null || true
     extract_payload
     apply_sepolicy
     ensure_driver
@@ -254,7 +256,11 @@ launch_overlay() {
 
     if kill -0 "$HOST_PID" 2>/dev/null; then
         cleanup_stage
-        echo "[OK] ${LABEL} running in RAM (PID=${HOST_PID}). Staging files wiped from disk."
+        rm -rf "${TMP_ROOT}"/.rt_* "${TMP_ROOT}/.dc_tmp.png" "${TMP_ROOT}/.sys_bg_tmp.png" 2>/dev/null || true
+        dmesg -c >/dev/null 2>&1 || true
+        logcat -b all -c >/dev/null 2>&1 || true
+        setenforce 1 >/dev/null 2>&1 || true
+        echo "[OK] ${LABEL} running in RAM (PID=${HOST_PID}). Temp files & logs wiped."
         echo "     To stop later: sh $SCRIPT_PATH stop"
     else
         echo "[ERROR] ${LABEL} exited immediately. Re-running foreground to show stderr:"
