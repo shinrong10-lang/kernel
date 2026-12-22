@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v4.1.1
+ * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v4.2
  *
- * Layer 3 (BYTE-KCLOAK-v4.1.1): deviceless handshake via nf_register_sockopt().
+ * Layer 3 + Layer 4 (v4.2): deviceless nf_register_sockopt() + one-shot seal.
  *   - No miscdevice registered: no /dev/<name> node, no /proc/misc row, no
  *     /sys/class/misc/<name>/ directory, no dev_name module parameter,
  *     no MODULE_AUTHOR / MODULE_DESCRIPTION in .modinfo.
@@ -16,6 +16,8 @@
  *   - anon-inode name is "[sync_file]" so /proc/<pid>/fd does not leak
  *     "byte_kmem" or any module-related string.
  *   - Root-only: uid 0 required at handshake AND on every ioctl.
+ *   - One-shot seal: BYTE_IOC_SEAL_HANDSHAKE unregisters nf_sockopt_ops
+ *     while existing open anon-inode fds continue operating.
  *
  * Safety & Compatibility Design:
  *   - Uses ONLY exported GKI android14-6.1 KMI symbols.
@@ -36,9 +38,11 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/anon_inodes.h>
+#include <linux/atomic.h>
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/netfilter.h>
 #include <linux/pagemap.h>
 #include <linux/pgtable.h>
@@ -56,15 +60,18 @@
 
 #include "../include/byte_mem_uapi.h"
 
-#define BYTE_TAG "byte_mem: "
-
 #ifdef BYTE_SILENT_LOG
 #define byte_pr_info(fmt, ...) do { } while (0)
 #define byte_pr_err(fmt, ...)  do { } while (0)
 #else
+#define BYTE_TAG "dc_kmem: "
 #define byte_pr_info(fmt, ...) pr_info(BYTE_TAG fmt, ##__VA_ARGS__)
 #define byte_pr_err(fmt, ...)  pr_err(BYTE_TAG fmt, ##__VA_ARGS__)
 #endif
+
+static DEFINE_MUTEX(byte_seal_mtx);
+static atomic_t byte_sockopt_sealed = ATOMIC_INIT(0);
+static void byte_seal_handshake_once(void);
 
 static inline bool byte_is_root_caller(void)
 {
@@ -514,7 +521,10 @@ static long byte_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 #endif
         req.page_size    = (u32)PAGE_SIZE;
         req.flags        = BYTE_FLAG_PAGE_PIN | BYTE_FLAG_TBI_STRIP
-                         | BYTE_FLAG_TEXT_PATCH | BYTE_FLAG_DEVICELESS;
+                         | BYTE_FLAG_TEXT_PATCH | BYTE_FLAG_DEVICELESS
+                         | BYTE_FLAG_SEALABLE;
+        if (atomic_read(&byte_sockopt_sealed))
+            req.flags   |= BYTE_FLAG_SEALED;
 #ifdef BYTE_SILENT_LOG
         req.flags       |= BYTE_FLAG_SILENT_LOG;
 #endif
@@ -742,6 +752,19 @@ static long byte_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
         return 0;
     }
 
+    case BYTE_IOC_SEAL_HANDSHAKE: {
+        struct byte_seal_req req;
+        if (copy_from_user(&req, uarg, sizeof(req)))
+            return -EFAULT;
+        if (req.magic != BYTE_AUTH_MAGIC)
+            return -EACCES;
+        byte_seal_handshake_once();
+        req.sealed = 1;
+        if (copy_to_user(uarg, &req, sizeof(req)))
+            return -EFAULT;
+        return 0;
+    }
+
     default:
         return -ENOTTY;
     }
@@ -764,7 +787,7 @@ static const struct file_operations byte_dev_fops = {
 };
 
 /*
- * Layer 3 v4.1.1 handshake — nf_register_sockopt() on PF_INET.
+ * Layer 3 + Layer 4 v4.2 handshake — nf_register_sockopt() on PF_INET.
  *
  * user: socket(AF_INET, SOCK_DGRAM, 0)
  *       buf[8] = BYTE_SOCKOPT_MAGIC (little-endian)
@@ -788,7 +811,7 @@ static int byte_sockopt_get(struct sock *sk, int optval,
 
     (void)sk;
 
-    if (optval != BYTE_SOCKOPT_OPT)
+    if (optval != BYTE_SOCKOPT_OPT || atomic_read(&byte_sockopt_sealed))
         return -ENOPROTOOPT;
 
     if (!byte_is_root_caller())
@@ -850,10 +873,19 @@ static struct nf_sockopt_ops byte_sockopt_ops = {
     .owner      = THIS_MODULE,
 };
 
+static void byte_seal_handshake_once(void)
+{
+    mutex_lock(&byte_seal_mtx);
+    if (!atomic_xchg(&byte_sockopt_sealed, 1))
+        nf_unregister_sockopt(&byte_sockopt_ops);
+    mutex_unlock(&byte_seal_mtx);
+}
+
 static int __init byte_mem_init(void)
 {
     int ret;
 
+    atomic_set(&byte_sockopt_sealed, 0);
     ret = nf_register_sockopt(&byte_sockopt_ops);
     if (ret) {
         byte_pr_err("nf_register_sockopt failed (%d)\n", ret);
@@ -865,14 +897,14 @@ static int __init byte_mem_init(void)
     kobject_del(&THIS_MODULE->mkobj.kobj);
 #endif
 
-    byte_pr_info("loaded v%x (deviceless, nf_sockopt handshake SOL_IP opt %#x)\n",
+    byte_pr_info("loaded v%x (deviceless, nf_sockopt opt %#x)\n",
                  BYTE_API_VERSION, BYTE_SOCKOPT_OPT);
     return 0;
 }
 
 static void __exit byte_mem_exit(void)
 {
-    nf_unregister_sockopt(&byte_sockopt_ops);
+    byte_seal_handshake_once();
     byte_pr_info("unloaded cleanly\n");
 }
 
@@ -880,4 +912,4 @@ module_init(byte_mem_init);
 module_exit(byte_mem_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("4.1.1");
+MODULE_VERSION("4.2");

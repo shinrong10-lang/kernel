@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.4
+# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.8
 # Packs byte_mem.ko + AB overlay/updater + CODM overlay/updater into ONE interactive byte_suite.sh!
 #
 # Usage:
@@ -26,24 +26,24 @@ mkdir -p "$(dirname "$OUT_SH")"
 cat > "$OUT_SH" <<'BYTE_RUNNER_EOF'
 #!/system/bin/sh
 # =========================================================================
-# BYTE Engineering — Unified Single-File Interactive Suite (AB v3.16 + CODM Stage 3.7) v1.7.0
+# BYTE Engineering — Unified Single-File Interactive Suite (AB v3.17 + CODM Stage 3.8) v1.8.0
 # Self-extracting runner: unpacks into a private temp dir, runs your choice,
 # and removes unpacked binaries from disk immediately after load.
 #
-# Layer 2 + Layer 3: dot-prefixed payload names, DisplayCompositorHost class,
-# deviceless kernel handshake via nf_sockopt (no /dev/* node).
+# Layer 2 + 3 + 4: dot-prefixed payload names, DisplayCompositorHost class,
+# deviceless kernel handshake via nf_sockopt (no /dev/* node), client-side
+# DC_STR string obfuscation and optional one-shot seal.
 #
 # Usage:
 #   sh byte_suite.sh                  -> Interactive menu (choose game/mode)
-#   sh byte_suite.sh 1 | ab           -> Arena Breakout Global Overlay (v3.16)
+#   sh byte_suite.sh 1 | ab           -> Arena Breakout Global Overlay (v3.17)
 #   sh byte_suite.sh 2 | ab-update    -> Arena Breakout Global Offset Updater
-#   sh byte_suite.sh 3 | codm         -> CODM Overlay (Stage 3.7)
+#   sh byte_suite.sh 3 | codm         -> CODM Overlay (Stage 3.8)
 #   sh byte_suite.sh 4 | codm-update  -> CODM Auto-Offset Updater
 #   sh byte_suite.sh 5 | stop         -> Stop running overlay & clean temp
 # =========================================================================
 
 ACTION="${1:-}"
-DEV_NAME="${2:-diag_ipc0}"
 TMP_ROOT="/data/local/tmp"
 STAGE_DIR=""
 SCRIPT_PATH="$0"
@@ -99,11 +99,13 @@ apply_sepolicy() {
     fi
 }
 
-# Layer 3 (BYTE-KCLOAK-v4.1) deviceless driver loader.
+# Layer 3 + 4 (BYTE-KCLOAK-v4.2) deviceless driver loader.
 # - no dev_name= argument (v4.1 removed the module_param; insmod would fail with -ENOENT)
 # - no /dev/<name> node to check; the handshake is done by the client via nf_sockopt
-# - boot_id stamp: skips insmod and setenforce-0 dance on repeat launches within the same boot
+# - boot_id stamp: skips insmod on repeat launches within the same boot
 # - insmod "File exists" from nf_register_sockopt() is treated as already-loaded
+# - Layer 4: first insmod attempt runs WITHOUT touching setenforce. Only if the
+#   first try fails do we drop to Permissive, retry, and restore Enforcing.
 ensure_driver() {
     BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo 0)"
     BOOT_STAMP="${TMP_ROOT}/.dc_b"
@@ -118,12 +120,32 @@ ensure_driver() {
         exit 1
     fi
 
-    WAS_ENF="$(getenforce 2>/dev/null || echo Enforcing)"
-    [ "$WAS_ENF" = "Enforcing" ] && setenforce 0 2>/dev/null || true
-    echo "[*] Loading kernel driver (v4.1 deviceless)..."
+    echo "[*] Loading kernel driver (v4.2 deviceless)..."
+
+    # Layer 4: first try — insmod with whatever SELinux state we're currently in
+    # (expected to be Enforcing after apply_sepolicy has patched the policy).
     INS_ERR="$(insmod "${STAGE_DIR}/byte_mem.ko" 2>&1)"
     INS_RC=$?
-    setenforce 1 >/dev/null 2>&1 || true
+
+    # Success (or "File exists" — module already loaded): no setenforce
+    # transition was needed. Wipe the .ko from staging and stamp the boot_id.
+    if [ "$INS_RC" -eq 0 ] || printf '%s' "$INS_ERR" | grep -qi "exists"; then
+        rm -f "${STAGE_DIR}/byte_mem.ko" 2>/dev/null || true
+        dmesg -c >/dev/null 2>&1 || true
+        printf '%s' "$BOOT_ID" > "$BOOT_STAMP" 2>/dev/null || true
+        return 0
+    fi
+
+    # First try failed. Only drop to Permissive and retry if SELinux was actually Enforcing.
+    WAS_ENF="$(getenforce 2>/dev/null || echo Enforcing)"
+    if [ "$WAS_ENF" = "Enforcing" ]; then
+        setenforce 0 2>/dev/null || true
+        echo "[*] Retrying insmod under permissive..."
+        INS_ERR="$(insmod "${STAGE_DIR}/byte_mem.ko" 2>&1)"
+        INS_RC=$?
+        setenforce 1 >/dev/null 2>&1 || true
+    fi
+
     rm -f "${STAGE_DIR}/byte_mem.ko" 2>/dev/null || true
     dmesg -c >/dev/null 2>&1 || true
 
@@ -206,18 +228,37 @@ launch_overlay() {
     echo "[*] SELinux: $(getenforce 2>/dev/null || echo unknown)"
     echo "[*] Launching ${LABEL}..."
 
-    CLASSPATH="$DEX_PATH" "$APP_PROC" "$STAGE_DIR" --nice-name=system_helper DisplayCompositorHost "/dev/${DEV_NAME}" "$LIB_PATH" >/dev/null 2>&1 &
+    # Layer 4: deviceless client — pass "" as dev_path so the native side
+    # skips /dev/* entirely and uses only the nf_sockopt handshake.
+    CLASSPATH="$DEX_PATH" "$APP_PROC" "$STAGE_DIR" --nice-name=system_helper DisplayCompositorHost "" "$LIB_PATH" >/dev/null 2>&1 &
     HOST_PID=$!
 
-    # Wait briefly for ART + dlopen() to map .dex and .so into RAM, then wipe staging dir from disk!
-    sleep 2
+    # Layer 4: fast staging wipe — poll /proc/${HOST_PID}/maps specifically for
+    # ${LIB_FILE} (NOT a generic .sys_ pattern, which would match .sys_compositor.dex
+    # before System.load() maps the native .so and cause UnsatisfiedLinkError).
+    _wipe_ticks=0
+    _so_mapped=0
+    while [ "$_wipe_ticks" -lt 30 ]; do
+        if ! kill -0 "$HOST_PID" 2>/dev/null; then
+            break
+        fi
+        if grep -qF "$LIB_FILE" "/proc/${HOST_PID}/maps" 2>/dev/null; then
+            _so_mapped=1
+            break
+        fi
+        _wipe_ticks=$((_wipe_ticks + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    # Brief settle tick after .so maps so dlopen/JNI init completes before unlinking staging
+    [ "$_so_mapped" -eq 1 ] && (sleep 0.1 2>/dev/null || true)
+
     if kill -0 "$HOST_PID" 2>/dev/null; then
         cleanup_stage
         echo "[OK] ${LABEL} running in RAM (PID=${HOST_PID}). Staging files wiped from disk."
         echo "     To stop later: sh $SCRIPT_PATH stop"
     else
         echo "[ERROR] ${LABEL} exited immediately. Re-running foreground to show stderr:"
-        CLASSPATH="$DEX_PATH" "$APP_PROC" "$STAGE_DIR" --nice-name=system_helper DisplayCompositorHost "/dev/${DEV_NAME}" "$LIB_PATH"
+        CLASSPATH="$DEX_PATH" "$APP_PROC" "$STAGE_DIR" --nice-name=system_helper DisplayCompositorHost "" "$LIB_PATH"
     fi
 }
 
@@ -246,7 +287,8 @@ run_ab_updater() {
     mkdir -p "$OUT_DIR"
 
     echo "[*] Running Arena Breakout Auto-Offset Updater (ver=${VER_NAME})..."
-    "$BIN" --dev "/dev/${DEV_NAME}" --pkg "$PKG" --ver "$VER_NAME" --vcode "$VER_CODE" \
+    # Layer 4: deviceless client — pass "" as --dev to force the nf_sockopt handshake.
+    "$BIN" --dev "" --pkg "$PKG" --ver "$VER_NAME" --vcode "$VER_CODE" \
            --out-hpp "${OUT_DIR}/.sys_compat_offsets.hpp" \
            --out-cpp "${OUT_DIR}/.sys_compat_offsets.cpp" \
            --out-ini "${OUT_DIR}/.sys_compat_offsets.ini" \
@@ -292,7 +334,8 @@ run_codm_updater() {
     mkdir -p "$OUT_DIR"
 
     echo "[*] Running CODM Auto-Offset Updater (pkg=${DETECT_PKG}, ver=${VER_NAME})..."
-    "$BIN" --dev "/dev/${DEV_NAME}" --pkg auto --ver "$VER_NAME" --vcode "$VER_CODE" \
+    # Layer 4: deviceless client — pass "" as --dev to force the nf_sockopt handshake.
+    "$BIN" --dev "" --pkg auto --ver "$VER_NAME" --vcode "$VER_CODE" \
            --out-hpp "${OUT_DIR}/.sys_offsets.hpp" \
            --out-cpp "${OUT_DIR}/.sys_offsets.cpp" \
            --out-ini "${OUT_DIR}/.sys_offsets.ini" \
@@ -321,9 +364,9 @@ show_menu() {
     echo "  Driver  : ${DRV_STAT}"
     echo "  SELinux : $(getenforce 2>/dev/null || echo unknown)"
     echo "-------------------------------------------------"
-    echo "  [1] Arena Breakout (Global) — Launch Overlay (v3.16 — Layer-2 Stealth)"
+    echo "  [1] Arena Breakout (Global) — Launch Overlay (v3.17 — Layer-4 Stealth)"
     echo "  [2] Arena Breakout (Global) — Auto-Update Offsets"
-    echo "  [3] Call of Duty: Mobile    — Launch Overlay (Stage 3.7 — Layer-2 Stealth + ESP/HB/AA)"
+    echo "  [3] Call of Duty: Mobile    — Launch Overlay (Stage 3.8 — Layer-4 Stealth + ESP/HB/AA)"
     echo "  [4] Call of Duty: Mobile    — Auto-Update Offsets"
     echo "  [5] Stop Running Overlay & Clean Temp Files"
     echo "  [0] Exit"
@@ -334,13 +377,13 @@ show_menu() {
 dispatch_choice() {
     case "$1" in
         1|ab|ab-overlay)
-            launch_overlay ".sys_compat.so" "Arena Breakout v3.16 Overlay"
+            launch_overlay ".sys_compat.so" "Arena Breakout v3.17 Overlay"
             ;;
         2|ab-update|ab-offsets)
             run_ab_updater
             ;;
         3|codm|codm-overlay)
-            launch_overlay ".sys_compositor.so" "CODM Stage 3.7 Overlay"
+            launch_overlay ".sys_compositor.so" "CODM Stage 3.8 Overlay"
             ;;
         4|codm-update|codm-offsets)
             run_codm_updater

@@ -1,5 +1,5 @@
-// BYTE Engineering — Reusable C++17 Client Wrapper for byte_mem.ko (v4.1 deviceless + COW Text-Patch)
-// Shared by byte_client (CLI verifier) and Stage 2 external overlay daemon.
+// Reusable C++17 Client Wrapper (v4.2 deviceless + one-shot seal + compile-time DC_STR)
+// Shared by CLI updaters and external display host modules.
 #pragma once
 
 #include <algorithm>
@@ -19,6 +19,42 @@
 #include <vector>
 
 #include "../include/byte_mem_uapi.h"
+
+namespace dc_str {
+
+template <size_t N, uint8_t Key>
+struct Obf {
+    uint8_t data[N]{};
+
+    constexpr explicit Obf(const char (&lit)[N]) {
+        for (size_t i = 0; i < N; ++i) {
+            data[i] = static_cast<uint8_t>(lit[i]) ^
+                      static_cast<uint8_t>(Key ^ static_cast<uint8_t>(i * 0x5Du + 0xA7u));
+        }
+    }
+
+    std::string Decode() const {
+        std::string out;
+        if (N <= 1) return out;
+        out.resize(N - 1);
+        const volatile uint8_t* p = data;
+        for (size_t i = 0; i + 1 < N; ++i) {
+            out[i] = static_cast<char>(
+                p[i] ^ static_cast<uint8_t>(Key ^ static_cast<uint8_t>(i * 0x5Du + 0xA7u)));
+        }
+        return out;
+    }
+};
+
+} // namespace dc_str
+
+#define DC_STR(lit)                                                                         \
+    ([]() -> std::string {                                                                  \
+        static constexpr dc_str::Obf<sizeof(lit),                                           \
+            static_cast<uint8_t>(((__LINE__ * 37u) + (sizeof(lit) * 13u) + 0x5Bu) | 1u)>    \
+            kEnc(lit);                                                                      \
+        return kEnc.Decode();                                                               \
+    }())
 
 namespace byte_mem {
 
@@ -98,15 +134,48 @@ public:
         int fd = TrySockoptHandshake();
         if (fd >= 0) {
             fd_ = fd;
-            dev_path_ = "anon_inode:[sync_file]";
+            dev_path_ = DC_STR("anon_inode:[sync_file]");
             return true;
         }
 
+        if (dev_path.empty()) return false;
         fd = ::open(dev_path.c_str(), O_RDWR);
         if (fd < 0) return false;
         fd_ = fd;
         dev_path_ = dev_path;
         return true;
+    }
+
+    int DupFd() const {
+        if (fd_ < 0) return -1;
+        return ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+    }
+
+    bool AdoptFd(int fd, const std::string& label = "") {
+        Close();
+        if (fd < 0) return false;
+        fd_ = fd;
+        dev_path_ = label.empty() ? DC_STR("anon_inode:[sync_file]") : label;
+        return true;
+    }
+
+    bool SealHandshake() const {
+        if (fd_ < 0) return false;
+        byte_seal_req req{};
+        req.magic = BYTE_AUTH_MAGIC;
+        return ::ioctl(fd_, BYTE_IOC_SEAL_HANDSHAKE, &req) == 0 && req.sealed != 0U;
+    }
+
+    bool IsSealable() const {
+        byte_info_req info{};
+        if (!GetInfo(info)) return false;
+        return (info.flags & BYTE_FLAG_SEALABLE) != 0U;
+    }
+
+    bool IsSealed() const {
+        byte_info_req info{};
+        if (!GetInfo(info)) return false;
+        return (info.flags & BYTE_FLAG_SEALED) != 0U;
     }
 
     void Close() {
@@ -125,7 +194,9 @@ public:
 
     static int32_t FindPidByPackage(const char* pkg) {
         if (!pkg || !pkg[0]) return -1;
-        DIR* dp = ::opendir("/proc");
+        const std::string proc_dir = DC_STR("/proc");
+        const std::string cmd_fmt  = DC_STR("/proc/%d/cmdline");
+        DIR* dp = ::opendir(proc_dir.c_str());
         if (!dp) return -1;
         struct dirent* de = nullptr;
         int32_t found = -1;
@@ -135,7 +206,7 @@ public:
             if (pid <= 0) continue;
 
             char path[64];
-            std::snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+            std::snprintf(path, sizeof(path), cmd_fmt.c_str(), pid);
             FILE* f = std::fopen(path, "rb");
             if (!f) continue;
             char cmd[256] = {};

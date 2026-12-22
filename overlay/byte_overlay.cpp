@@ -1,4 +1,4 @@
-// Call of Duty: Mobile (Unity IL2CPP) Stage 3.7 External Display Host Module (Layer 1 + Layer 2 Cloaked)
+// Call of Duty: Mobile (Unity IL2CPP) Stage 3.8 External Display Host Module (Layer 1 + 2 + 3 + 4)
 // Strict All-OFF gameplay defaults on boot; Frame-0 Protected Layer; automatic vanilla restore on OFF/Panic/Exit
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -33,6 +33,7 @@
 #include <ctime>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -49,10 +50,11 @@
 namespace {
 
 static constexpr int kConfigVersion = 306;
-static constexpr const char* kCodmOffsetsIniPath = "/data/local/tmp/.dc_c_off.dat";
-static constexpr const char* kSkillMapPath       = "/data/local/tmp/.dc_c_map.dat";
-static constexpr const char* kProbeOutPath       = "/data/local/tmp/.dc_c_diag.txt";
-static constexpr const char* kConfigPath         = "/data/local/tmp/.dc_c_prefs.dat";
+/* Layer 4: stack-decoded helpers (no plaintext in .rodata or permanent heap globals). */
+static inline std::string kCodmOffsetsIniPath() { return DC_STR("/data/local/tmp/.dc_c_off.dat"); }
+static inline std::string PathSkillMap()        { return DC_STR("/data/local/tmp/.dc_c_map.dat"); }
+static inline std::string PathProbeOut()        { return DC_STR("/data/local/tmp/.dc_c_diag.txt"); }
+static inline std::string PathConfigFile()      { return DC_STR("/data/local/tmp/.dc_c_prefs.dat"); }
 
 enum StudioThemeId {
     THEME_FRIEREN_DAWN = 0,
@@ -179,6 +181,7 @@ struct OverlayConfig {
     float hb_head = 0.0f;  // 0.0 .. 10.0 -> multiplier = 1.0 + hb_head (clamped 1.0..15.0)
     float hb_body = 0.0f;  // 0.0 .. 10.0 -> multiplier = 1.0 + hb_body (clamped 1.0..15.0)
     bool hb_skip_bots = false;
+    bool hb_safe_cap = true;  // Layer 4: clamp mHead/mBody to 1.45x unless user opts out
 
     // Draggable 2D Circular Mini-Radar (OFF on boot!)
     bool radar_enabled = false;
@@ -291,6 +294,20 @@ struct EngineState {
     std::atomic<int> stretch_active_preset{-1};
     std::atomic<pid_t> record_pid{-1};
 
+    /*
+     * Layer 4 shared fd + seal state.
+     *   - shared_drv_fd: published once by ReaderThreadMain via cli.DupFd(); the
+     *     RenderThread's cam_cli calls AdoptFd(shared_drv_fd) to take ownership.
+     *     -1 means not yet published.
+     *   - seal_hook_req: set by the "Seal Kernel Hook" button in Settings.
+     *     ReaderThreadMain consumes it via exchange() and calls cli.SealHandshake().
+     *   - hook_sealed: mirrors BYTE_FLAG_SEALED; the button reads this to switch
+     *     its label to "Hook Sealed".
+     */
+    std::atomic<int> shared_drv_fd{-1};
+    std::atomic<bool> seal_hook_req{false};
+    std::atomic<bool> hook_sealed{false};
+
     std::mutex win_mtx;
     ANativeWindow* active_win = nullptr;
     ANativeWindow* pending_win = nullptr;
@@ -341,7 +358,7 @@ struct EngineState {
     std::thread render_thread;
 };
 
-static EngineState g_eng{};
+static EngineState g_eng;
 
 static void SetToast(const std::string& msg, int duration_ms = 2400) {
     std::lock_guard<std::mutex> lk(g_eng.toast_mtx);
@@ -439,7 +456,8 @@ static RuntimeCodmOffsets LoadCodmOffsetsIni(const char* path) {
 
 static void LoadSkillMapFromFile() {
     std::unordered_map<int32_t, std::string> tmp;
-    std::ifstream f(kSkillMapPath);
+    const std::string p_sk = PathSkillMap();
+    std::ifstream f(p_sk);
     if (f.is_open()) {
         std::string line;
         while (std::getline(f, line)) {
@@ -474,7 +492,8 @@ static std::string LookupSkillName(int32_t skill_id) {
 }
 
 static void SaveConfigToFile(const OverlayConfig& c) {
-    FILE* f = std::fopen(kConfigPath, "wb");
+    const std::string p_cfg = PathConfigFile();
+    FILE* f = std::fopen(p_cfg.c_str(), "wb");
     if (!f) { SetToast("Save failed"); return; }
     std::fprintf(f, "cfg_ver=%d\n", kConfigVersion);
     std::fprintf(f, "theme_id=%d\nui_alpha=%.3f\nshow_touch_dot=%d\nprotected_layer=%d\npill_mode=%d\nhide_toasts=%d\ntouch_rot=%d\n",
@@ -494,7 +513,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
                  c.crosshair_fov ? 1 : 0, c.crosshair_type, c.fov_radius);
     std::fprintf(f, "aa_strength=%.2f\naim_touch_only=%d\naim_target_bone=%d\naim_smooth=%.2f\n",
                  c.aa_strength, c.aim_touch_only ? 1 : 0, c.aim_target_bone, c.aim_smooth);
-    std::fprintf(f, "hb_head=%.2f\nhb_body=%.2f\nhb_skip_bots=%d\n", c.hb_head, c.hb_body, c.hb_skip_bots ? 1 : 0);
+    std::fprintf(f, "hb_head=%.2f\nhb_body=%.2f\nhb_skip_bots=%d\nhb_safe_cap=%d\n",
+                 c.hb_head, c.hb_body, c.hb_skip_bots ? 1 : 0, c.hb_safe_cap ? 1 : 0);
     std::fprintf(f, "radar_enabled=%d\nradar_rotate=%d\nradar_range=%.1f\nradar_size=%.1f\n",
                  c.radar_enabled ? 1 : 0, c.radar_rotate ? 1 : 0, c.radar_range, c.radar_size);
     std::fclose(f);
@@ -502,7 +522,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
 }
 
 static void LoadConfigFromFile(OverlayConfig& c) {
-    std::ifstream f(kConfigPath);
+    const std::string p_cfg = PathConfigFile();
+    std::ifstream f(p_cfg);
     if (!f.is_open()) return;
     std::unordered_map<std::string, std::string> kv;
     std::string line;
@@ -546,16 +567,17 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.crosshair_fov = gi("crosshair_fov", 0) != 0;
     c.crosshair_type = std::clamp(gi("crosshair_type", 0), 0, 2);
     c.fov_radius = std::clamp(gf("fov_radius", 140.0f), 40.0f, 350.0f);
-    c.aa_native_enabled = false; // Always OFF on boot for safety!
-    c.aim_lock_enabled  = false; // Always OFF on boot for safety!
+    c.aa_native_enabled = false;
+    c.aim_lock_enabled  = false;
     c.aa_strength       = std::clamp(gf("aa_strength", 3.5f), 1.0f, 12.0f);
     c.aim_touch_only    = gi("aim_touch_only", 1) != 0;
     c.aim_target_bone   = std::clamp(gi("aim_target_bone", 0), 0, 1);
     c.aim_smooth        = std::clamp(gf("aim_smooth", 0.16f), 0.05f, 0.45f);
-    c.hb_enabled = false; // Always OFF on boot for safety!
+    c.hb_enabled = false;
     c.hb_head = std::clamp(gf("hb_head", 0.0f), 0.0f, 10.0f);
     c.hb_body = std::clamp(gf("hb_body", 0.0f), 0.0f, 10.0f);
     c.hb_skip_bots = gi("hb_skip_bots", 0) != 0;
+    c.hb_safe_cap  = gi("hb_safe_cap", 1) != 0;
     c.radar_enabled = gi("radar_enabled", 0) != 0;
     c.radar_rotate = gi("radar_rotate", 1) != 0;
     c.radar_range = std::clamp(gf("radar_range", 140.0f), 40.0f, 320.0f);
@@ -566,16 +588,16 @@ static void ApplyStretchScreenState(bool enable, int preset) {
     if (!enable) {
         if (g_eng.stretch_applied.exchange(false)) {
             g_eng.stretch_active_preset.store(-1);
-            std::system("wm size reset >/dev/null 2>&1");
+            std::system(DC_STR("wm size reset >/dev/null 2>&1").c_str());
             SetToast("Screen reset");
         }
         return;
     }
     if (g_eng.stretch_applied.load() && g_eng.stretch_active_preset.load() == preset) return;
-    const char* cmd = "wm size 1220x1952 >/dev/null 2>&1";
-    if (preset == 1) cmd = "wm size 1220x1626 >/dev/null 2>&1";
-    else if (preset == 2) cmd = "wm size 1440x1920 >/dev/null 2>&1";
-    std::system(cmd);
+    std::string cmd = DC_STR("wm size 1220x1952 >/dev/null 2>&1");
+    if (preset == 1) cmd = DC_STR("wm size 1220x1626 >/dev/null 2>&1");
+    else if (preset == 2) cmd = DC_STR("wm size 1440x1920 >/dev/null 2>&1");
+    std::system(cmd.c_str());
     g_eng.stretch_applied.store(true);
     g_eng.stretch_active_preset.store(preset);
     SetToast("Stretch applied");
@@ -592,7 +614,8 @@ static void ToggleRootScreenRecord() {
         return;
     }
     char out_path[128];
-    std::snprintf(out_path, sizeof(out_path), "/sdcard/Movies/VID_%ld.mp4", static_cast<long>(std::time(nullptr)));
+    const std::string rec_fmt = DC_STR("/sdcard/Movies/VID_%ld.mp4");
+    std::snprintf(out_path, sizeof(out_path), rec_fmt.c_str(), static_cast<long>(std::time(nullptr)));
     pid_t pid = fork();
     if (pid == 0) {
         execlp("screenrecord", "screenrecord", "--time-limit", "180", out_path, static_cast<char*>(nullptr));
@@ -609,13 +632,14 @@ static void ToggleRootScreenRecord() {
 static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x, int& out_min_y, int& out_max_y, std::string& out_name) {
     int best_fd = -1;
     int best_score = -1;
-    DIR* dir = opendir("/dev/input");
+    DIR* dir = opendir(DC_STR("/dev/input").c_str());
     if (!dir) return -1;
     struct dirent* de = nullptr;
+    const std::string input_prefix = DC_STR("/dev/input/");
     while ((de = readdir(dir)) != nullptr) {
         if (std::strncmp(de->d_name, "event", 5) != 0) continue;
         char path[300];
-        std::snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+        std::snprintf(path, sizeof(path), "%s%s", input_prefix.c_str(), de->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         unsigned long ev_bits[(EV_MAX + 31) / 32]{};
@@ -665,12 +689,7 @@ static void TouchThreadMain() {
     { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); g_eng.touch_dev_name = dev_name; }
     if (fd < 0) return;
 
-    struct MtSlot {
-        bool down = false;
-        int x = 0;
-        int y = 0;
-        bool has_pos = false;
-    };
+    struct MtSlot { bool down = false; int x = 0; int y = 0; bool has_pos = false; };
     static constexpr int kMaxSlots = 10;
     MtSlot slots[kMaxSlots]{};
     int cur_slot = 0;
@@ -693,7 +712,6 @@ static void TouchThreadMain() {
         else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
         {
             std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-            // Coalesce consecutive move events while preserving every down/up state transition!
             if (down && !g_eng.touch_queue.empty() && g_eng.touch_queue.back().down &&
                 g_eng.touch_queue.size() >= 2 && g_eng.touch_queue[g_eng.touch_queue.size() - 2].down) {
                 g_eng.touch_queue.back().x = sx;
@@ -724,7 +742,6 @@ static void TouchThreadMain() {
                     if (e.value >= 0) {
                         const bool was_down = slots[cur_slot].down;
                         slots[cur_slot].down = true;
-                        // Switch focus to newly pressed finger so tapping pill/menu works even while holding joystick!
                         if (!was_down || active_slot < 0) {
                             active_slot = cur_slot;
                             active_dirty = true;
@@ -780,14 +797,14 @@ static int32_t FindCodmPidAuto(const RuntimeCodmOffsets& o, std::string& out_pkg
         int32_t p = byte_mem::Client::FindPidByPackage(o.target_pkg.c_str());
         if (p > 0) { out_pkg = o.target_pkg; return p; }
     }
-    static const char* kPkgs[] = {
-        "com.garena.game.codm",
-        "com.activision.callofduty.shooter",
-        "com.vng.codmvn",
-        "com.tencent.tmgp.cod"
+    const std::string kPkgs[] = {
+        DC_STR("com.garena.game.codm"),
+        DC_STR("com.activision.callofduty.shooter"),
+        DC_STR("com.vng.codmvn"),
+        DC_STR("com.tencent.tmgp.cod")
     };
-    for (const char* pkg : kPkgs) {
-        int32_t p = byte_mem::Client::FindPidByPackage(pkg);
+    for (const auto& pkg : kPkgs) {
+        int32_t p = byte_mem::Client::FindPidByPackage(pkg.c_str());
         if (p > 0) { out_pkg = pkg; return p; }
     }
     out_pkg.clear();
@@ -908,7 +925,6 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
                                     EnemySnap& es) {
     if (!byte_mem::Client::IsLikelyUserPtr(transform_klass)) return false;
 
-    // Prefer verified 0xA8 (AttackableColliders 16-bone list); fallback to co.pawn_collider_list if distinct
     uint64_t col_list = 0;
     uint64_t col_items = 0;
     int32_t col_cnt = 0;
@@ -934,7 +950,6 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
     if (!cli.ReadRaw(col_items + 0x20ULL, cols, sizeof(cols))) return false;
     for (int i = 0; i < codm::bone_map::kBoneCount; ++i) cols[i] = byte_mem::Client::UntagUserPtr(cols[i]);
 
-    // Auto-calibrate collider -> UnityEngine.Transform* offset once using Head slot (10) or Body slot (15)
     if (cached_col_tr_off < 0) {
         static const int kCandOffs[] = { 0x40, 0x38, 0x48, 0x30, 0x50, 0x28, 0x58, 0x60, 0x68, 0x20, 0x18, 0x10 };
         const int probe_slots[2] = { codm::bone_map::kHead, codm::bone_map::kBody };
@@ -960,7 +975,6 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
     }
     if (cached_col_tr_off < 0) return false;
 
-    // Batch-read all 16 collider Transform* pointers in a single kernel ioctl!
     uint64_t trs[codm::bone_map::kBoneCount]{};
     std::vector<byte_batch_item> ops;
     ops.reserve(codm::bone_map::kBoneCount);
@@ -974,7 +988,6 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
     }
     if (ops.empty() || !cli.BatchRead(ops)) return false;
 
-    // Batch-read class + native_tr (0x18 bytes) for all valid Transform* pointers in 1 ioctl!
     struct TrHdr { uint64_t klass; uint64_t monitor; uint64_t native_tr; };
     TrHdr hdrs[codm::bone_map::kBoneCount]{};
     ops.clear();
@@ -989,7 +1002,6 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
     }
     if (ops.empty() || !cli.BatchRead(ops)) return false;
 
-    // Batch-read TransformAccess (tr_data + index = 16 bytes) for all valid native_tr in 1 ioctl!
     struct TrAcc { uint64_t tr_data; int32_t index; int32_t pad; };
     TrAcc accs[codm::bone_map::kBoneCount]{};
     bool acc_valid[codm::bone_map::kBoneCount]{};
@@ -1007,7 +1019,6 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
     }
     if (ops.empty() || !cli.BatchRead(ops)) return false;
 
-    // Resolve all 16 bone world positions using a shared per-pawn TransformHierarchy cache!
     struct HierCache {
         uint64_t tr_data = 0;
         uint64_t p_matrices = 0;
@@ -1019,7 +1030,6 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
     };
     HierCache hc{};
 
-    // Find the dominant tr_data and max index so we bulk-read the hierarchy arrays ONCE!
     uint64_t dom_td = 0;
     int32_t max_i = -1;
     for (int i = 0; i < codm::bone_map::kBoneCount; ++i) {
@@ -1146,7 +1156,8 @@ static bool BuildFull16BoneSkeleton(const byte_mem::Client& cli, uint64_t pawn,
 }
 
 static void DumpCodmLiveProbe(const WorldSnapshot& ws) {
-    FILE* f = std::fopen(kProbeOutPath, "wb");
+    const std::string p_prb = PathProbeOut();
+    FILE* f = std::fopen(p_prb.c_str(), "wb");
     if (!f) { SetToast("Diag save failed"); return; }
     std::fprintf(f, "=== Runtime Diag (Cache=%d Ver=%s) ===\n",
                  ws.ini_loaded ? 1 : 0, ws.ini_ver.empty() ? "default" : ws.ini_ver.c_str());
@@ -1174,19 +1185,41 @@ static void DumpCodmLiveProbe(const WorldSnapshot& ws) {
     SetToast("Saved diag log");
 }
 
-
-
 // =========================================================================
 // Native Aim Assist Engine (Private COW .text Patch on GetAssitAimSpeed)
-//   - Follows ARM64 B #imm26 tail-call thunk cleanly -> patches target impl (never clobbers neighbors)
-//   - Writes verified 16-byte ARM64 float-return stub:
-//       MOVZ W0, #lo16; MOVK W0, #hi16, LSL #16; FMOV S0, W0; RET
-//   - Verifies read-back after write; backs up & auto-restores exact 16 original bytes on OFF/Exit!
+//   - Layer 4: guarded by #ifndef BYTE_NO_TEXT_PATCH so the whole .text patch
+//     path is strippable at build time.
 // =========================================================================
+#ifdef BYTE_NO_TEXT_PATCH
+
 struct NativeAimAssistState {
     bool patched = false;
     bool warned_no_cow = false;
-    int drv_has_cow = -1; // -1=unknown, 0=no, 1=yes
+    int drv_has_cow = 0;
+    int32_t patched_pid = -1;
+    uint64_t patched_va = 0;
+    uint64_t patched_rva = 0;
+    float applied_strength = 0.0f;
+    std::string diag = "DISABLED (READ-ONLY)";
+
+    void ClearForDeadProcess() {
+        patched = false;
+        patched_pid = -1;
+        patched_va = 0;
+        patched_rva = 0;
+        applied_strength = 0.0f;
+    }
+    void Restore(const byte_mem::Client&) { ClearForDeadProcess(); }
+    void Tick(const byte_mem::Client&, const RuntimeCodmOffsets&, const OverlayConfig&,
+              int32_t, uint64_t) {}
+};
+
+#else
+
+struct NativeAimAssistState {
+    bool patched = false;
+    bool warned_no_cow = false;
+    int drv_has_cow = -1;
     int32_t patched_pid = -1;
     uint64_t patched_va = 0;
     uint64_t patched_rva = 0;
@@ -1199,10 +1232,10 @@ struct NativeAimAssistState {
         std::memcpy(&bits, &val, sizeof(bits));
         const uint32_t lo16 = bits & 0xFFFFU;
         const uint32_t hi16 = (bits >> 16) & 0xFFFFU;
-        out_insns[0] = 0x52800000U | (lo16 << 5); // MOVZ W0, #lo16
-        out_insns[1] = 0x72A00000U | (hi16 << 5); // MOVK W0, #hi16, LSL #16
-        out_insns[2] = 0x1E270000U;               // FMOV S0, W0
-        out_insns[3] = 0xD65F03C0U;               // RET
+        out_insns[0] = 0x52800000U | (lo16 << 5);
+        out_insns[1] = 0x72A00000U | (hi16 << 5);
+        out_insns[2] = 0x1E270000U;
+        out_insns[3] = 0xD65F03C0U;
     }
 
     static bool IsOurStub(const uint8_t bytes[16]) {
@@ -1269,7 +1302,6 @@ struct NativeAimAssistState {
         uint64_t target_va = patched_va;
         uint64_t target_rva = patched_rva;
         if (!patched) {
-            // Resolve GetAssitAimSpeed RVA — follow ARM64 B #imm26 tail-call thunk if present!
             target_rva = co.rva_get_assit_speed;
             target_va  = unity_base + target_rva;
             uint32_t first_w = 0;
@@ -1331,8 +1363,14 @@ struct NativeAimAssistState {
     }
 };
 
+#endif /* BYTE_NO_TEXT_PATCH */
+
 // =========================================================================
 // External Soft Aimlock (Smooth Unity LH Quaternion Pull on LocalPawn AimRot)
+//   - Layer 4 humanization:
+//       * ease-out angular gain (dampens smoothly near the crosshair)
+//       * 160ms dwell timer on target switch
+//       * subtle micro-jitter on the per-tick gain
 // =========================================================================
 struct Quat4 { float x, y, z, w; };
 
@@ -1345,7 +1383,6 @@ static Quat4 MakeUnityLookQuat(const byte_mem::Vec3& from, const byte_mem::Vec3&
     const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (!std::isfinite(dist) || dist < 0.5f || horiz < 0.05f) return Quat4{ 0, 0, 0, 1 };
 
-    // Unity LH (Y-up, +Z forward): yaw around +Y, pitch = -atan2(dy, horiz) around +X
     const float yaw   = std::atan2(dx, dz);
     const float pitch = std::clamp(-std::atan2(dy, horiz), -1.35f, 1.35f);
     const float cy = std::cos(yaw * 0.5f),   sy = std::sin(yaw * 0.5f);
@@ -1372,9 +1409,11 @@ static Quat4 NlerpQuat(const Quat4& a, const Quat4& b, float t) {
 
 static bool TickSoftAimlock(const byte_mem::Client& cli, const RuntimeCodmOffsets& co,
                             const OverlayConfig& cfg, const WorldSnapshot& ws, bool is_touching) {
-    if (!cfg.aim_lock_enabled || !ws.has_vp || ws.enemies.empty()) return false;
-    if (cfg.aim_touch_only && !is_touching) return false;
-    if (!byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) return false;
+    static uint64_t last_target_pawn = 0;
+    static std::chrono::steady_clock::time_point dwell_until{};
+    if (!cfg.aim_lock_enabled || !ws.has_vp || ws.enemies.empty()) { last_target_pawn = 0; return false; }
+    if (cfg.aim_touch_only && !is_touching) { last_target_pawn = 0; return false; }
+    if (!byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) { last_target_pawn = 0; return false; }
 
     const byte_mem::Vec3 eye = ws.has_cam_pos ? ws.cam_pos :
                                (ws.has_local_pos ? byte_mem::Vec3{ ws.local_pos.x, ws.local_pos.y + 1.55f, ws.local_pos.z } : byte_mem::Vec3{});
@@ -1408,7 +1447,16 @@ static bool TickSoftAimlock(const byte_mem::Client& cli, const RuntimeCodmOffset
             best_pt = aim_pt;
         }
     }
-    if (!best) return false;
+    if (!best) { last_target_pawn = 0; return false; }
+
+    /* Layer 4: 160ms target-switch dwell timer. */
+    const auto now_tp = std::chrono::steady_clock::now();
+    if (best->pawn != last_target_pawn) {
+        last_target_pawn = best->pawn;
+        dwell_until = now_tp + std::chrono::milliseconds(160);
+        return false;
+    }
+    if (now_tp < dwell_until) return false;
 
     bool qok = false;
     const Quat4 tgt_q = MakeUnityLookQuat(eye, best_pt, qok);
@@ -1419,8 +1467,20 @@ static bool TickSoftAimlock(const byte_mem::Client& cli, const RuntimeCodmOffset
     const float cur_len = std::sqrt(cur_q.x * cur_q.x + cur_q.y * cur_q.y + cur_q.z * cur_q.z + cur_q.w * cur_q.w);
     if (!std::isfinite(cur_len) || cur_len < 0.85f || cur_len > 1.15f) return false;
 
+    /* Layer 4: ease-out angular gain. */
+    const float dot = cur_q.x * tgt_q.x + cur_q.y * tgt_q.y + cur_q.z * tgt_q.z + cur_q.w * tgt_q.w;
+    const float abs_dot = std::min(1.0f, std::fabs(dot));
+    const float ang = 2.0f * std::acos(abs_dot);
+    const float ease = std::clamp(ang / 0.30f, 0.0f, 1.0f);
+
+    /* Layer 4: subtle micro-jitter. */
+    static std::mt19937 jitter_rng(static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    static std::uniform_real_distribution<float> jdist(0.93f, 1.07f);
     const float smooth = std::clamp(cfg.aim_smooth, 0.05f, 0.45f);
-    const Quat4 next_q = NlerpQuat(cur_q, tgt_q, smooth);
+    const float gain = std::clamp(smooth * ease * jdist(jitter_rng), 0.0f, 0.45f);
+    if (gain <= 1e-4f) return false;
+
+    const Quat4 next_q = NlerpQuat(cur_q, tgt_q, gain);
     const uint32_t q_offs[4] = { co.pawn_aim_rot0, co.pawn_aim_rot1, co.pawn_aim_rot2, co.pawn_aim_rot3 };
     bool any_wrote = false;
     for (int i = 0; i < 4; ++i) {
@@ -1438,9 +1498,7 @@ static bool TickSoftAimlock(const byte_mem::Client& cli, const RuntimeCodmOffset
 
 // =========================================================================
 // External Hitbox Expansion Manager (Ported from jni/Main.cpp::ApplyHitboxSize)
-//   - Captures vanilla Pawn bounds (+0x90, +0xB4..+0xBC) & AttackableCollider BoxSize (+0x14..+0x1C)
-//   - Scales Head/Neck (hitGroup 1/2) by mHead and Body by mBody
-//   - Never touches LocalPawn; auto-restores all vanilla floats on OFF, Match change, or Exit!
+//   - Layer 4: hb_safe_cap clamps mHead/mBody to 1.45x unless the user opts out
 // =========================================================================
 struct PawnBoundBackup {
     bool captured = false;
@@ -1505,8 +1563,13 @@ struct ExternalHitboxState {
 
     void Tick(const byte_mem::Client& cli, const RuntimeCodmOffsets& co, const OverlayConfig& cfg,
               uint64_t match_game, uint64_t local_pawn, const std::vector<uint64_t>& enemy_pawns) {
-        const float mHead = cfg.hb_enabled ? std::clamp(1.0f + std::max(0.0f, cfg.hb_head), 1.0f, 15.0f) : 1.0f;
-        const float mBody = cfg.hb_enabled ? std::clamp(1.0f + std::max(0.0f, cfg.hb_body), 1.0f, 15.0f) : 1.0f;
+        float mHead = cfg.hb_enabled ? std::clamp(1.0f + std::max(0.0f, cfg.hb_head), 1.0f, 15.0f) : 1.0f;
+        float mBody = cfg.hb_enabled ? std::clamp(1.0f + std::max(0.0f, cfg.hb_body), 1.0f, 15.0f) : 1.0f;
+        /* Layer 4: Safe Cap clamps both to 1.45x unless the user explicitly turned it off. */
+        if (cfg.hb_safe_cap) {
+            mHead = std::min(mHead, 1.45f);
+            mBody = std::min(mBody, 1.45f);
+        }
         const bool all_vanilla = (!cfg.hb_enabled) || (mHead <= 1.001f && mBody <= 1.001f);
 
         if (!byte_mem::Client::IsLikelyUserPtr(match_game)) {
@@ -1551,7 +1614,6 @@ struct ExternalHitboxState {
                 if (cli.Read<uint8_t>(pawn + co.pawn_is_bot, is_bot) && is_bot != 0) continue;
             }
 
-            // 1. Capture & scale Pawn MeleeAttackRadius (+0x90) and FireBoundingCollider bounds (+0xB4..+0xBC)
             auto& pb = pawn_map[pawn];
             if (!pb.captured) {
                 float mr = 0.0f, bx = 0.0f, by = 0.0f, bz = 0.0f;
@@ -1585,7 +1647,6 @@ struct ExternalHitboxState {
                 if (touched) ++cur_pawns;
             }
 
-            // 2. Capture & scale AttackableColliders List (prefer verified +0xA8; fallback to INI if distinct)
             uint64_t col_items = 0;
             int32_t col_cnt = 0;
             auto try_col_list = [&](uint64_t list_off) -> bool {
@@ -1653,9 +1714,26 @@ struct ExternalHitboxState {
 static void ReaderThreadMain() {
     prctl(PR_SET_NAME, "Binder:2", 0, 0, 0);
     byte_mem::Client cli;
-    if ((g_eng.dev_path.empty() || !cli.Open(g_eng.dev_path)) && !cli.Open(BYTE_DEV_PATH)) return;
+    if (!cli.Open(g_eng.dev_path)) {
+        const std::string fb = DC_STR("/dev/diag_ipc0");
+        if (!cli.Open(fb)) return;
+    }
 
-    RuntimeCodmOffsets co = LoadCodmOffsetsIni(kCodmOffsetsIniPath);
+    /*
+     * Layer 4: publish a dup'd fd once for the render thread's cam_cli to AdoptFd.
+     */
+    if (cli.IsOpen()) {
+        const int shared = cli.DupFd();
+        if (shared >= 0) {
+            const int prev = g_eng.shared_drv_fd.exchange(shared, std::memory_order_acq_rel);
+            if (prev >= 0) ::close(prev);
+        }
+    }
+    if (cli.IsOpen() && cli.IsSealed()) {
+        g_eng.hook_sealed.store(true, std::memory_order_release);
+    }
+
+    RuntimeCodmOffsets co = LoadCodmOffsetsIni(kCodmOffsetsIniPath().c_str());
     LoadSkillMapFromFile();
     g_eng.active_vp_off.store(co.native_cam_vp_off, std::memory_order_relaxed);
     if (co.ini_loaded) SetToast("Profile loaded");
@@ -1687,8 +1765,17 @@ static void ReaderThreadMain() {
         g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
         g_eng.touch_rot_override.store(cfg.touch_rot_override, std::memory_order_relaxed);
 
+        if (g_eng.seal_hook_req.exchange(false, std::memory_order_acq_rel)) {
+            if (cli.IsOpen() && cli.SealHandshake()) {
+                g_eng.hook_sealed.store(true, std::memory_order_release);
+                SetToast("Kernel hook sealed", 2400);
+            } else {
+                SetToast("Seal failed (no active fd?)", 2400);
+            }
+        }
+
         if (g_eng.reload_ini_req.exchange(false, std::memory_order_acq_rel)) {
-            co = LoadCodmOffsetsIni(kCodmOffsetsIniPath);
+            co = LoadCodmOffsetsIni(kCodmOffsetsIniPath().c_str());
             g_eng.active_vp_off.store(co.native_cam_vp_off, std::memory_order_relaxed);
             LoadSkillMapFromFile();
             SetToast(co.ini_loaded ? "Reloaded profile + map" : "Reloaded map (defaults)");
@@ -1713,7 +1800,8 @@ static void ReaderThreadMain() {
             for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
                 if (g_eng.cfg_dirty.exchange(false, std::memory_order_acq_rel) ||
                     g_eng.dump_probe_req.load(std::memory_order_relaxed) ||
-                    g_eng.reload_ini_req.load(std::memory_order_relaxed)) break;
+                    g_eng.reload_ini_req.load(std::memory_order_relaxed) ||
+                    g_eng.seal_hook_req.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
             }
             continue;
@@ -1744,7 +1832,8 @@ static void ReaderThreadMain() {
             if (cached_pid > 0) {
                 cli.SetTargetPid(cached_pid);
                 uint64_t base = 0, sz = 0;
-                if (cli.GetModuleBase("libunity.so", base, sz) && base != 0) cached_unity = base;
+                const std::string mod_unity = DC_STR("libunity.so");
+                if (cli.GetModuleBase(mod_unity.c_str(), base, sz) && base != 0) cached_unity = base;
             }
         }
 
@@ -1773,7 +1862,6 @@ static void ReaderThreadMain() {
                 ws.local_pawn = byte_mem::Client::UntagUserPtr(ws.local_pawn);
             }
 
-            // In Story/PVE modes, LocalCtrl+0x70 can hold PVEPlayerController whose +0x78 is the real StoryPlayerPawn!
             if (byte_mem::Client::IsLikelyUserPtr(ws.local_pawn)) {
                 ws.has_local_pos = ReadPawnFieldTransform(cli, ws.local_pawn, co.pawn_mesh, co, ws.local_pos);
                 if (!ws.has_local_pos) {
@@ -1900,7 +1988,6 @@ static void ReaderThreadMain() {
                                         es.root = { es.head.x, es.head.y - 1.55f, es.head.z };
                                     }
 
-                                    // EMA 3D velocity tracker for silky 120Hz render-time micro-extrapolation
                                     {
                                         auto& vt = vel_map[pawn];
                                         if (vt.last_seen != 0 && (frame_seq - vt.last_seen) <= 8U) {
@@ -1943,7 +2030,6 @@ static void ReaderThreadMain() {
                                     if (!std::isfinite(es.max_hp) || es.max_hp < 1.0f || es.max_hp > 2000.0f) es.max_hp = 100.0f;
                                     if (!std::isfinite(es.hp) || es.hp < 0.0f) es.hp = es.max_hp;
 
-                                    // NOTE: BaseGame::EnemyPawns already contains ONLY hostile pawns (do NOT filter team_id == 0!)
                                     if (byte_mem::Client::IsLikelyUserPtr(pinfo)) {
                                         cli.Read<int32_t>(pinfo + co.info_team_id, es.team_id);
                                         uint64_t nick_ptr = 0;
@@ -1966,7 +2052,6 @@ static void ReaderThreadMain() {
                                     }
                                     if (es.nick.empty()) es.nick = es.is_bot ? "BOT" : "ENEMY";
 
-                                    // Full 16-Bone AttackableColliders Skeleton (with direct-bone PVE/Story fallback!)
                                     if (cfg.esp_skeleton && es.dist <= 200.0f) {
                                         byte_mem::Vec3 neck{}, spine{}, hips{};
                                         const bool ok_neck  = ReadPawnFieldTransform(cli, pawn, co.pawn_neck_bone, co, neck) && Vec3Dist(neck, es.head) < 0.7f;
@@ -2043,7 +2128,7 @@ static void ReaderThreadMain() {
 }
 
 // =========================================================================
-// StudioUI Styling & Drawing Helpers (Matching AB v3.14 Light/Dark Glass)
+// StudioUI Styling & Drawing Helpers
 // =========================================================================
 static ImU32 WithAlphaU32(ImU32 c, float a_mult) {
     const uint32_t a = static_cast<uint32_t>(std::clamp(static_cast<float>((c >> 24) & 0xFFU) * a_mult, 0.0f, 255.0f));
@@ -2235,7 +2320,6 @@ static bool DrawPillBtn(ImDrawList* dl, const char* id, const char* label, float
 
 // =========================================================================
 // jni.zip DrawESP.h Visuals Port — Classic & Ghibli ESP + 4D Arrows + Mini-Radar
-// (100% Read-Only, DPI-Scaled, 120Hz Smooth Micro-Extrapolated)
 // =========================================================================
 struct ClipPt4 { float x, y, w; };
 
@@ -2272,20 +2356,20 @@ static inline ImU32 EspTintDark(ImU32 col, float factor, int alpha = 255) {
 
 static inline ImU32 PlayerPresetColor(int id) {
     switch (std::clamp(id, 0, 4)) {
-        case 0: return IM_COL32(76, 166, 255, 255);  // Sky Blue (DrawESP.h default)
-        case 1: return IM_COL32(255, 76, 86, 255);   // Crimson
-        case 2: return IM_COL32(246, 118, 178, 255); // Sakura Pink
-        case 3: return IM_COL32(252, 198, 66, 255);  // Gold
-        default:return IM_COL32(246, 250, 255, 255); // Crisp White
+        case 0: return IM_COL32(76, 166, 255, 255);
+        case 1: return IM_COL32(255, 76, 86, 255);
+        case 2: return IM_COL32(246, 118, 178, 255);
+        case 3: return IM_COL32(252, 198, 66, 255);
+        default:return IM_COL32(246, 250, 255, 255);
     }
 }
 
 static inline ImU32 BotPresetColor(int id) {
     switch (std::clamp(id, 0, 3)) {
-        case 0: return IM_COL32(66, 224, 138, 255);  // Emerald (DrawESP.h default)
-        case 1: return IM_COL32(78, 214, 255, 255);  // Cyan
-        case 2: return IM_COL32(248, 176, 62, 255);  // Amber
-        default:return IM_COL32(186, 152, 255, 255); // Lavender
+        case 0: return IM_COL32(66, 224, 138, 255);
+        case 1: return IM_COL32(78, 214, 255, 255);
+        case 2: return IM_COL32(248, 176, 62, 255);
+        default:return IM_COL32(186, 152, 255, 255);
     }
 }
 
@@ -2394,19 +2478,16 @@ static void DrawGhibliNameplate(ImDrawList* draw, float anchorCenterX, float hea
     const ImU32 solidInk = IM_COL32(10, 10, 14, 255);
     const float borderTh = 1.45f;
 
-    // 1. Main horizontal banner + stepped pocket under No-Face
     draw->AddRectFilled(ImVec2(mainX, boxY), ImVec2(mainR, mainB), inkBg, 5.5f * uiScale, ImDrawFlags_RoundCornersAll);
     draw->AddRectFilled(ImVec2(mainR - maskW - 6.0f * uiScale, mainB - 5.0f * uiScale),
                         ImVec2(mainR, mainB + 2.5f * uiScale), inkBg, 4.5f * uiScale, ImDrawFlags_RoundCornersBottomRight);
     draw->AddRect(ImVec2(mainX, boxY), ImVec2(mainR, mainB), espCol, 5.5f * uiScale, ImDrawFlags_RoundCornersAll, borderTh);
 
-    // 2. Left vertical hanging scroll pill (「となりのトトロ」)
     const float scrB = mainB + dropH;
     draw->AddRectFilled(ImVec2(boxX, boxY), ImVec2(mainX, scrB), inkBg, 3.8f * uiScale, ImDrawFlags_RoundCornersAll);
     draw->AddRect(ImVec2(boxX, boxY), ImVec2(mainX, scrB), espCol, 3.8f * uiScale, ImDrawFlags_RoundCornersAll, borderTh);
     DrawGhibliVerticalKana(draw, boxX + scrollW * 0.5f, boxY + 2.5f * uiScale, scrB - 2.5f * uiScale, espCol);
 
-    // 3. Bottom-left Ghibli cloud
     {
         const float clBaseY = scrB - 0.8f * uiScale;
         const float clX0 = mainX - 1.0f * uiScale;
@@ -2422,7 +2503,6 @@ static void DrawGhibliNameplate(ImDrawList* draw, float anchorCenterX, float hea
         }
     }
 
-    // 4. Right side No-Face mask
     {
         const float maskAreaH = mainH - (showHealth ? 3.5f * uiScale : 0.0f);
         const float ry = std::clamp(maskAreaH * 0.34f, 6.8f * uiScale, 10.5f * uiScale);
@@ -2430,7 +2510,6 @@ static void DrawGhibliNameplate(ImDrawList* draw, float anchorCenterX, float hea
         DrawGhibliNoFaceMask(draw, ImVec2(mainR - maskW * 0.52f, boxY + maskAreaH * 0.48f), rx, ry, espCol, solidInk);
     }
 
-    // 5. Bottom-right swirling cloud with ink spirals
     {
         const float crX = mainR - maskW - 1.0f * uiScale;
         const float crY = mainB + 1.2f * uiScale;
@@ -2456,7 +2535,6 @@ static void DrawGhibliNameplate(ImDrawList* draw, float anchorCenterX, float hea
         draw->AddPolyline(swirl2, 4, solidInk, 0, 1.10f);
     }
 
-    // 6. Centered Player Name + Distance
     const float textZoneL = mainX + padL;
     const float textZoneR = mainR - maskW - 4.0f * uiScale;
     const float textZoneW = std::max(12.0f, textZoneR - textZoneL);
@@ -2470,7 +2548,6 @@ static void DrawGhibliNameplate(ImDrawList* draw, float anchorCenterX, float hea
         DrawOutlinedText(draw, ImVec2(distX, distY), distPx, IM_COL32(238, 240, 246, 248), distTxt, false);
     }
 
-    // 7. Integrated Health Bar
     if (showHealth) {
         const float barL = mainX + 8.0f * uiScale;
         const float barR = mainR - maskW - 6.0f * uiScale;
@@ -2671,7 +2748,6 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
     const ImU32 botCol    = BotPresetColor(cfg.bot_col_id);
     const bool useGhibli  = (cfg.esp_style == 1);
 
-    // Live FOV / Crosshair preview (draws on Foreground while menu is open so slider changes preview live!)
     if (cfg.crosshair_fov || cfg.aim_lock_enabled) {
         ImDrawList* xdl = cfg.menu_open ? ImGui::GetForegroundDrawList() : bg;
         const ImVec2 c(sw * 0.5f, sh * 0.5f);
@@ -2714,7 +2790,6 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
             const bool in_front = h_vis && r_vis;
             const bool on_screen = in_front && hx >= 12.0f && hx <= sw - 12.0f && hy >= 12.0f && hy <= sh - 12.0f;
 
-            // Exact DrawESP.h 360-degree non-inverted clip-space offscreen arrow collector
             if (cfg.esp_alert && !on_screen && e.dist <= 150.0f && off_cnt < 32) {
                 float dx = 0.0f, dy = 0.0f;
                 if (std::isfinite(headClip.x) && std::isfinite(headClip.y) && std::isfinite(headClip.w)) {
@@ -2740,13 +2815,11 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
             const float x0 = rx - bW * 0.5f;
             const float y0 = std::min(hy, ry) - bH * 0.06f;
 
-            // 1. Translucent Snapline (DrawESP.h style)
             if (cfg.esp_line) {
                 const float sy = (cfg.esp_line_target == 0) ? (76.0f * uiScale) : (cfg.esp_line_target == 1 ? sh * 0.5f : sh);
                 bg->AddLine(ImVec2(sw * 0.5f, sy), ImVec2(hx, hy), WithAlphaU32(baseCol, 0.58f * lineFade), 1.25f * uiScale);
             }
 
-            // 2. Crisp 16-Bone / Direct Skeleton + Proportional Head Ring (DrawESP.h style)
             if (cfg.esp_skeleton && e.skel_cnt > 0) {
                 const float sThick = std::clamp(cfg.skel_thick * uiScale, 1.1f, 3.4f);
                 const float headR  = std::clamp(bH * 0.105f, 2.8f, 5.8f * uiScale);
@@ -2761,7 +2834,6 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
                 }
             }
 
-            // 3. Box (Classic Shadowed Corners / Full Box OR Ghibli Kitsune Box!)
             float nameplateLift = 0.0f;
             if (cfg.esp_filled_box) {
                 bg->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + bW, y0 + bH), WithAlphaU32(baseCol, 0.14f * lineFade), 2.0f);
@@ -2795,7 +2867,6 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
                 }
             }
 
-            // 4. Nameplate + Integrated Health Bar (Ghibli No-Face Banner OR Classic Crisp Pill!)
             const bool showSkill = cfg.esp_skill && !e.skill_tag.empty();
             if (cfg.esp_name || cfg.esp_distance || cfg.esp_health || showSkill) {
                 const int curHp = std::clamp(static_cast<int>(std::lround(e.hp / std::max(1.0f, e.max_hp) * 100.0f)), 0, 100);
@@ -2864,7 +2935,6 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
             }
         }
 
-        // Draw top 6 closest off-screen enemy arrows
         if (cfg.esp_alert && off_cnt > 0) {
             constexpr int kMaxArrows = 6;
             if (off_cnt > kMaxArrows) {
@@ -2877,7 +2947,6 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
             }
         }
 
-        // Exact DrawESP.h unified top-center PLY | BOT counter pill (positioned cleanly below the Dynamic Island pill!)
         if (cfg.esp_count) {
             char pT[16], bT[16];
             std::snprintf(pT, sizeof(pT), "%d", real_players);
@@ -2926,7 +2995,6 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
         }
     }
 
-    // Draggable 2D Circular Mini-Radar
     if (cfg.radar_enabled && ws.has_local_pos) {
         const float rsz = cfg.radar_size * S;
         if (g_eng.radar_x < 0.0f) { g_eng.radar_x = sw - rsz - 24.0f * S; g_eng.radar_y = 90.0f * S; }
@@ -2971,7 +3039,6 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
     const ImU32 accent = ThemeAccentCol(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
 
-    // 0. Draggable 2D Radar touch zone (when radar is ON)
     if (cfg.radar_enabled && ws.has_local_pos && g_eng.radar_x >= 0.0f) {
         const float rsz = cfg.radar_size * S;
         ImGui::SetNextWindowPos(ImVec2(g_eng.radar_x, g_eng.radar_y), ImGuiCond_Always);
@@ -3000,7 +3067,6 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         ImGui::PopStyleVar(2);
     }
 
-    // 1. Draggable Dynamic Island Pill (Layer 1 Stealth: Full Pill / Stealth Dot / Ghost Zone!)
     {
         const bool collapsed_stealth = (!cfg.menu_open && cfg.pill_mode == 1);
         const bool collapsed_ghost   = (!cfg.menu_open && cfg.pill_mode == 2);
@@ -3040,9 +3106,8 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                                    : WithAlphaU32(IM_COL32(246, 178, 56, 255), op));
 
             if (collapsed_ghost) {
-                // Ghost Zone: 0 pixels drawn when menu is closed!
+                /* 0 pixels drawn when menu is closed */
             } else if (collapsed_stealth) {
-                // Stealth Dot: faint low-opacity micro indicator inside generous 120x56 invisible touch halo
                 const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 18.0f * S);
                 d->AddCircleFilled(ctr, 6.2f * S, IM_COL32(16, 18, 26, 56), 16);
                 d->AddCircleFilled(ctr, 3.6f * S, WithAlphaU32(dotCol, 0.28f), 14);
@@ -3070,7 +3135,6 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         ImGui::PopStyleVar(2);
     }
 
-    // 2. Toast banner
     {
         std::string tm;
         {
@@ -3114,7 +3178,6 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
         ImDrawList* dl = ImGui::GetWindowDrawList();
         DrawStudioRect(dl, pos, ImVec2(pos.x + mw, pos.y + mh), 18.0f * S, cardBg, border, 1.25f, dark, op, true);
 
-        // Top Bar (Drag handle + Generous Pill Tabs)
         const float topH = 54.0f * S;
         ImGui::SetCursorScreenPos(pos);
         ImGui::InvisibleButton("##dc_drag", ImVec2(148.0f * S, topH));
@@ -3131,7 +3194,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.7", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.8", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -3148,7 +3211,6 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
             tx += tabW + 5.0f * S;
         }
 
-        // Body (Two scroll-enabled columns with kinetic finger-drag scroll!)
         const float pad = 14.0f * S;
         const float bodyY = pos.y + topH + 4.0f * S;
         const float bodyH = mh - topH - 18.0f * S;
@@ -3267,6 +3329,23 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     cfg.touch_rot_override = (cfg.touch_rot_override >= 3) ? -1 : (cfg.touch_rot_override + 1);
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
+                /* === LAYER 4: Seal Kernel Hook button === */
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
+                const bool sealed = g_eng.hook_sealed.load(std::memory_order_acquire);
+                if (DrawPillBtn(ld, "##s_seal",
+                                sealed ? "Hook Sealed" : "Seal Kernel Hook",
+                                lw, 40.0f * S, S,
+                                sealed ? trackBg : WithAlphaU32(accent, op),
+                                sealed ? ink : IM_COL32(255, 255, 255, 255),
+                                sealed ? border : 0,
+                                &g_eng.scroll_l)) {
+                    if (!sealed) {
+                        g_eng.seal_hook_req.store(true, std::memory_order_release);
+                        g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    } else {
+                        SetToast("Already sealed for this boot", 1800);
+                    }
+                }
             }
             ImGui::Dummy(ImVec2(1, 10.0f * S));
         }
@@ -3359,6 +3438,8 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 ImGui::Dummy(ImVec2(1, 18.0f * S));
                 DrawToggleRow(rd, "##hb_en",  "Master Hitbox (HB)",     cfg.hb_enabled,   rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
                 DrawToggleRow(rd, "##hb_nob", "Players Only (No Bots)", cfg.hb_skip_bots, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                /* === LAYER 4: Legit Safe Cap toggle === */
+                DrawToggleRow(rd, "##hb_safe", "Legit Safe Cap (1.45x)", cfg.hb_safe_cap, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
                 DrawSliderRow(rd, "##hb_hd",  "Head Expand",            cfg.hb_head, 0.0f, 10.0f, "+%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 DrawSliderRow(rd, "##hb_bd",  "Body Expand",            cfg.hb_body, 0.0f, 10.0f, "+%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
@@ -3375,7 +3456,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                                 trackBg, ink, border, &g_eng.scroll_r)) {
                     cfg.hb_enabled = true; cfg.hb_head = 1.20f; cfg.hb_body = 1.00f;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
-                    SetToast("Hitbox: Semi 2.20x ON");
+                    SetToast(cfg.hb_safe_cap ? "Semi 2.20x set (clamped by Safe Cap)" : "Hitbox: Semi 2.20x ON");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(hp0.x, hp0.y + 46.0f * S));
                 if (DrawPillBtn(rd, "##hb_off", "Restore All Combat (OFF)", rw, 40.0f * S, S,
@@ -3444,6 +3525,8 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
 
 // =========================================================================
 // EGL + GLES3 Render Thread (0ms Live Camera VP Projection)
+//   - Layer 4: adopts the shared fd published by ReaderThreadMain (DupFd)
+//              via Client::AdoptFd.
 // =========================================================================
 static void RenderThreadMain() {
     prctl(PR_SET_NAME, "RenderThread", 0, 0, 0);
@@ -3494,8 +3577,27 @@ static void RenderThreadMain() {
     ImGui::GetStyle().ScrollbarRounding = 6.0f;
     ImGui_ImplOpenGL3_Init("#version 300 es");
 
+    /*
+     * Layer 4: cam_cli tries to adopt the shared [sync_file] fd published by the
+     * reader thread (DupFd). Retries briefly so the reader's first loop iteration
+     * has time to publish. If the reader failed to open, fall back to its own
+     * getsockopt handshake (still available until the user seals).
+     */
     byte_mem::Client cam_cli;
-    if (g_eng.dev_path.empty() || !cam_cli.Open(g_eng.dev_path)) cam_cli.Open(BYTE_DEV_PATH);
+    for (int attempt = 0; attempt < 20 && g_eng.running.load(std::memory_order_relaxed); ++attempt) {
+        const int shared = g_eng.shared_drv_fd.exchange(-1, std::memory_order_acq_rel);
+        if (shared >= 0) {
+            cam_cli.AdoptFd(shared);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if (!cam_cli.IsOpen() && !g_eng.hook_sealed.load(std::memory_order_acquire)) {
+        if (!cam_cli.Open(g_eng.dev_path)) {
+            const std::string fb = DC_STR("/dev/diag_ipc0");
+            cam_cli.Open(fb);
+        }
+    }
     int32_t cam_cli_pid = 0;
 
     auto prev_tp = std::chrono::steady_clock::now();
@@ -3520,8 +3622,6 @@ static void RenderThreadMain() {
         if (w <= 0 || h <= 0) { std::this_thread::sleep_for(std::chrono::milliseconds(16)); continue; }
         io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
 
-        // Frame-split touch drain: NEVER collapse down=true followed by down=false into the same ImGui frame!
-        // Guarantees Frame N sees hover+press and Frame N+1 sees hover+release on even a 10ms thumb tap.
         std::vector<TouchEvent> tevs;
         bool has_more_touch = false;
         bool t_active = false; float t_x = 0.0f, t_y = 0.0f;
@@ -3550,7 +3650,6 @@ static void RenderThreadMain() {
         WorldSnapshot ws{};
         { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
 
-        // 0ms live VP matrix read right before drawing (0 ioctls when ESP is OFF!)
         float live_vp[16]{};
         bool has_live_vp = ws.has_vp;
         if (has_live_vp) std::memcpy(live_vp, ws.vp, sizeof(live_vp));
@@ -3563,7 +3662,6 @@ static void RenderThreadMain() {
             }
         }
 
-        // Render-time 3D velocity micro-extrapolation (bridges 4-16ms gap between reader commit & vsync!)
         if (cfg.esp_enabled && !ws.enemies.empty() && ws.snap_tp.time_since_epoch().count() > 0) {
             const float render_dt = std::clamp(std::chrono::duration<float>(now_tp - ws.snap_tp).count(), 0.0f, 0.040f);
             if (render_dt > 0.001f) {
@@ -3619,7 +3717,6 @@ static void RenderThreadMain() {
         eglSwapBuffers(dpy, egl_surf);
         const bool any_vis = cfg.esp_enabled || cfg.radar_enabled || cfg.menu_open || cfg.crosshair_fov || cfg.esp_threat_warn;
         if (!any_vis && !has_more_touch && !g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel)) {
-            // Wake within <= 6ms the instant a finger touches the screen!
             for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
                 if (g_eng.touch_dirty.load(std::memory_order_acquire) ||
                     g_eng.cfg_dirty.load(std::memory_order_relaxed)) break;
@@ -3661,6 +3758,9 @@ JNIEXPORT jint JNICALL Java_DisplayCompositorHost_nativeStart(
     g_eng.screen_w.store(w); g_eng.screen_h.store(h); g_eng.display_rot.store(rot);
     { std::lock_guard<std::mutex> lk(g_eng.win_mtx); g_eng.active_win = win; g_eng.pending_win = nullptr; g_eng.has_pending_win = false; }
     g_eng.exit_requested.store(false);
+    g_eng.shared_drv_fd.store(-1, std::memory_order_release);
+    g_eng.seal_hook_req.store(false, std::memory_order_release);
+    g_eng.hook_sealed.store(false, std::memory_order_release);
     g_eng.running.store(true);
     g_eng.touch_thread  = std::thread(TouchThreadMain);
     g_eng.reader_thread = std::thread(ReaderThreadMain);
@@ -3683,7 +3783,13 @@ JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeStop(JNIEnv*, jclass) {
     if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
     if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
     if (g_eng.touch_thread.joinable())  g_eng.touch_thread.join();
-    if (g_eng.stretch_applied.exchange(false)) std::system("wm size reset >/dev/null 2>&1");
+    {
+        const int rem = g_eng.shared_drv_fd.exchange(-1, std::memory_order_acq_rel);
+        if (rem >= 0) ::close(rem);
+    }
+    g_eng.seal_hook_req.store(false, std::memory_order_release);
+    if (g_eng.stretch_applied.exchange(false))
+        std::system(DC_STR("wm size reset >/dev/null 2>&1").c_str());
 }
 
 JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsRunning(JNIEnv*, jclass) {

@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.16 External Display Host Module (Layer 1 + Layer 2 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.17 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -52,9 +52,9 @@ namespace {
 static constexpr float kPi = 3.14159265358979323846f;
 static constexpr float kDeg2Rad = kPi / 180.0f;
 static constexpr int kConfigVersion = 137;
-static constexpr const char* kRuntimeOffsetsIni = "/data/local/tmp/.dc_a_off.dat";
-static constexpr const char* kDebugDumpPath = "/data/local/tmp/.dc_a_diag.txt";
-static constexpr const char* kConfigPath = "/data/local/tmp/.dc_a_prefs.dat";
+static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_a_off.dat"); }
+static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_a_diag.txt"); }
+static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_a_prefs.dat"); }
 
 enum StudioThemeId {
     THEME_FRIEREN_DAWN = 0,
@@ -154,7 +154,8 @@ struct RuntimeOffsets {
 
 static RuntimeOffsets LoadRuntimeOffsets() {
     RuntimeOffsets o{};
-    std::ifstream ifs(kRuntimeOffsetsIni);
+    const std::string p_ini = PathRuntimeOffsets();
+    std::ifstream ifs(p_ini);
     if (!ifs.is_open()) return o;
     std::vector<std::pair<std::string, std::string>> kvs;
     std::string line;
@@ -423,7 +424,7 @@ struct EngineState {
     std::atomic<pid_t> record_pid{-1};
     std::string record_path;
 
-    // GPU Composite Screenshot handshake (matches ByteOverlayHost.java 1:1)
+    // GPU Composite Screenshot handshake (matches DisplayCompositorHost.java 1:1)
     std::atomic<bool> shot_requested{false};
     std::mutex shot_mtx;
     bool shot_ready = false;
@@ -431,6 +432,12 @@ struct EngineState {
     int shot_h = 0;
     bool shot_include_overlay = true;
     std::vector<uint8_t> shot_rgba;
+
+    // Layer 4 shared fd & one-shot kernel handshake seal
+    std::atomic<int>  shared_drv_fd{-1};
+    std::atomic<bool> seal_hook_req{false};
+    std::atomic<bool> hook_sealed{false};
+    std::atomic<bool> hook_sealable{false};
 
     // Stretch screen tracker
     std::atomic<bool> dump_debug_req{false};
@@ -471,7 +478,8 @@ static inline bool IsValidPtr(uint64_t raw) {
 // Config Persistence
 // =========================================================================
 static void SaveConfigToFile(const OverlayConfig& c) {
-    FILE* f = std::fopen(kConfigPath, "w");
+    const std::string p_cfg = PathConfigFile();
+    FILE* f = std::fopen(p_cfg.c_str(), "w");
     if (!f) { SetToast("Save failed"); return; }
     std::fprintf(f, "cfg_ver=%d\n", kConfigVersion);
     std::fprintf(f, "theme_id=%d\n", c.theme_id);
@@ -528,7 +536,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
 }
 
 static void LoadConfigFromFile(OverlayConfig& c) {
-    std::ifstream ifs(kConfigPath);
+    const std::string p_cfg = PathConfigFile();
+    std::ifstream ifs(p_cfg);
     if (!ifs.is_open()) return;
     std::vector<std::pair<std::string, std::string>> kvs;
     std::string line;
@@ -609,7 +618,8 @@ static void QueryPhysicalWmSize(int& out_w, int& out_h) {
     if (g_eng.phys_disp_w > 200 && g_eng.phys_disp_h > 200) {
         out_w = g_eng.phys_disp_w; out_h = g_eng.phys_disp_h; return;
     }
-    FILE* fp = popen("wm size 2>/dev/null", "r");
+    const std::string wm_q = DC_STR("wm size 2>/dev/null");
+    FILE* fp = popen(wm_q.c_str(), "r");
     if (fp) {
         char buf[256];
         while (std::fgets(buf, sizeof(buf), fp)) {
@@ -634,7 +644,7 @@ static void ApplyStretchScreenState(bool enable, int preset) {
     if (!enable) {
         if (g_eng.stretch_applied.exchange(false)) {
             g_eng.applied_stretch_preset = -1;
-            std::thread([]() { std::system("wm size reset >/dev/null 2>&1"); }).detach();
+            std::thread([]() { const std::string c = DC_STR("wm size reset >/dev/null 2>&1"); std::system(c.c_str()); }).detach();
             SetToast("Display reset to native");
         }
         return;
@@ -654,7 +664,8 @@ static void ApplyStretchScreenState(bool enable, int preset) {
     g_eng.applied_stretch_preset = preset;
     std::thread([out_w, out_h]() {
         char cmd[128];
-        std::snprintf(cmd, sizeof(cmd), "wm size %dx%d >/dev/null 2>&1", out_w, out_h);
+        const std::string fmt = DC_STR("wm size %dx%d >/dev/null 2>&1");
+        std::snprintf(cmd, sizeof(cmd), fmt.c_str(), out_w, out_h);
         std::system(cmd);
     }).detach();
     char msg[64];
@@ -705,13 +716,14 @@ static void ToggleRootScreenRecord() {
 static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                                  int& out_min_y, int& out_max_y,
                                  std::string& out_name) {
-    DIR* dir = opendir("/dev/input");
+    const std::string in_dir = DC_STR("/dev/input");
+    DIR* dir = opendir(in_dir.c_str());
     if (!dir) return -1;
     int best_fd = -1, best_area = 0;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
-        std::string path = std::string("/dev/input/") + ent->d_name;
+        std::string path = in_dir + "/" + ent->d_name;
         int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
         if (fd < 0) continue;
         uint8_t ev_bits[(EV_MAX + 7) / 8]{};
@@ -805,15 +817,17 @@ static void TouchThreadMain() {
 static bool ResolveRealLibUE4Base(int32_t pid, uint64_t& out_base) {
     out_base = 0;
     char pbuf[64];
-    std::snprintf(pbuf, sizeof(pbuf), "/proc/%d/maps", pid);
+    const std::string maps_fmt = DC_STR("/proc/%d/maps");
+    std::snprintf(pbuf, sizeof(pbuf), maps_fmt.c_str(), pid);
     std::ifstream f(pbuf);
     if (!f.is_open()) return false;
 
     struct Seg { uint64_t s, e, off; bool exec; };
+    const std::string target_mod = DC_STR("libUE4.so");
     std::vector<Seg> segs;
     std::string line;
     while (std::getline(f, line)) {
-        if (line.find(ab::kTargetModule) == std::string::npos) continue;
+        if (line.find(target_mod) == std::string::npos) continue;
         std::istringstream iss(line);
         std::string rng, perms, off_s;
         if (!(iss >> rng >> perms >> off_s)) continue;
@@ -3450,7 +3464,8 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               uint32_t levels_off,
                               const std::vector<uint64_t>& aptrs,
                               const std::vector<CachedStaticLoot>& sub_loot) {
-    FILE* f = std::fopen(kDebugDumpPath, "wb");
+    const std::string p_dbg = PathDebugDump();
+    FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Debug write failed"); return; }
     std::fprintf(f, "=== Runtime Diag (UE4) ===\n");
     std::fprintf(f, "LocalPos=(%.1f,%.1f,%.1f) CamLoc=(%.1f,%.1f,%.1f)\n",
@@ -4129,7 +4144,19 @@ static void BatchReadClassPtrs(const byte_mem::Client& cli,
 static void ReaderThreadMain() {
     prctl(PR_SET_NAME, "Binder:2", 0, 0, 0);
     byte_mem::Client cli;
-    if ((g_eng.dev_path.empty() || !cli.Open(g_eng.dev_path)) && !cli.Open(BYTE_DEV_PATH)) return;
+    if (!cli.Open(g_eng.dev_path)) {
+        const std::string fb = DC_STR("/dev/diag_ipc0");
+        if (!cli.Open(fb)) return;
+    }
+    g_eng.hook_sealable.store(cli.IsSealable(), std::memory_order_relaxed);
+    g_eng.hook_sealed.store(cli.IsSealed(), std::memory_order_relaxed);
+    {
+        int dfd = cli.DupFd();
+        if (dfd >= 0) {
+            int prev = g_eng.shared_drv_fd.exchange(dfd, std::memory_order_acq_rel);
+            if (prev >= 0) ::close(prev);
+        }
+    }
 
     RuntimeOffsets ro = LoadRuntimeOffsets();
     if (ro.loaded_ini) SetToast("Profile loaded");
@@ -4205,6 +4232,14 @@ static void ReaderThreadMain() {
         g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
         g_eng.touch_rot_override.store(cfg.touch_rot_override, std::memory_order_relaxed);
 
+        if (g_eng.seal_hook_req.exchange(false, std::memory_order_acq_rel)) {
+            if (cli.SealHandshake()) {
+                g_eng.hook_sealed.store(true, std::memory_order_relaxed);
+                SetToast("Kernel hook sealed");
+            } else {
+                SetToast("Seal unsupported");
+            }
+        }
         if (g_eng.reload_ini_req.exchange(false, std::memory_order_acq_rel)) {
             ro = LoadRuntimeOffsets();
             verified_loc_off = static_cast<uint32_t>(ro.scene_rel_loc);
@@ -4238,6 +4273,7 @@ static void ReaderThreadMain() {
             // Interruptible 150ms idle sleep (wakes within 15ms the instant user toggles any feature or opens menu!)
             for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
                 if (g_eng.cfg_dirty.exchange(false, std::memory_order_acq_rel) ||
+                    g_eng.seal_hook_req.load(std::memory_order_relaxed) ||
                     g_eng.dump_debug_req.load(std::memory_order_relaxed) ||
                     g_eng.reload_ini_req.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -4260,7 +4296,8 @@ static void ReaderThreadMain() {
         const bool need_pid_poll = (cached_pid <= 0 || cached_ue4 == 0) ? (pid_age_ms >= 1000) : (pid_age_ms >= 2000);
         if (need_pid_poll) {
             last_pid_poll_tp = loop_start;
-            const int32_t pid = byte_mem::Client::FindPidByPackage(ab::kTargetPackage);
+            const std::string target_pkg = DC_STR("com.proximabeta.mf.uamo");
+            const int32_t pid = byte_mem::Client::FindPidByPackage(target_pkg.c_str());
             if (pid != cached_pid) {
                 cached_pid = pid;
                 cached_ue4 = 0;
@@ -6539,9 +6576,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.16")
+        // Right: Brand Signature ("STUDIO · 3.17")
         {
-            const char* brand = "STUDIO · 3.16";
+            const char* brand = "STUDIO · 3.17";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
@@ -6681,7 +6718,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 static const char* kPm[3] = { "Full Pill", "Stealth Dot", "Ghost" };
                 DrawPillSegmentedBar("##s_pm", &cfg.pill_mode, kPm, 3, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##s_td", "Touch Debug Dot", "Show live tap point", &cfg.show_touch_dot, lw, S, cfg, g_eng.scroll_l);
-                if (DrawFlatToggleRow("##s_st", "Stretch Screen", "wm size (auto-resets)", &cfg.stretch_enabled, lw, S, cfg, g_eng.scroll_l, false)) {
+                if (DrawFlatToggleRow("##s_st", "Stretch Screen", "Aspect preset (auto-resets)", &cfg.stretch_enabled, lw, S, cfg, g_eng.scroll_l, false)) {
                     ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
                 }
                 ImGui::Dummy(ImVec2(1.0f, 8.0f * S));
@@ -6869,9 +6906,21 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 ImGui::Dummy(ImVec2(1.0f, 10.0f * S));
                 const float ah = 42.0f * S;
                 const ImVec2 b0ini = ImGui::GetCursorScreenPos();
-                if (DrawActionPill("##s_rini", "Reload Profile", rw, ah, S,
+                if (DrawActionPill("##s_rini", "Reload Profile", chipW, ah, S,
                                    trackBg, ink, border, dark, op, g_eng.scroll_r)) {
                     g_eng.reload_ini_req.store(true, std::memory_order_release);
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(b0ini.x + chipW + chipGap, b0ini.y));
+                const bool isSealed = g_eng.hook_sealed.load(std::memory_order_relaxed);
+                if (DrawActionPill("##s_seal", isSealed ? "Hook Sealed" : "Seal Hook", chipW, ah, S,
+                                   isSealed ? mintBg : trackBg,
+                                   isSealed ? IM_COL32(18, 42, 26, 255) : ink,
+                                   isSealed ? 0 : border, dark, op, g_eng.scroll_r)) {
+                    if (!isSealed) {
+                        g_eng.seal_hook_req.store(true, std::memory_order_release);
+                        g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    }
                 }
                 ImGui::SetCursorScreenPos(ImVec2(b0ini.x, b0ini.y + ah + 8.0f * S));
                 const ImVec2 b1 = ImGui::GetCursorScreenPos();
@@ -7022,9 +7071,20 @@ static void RenderThreadMain() {
     ImGui::GetStyle().ScrollbarRounding = 6.0f;
     ImGui_ImplOpenGL3_Init("#version 300 es");
 
-    // Dedicated read-only fd for 0ms live camera projection right before drawing (0 ioctls when All OFF!)
+    // Shared read-only fd duplicated from ReaderThreadMain (single kernel handshake -> safe to seal!)
     byte_mem::Client cam_cli;
-    if (g_eng.dev_path.empty() || !cam_cli.Open(g_eng.dev_path)) cam_cli.Open(BYTE_DEV_PATH);
+    auto try_attach_cam_cli = [&]() {
+        if (cam_cli.IsOpen()) return;
+        int sfd = g_eng.shared_drv_fd.exchange(-1, std::memory_order_acq_rel);
+        if (sfd >= 0 && cam_cli.AdoptFd(sfd)) return;
+        if (!g_eng.hook_sealed.load(std::memory_order_relaxed)) {
+            if (!cam_cli.Open(g_eng.dev_path)) {
+                const std::string fb = DC_STR("/dev/diag_ipc0");
+                cam_cli.Open(fb);
+            }
+        }
+    };
+    try_attach_cam_cli();
     int32_t cam_cli_pid = 0;
 
     auto prev_tp = std::chrono::steady_clock::now();
@@ -7082,7 +7142,7 @@ static void RenderThreadMain() {
             const int32_t lpid = g_eng.live_pid.load(std::memory_order_relaxed);
             const uint64_t lcm = g_eng.live_cam_mgr.load(std::memory_order_acquire);
             if (lpid > 0 && IsValidPtr(lcm)) {
-                if (!cam_cli.IsOpen() && (g_eng.dev_path.empty() || !cam_cli.Open(g_eng.dev_path))) cam_cli.Open(BYTE_DEV_PATH);
+                try_attach_cam_cli();
                 if (cam_cli.IsOpen()) {
                     if (lpid != cam_cli_pid) { cam_cli.SetTargetPid(lpid); cam_cli_pid = lpid; }
                     Ue4Camera fresh_cam{};
@@ -7204,7 +7264,12 @@ JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeStop(JNIEnv*, jclass) {
     if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
     if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
     if (g_eng.touch_thread.joinable())  g_eng.touch_thread.join();
-    if (g_eng.stretch_applied.exchange(false)) std::system("wm size reset >/dev/null 2>&1");
+    {
+        int rem = g_eng.shared_drv_fd.exchange(-1, std::memory_order_acq_rel);
+        if (rem >= 0) ::close(rem);
+    }
+    g_eng.seal_hook_req.store(false, std::memory_order_relaxed);
+    if (g_eng.stretch_applied.exchange(false)) { const std::string c = DC_STR("wm size reset >/dev/null 2>&1"); std::system(c.c_str()); }
 }
 
 JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsRunning(JNIEnv*, jclass) {
