@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.19 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.20 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -962,8 +962,11 @@ struct GlobalReflectionCache {
     bool     has_owner        = false;
     uint32_t actor_hidden_off = 0;
     uint8_t  actor_hidden_mask= 0;
-    uint32_t scene_attach_off = static_cast<uint32_t>(ab::kSceneAttachParent);
-    bool     has_attach       = false;
+    uint32_t scene_attach_off  = static_cast<uint32_t>(ab::kSceneAttachParent);
+    bool     has_attach        = false;
+    uint32_t scene_rel_loc_off = static_cast<uint32_t>(ab::kSceneRelLocation);
+    uint32_t scene_rel_rot_off = static_cast<uint32_t>(ab::kSceneRelRotation);
+    bool     has_scene_rot     = false;
     uint32_t char_mesh_off    = static_cast<uint32_t>(ab::kCharacterMesh);
     uint32_t skel_mesh_asset_off = 0;
     uint32_t pc_player_state_off = 0;
@@ -1100,9 +1103,16 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
         if (cli.Read<uint64_t>(local_root + ab::kUObjectClassPrivate, rcls) && IsValidPtr(rcls)) {
             ScanClassFFields(cli, fn, rcls, 6,
                 [&](const std::string& cls_nm, const std::string& pnm, const std::string&, uint32_t off, uint8_t) {
-                    if (cls_nm == "SceneComponent" && pnm == "AttachParent") {
-                        gr.scene_attach_off = off;
-                        gr.has_attach = true;
+                    if (cls_nm == "SceneComponent") {
+                        if (pnm == "AttachParent") {
+                            gr.scene_attach_off = off;
+                            gr.has_attach = true;
+                        } else if (pnm == "RelativeLocation") {
+                            gr.scene_rel_loc_off = off;
+                        } else if (pnm == "RelativeRotation") {
+                            gr.scene_rel_rot_off = off;
+                            gr.has_scene_rot = true;
+                        }
                     }
                 });
         }
@@ -1472,13 +1482,16 @@ static bool BuildMeshWorldFromRoot(const byte_mem::Client& cli, uint64_t root, u
                                    const float* fallback_root_quat = nullptr) {
     float rqx = 0.0f, rqy = 0.0f, rqz = 0.0f, rqw = 1.0f;
     bool got_root_q = false;
-    // Prefer live RootComponent->ComponentToWorld.Rotation (+0x310) when normalized (immune to decoyed +0x160!)
+    // Prefer live RootComponent->ComponentToWorld.Rotation (+0x310) when normalized AND near root_pos!
     if (c2w_off >= 0x80ULL && c2w_off <= 0x6F0ULL) {
-        float rq[4] = {};
-        if (cli.ReadRaw(root + c2w_off, rq, sizeof(rq))) {
-            const float qn = rq[0]*rq[0] + rq[1]*rq[1] + rq[2]*rq[2] + rq[3]*rq[3];
-            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f) {
-                rqx = rq[0]; rqy = rq[1]; rqz = rq[2]; rqw = rq[3];
+        FTransform48 rt{};
+        if (cli.Read(root + c2w_off, rt)) {
+            const float qn = rt.qx*rt.qx + rt.qy*rt.qy + rt.qz*rt.qz + rt.qw*rt.qw;
+            const bool t_ok = std::isfinite(rt.tx) && std::isfinite(rt.ty) && std::isfinite(rt.tz) &&
+                              std::hypot(rt.tx - root_pos.x, rt.ty - root_pos.y) < 300.0f &&
+                              std::fabs(rt.tz - root_pos.z) < 300.0f;
+            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.15f && t_ok) {
+                rqx = rt.qx; rqy = rt.qy; rqz = rt.qz; rqw = rt.qw;
                 got_root_q = true;
             }
         }
@@ -1507,9 +1520,13 @@ static bool BuildMeshWorldFromRoot(const byte_mem::Client& cli, uint64_t root, u
             mloc[0] = rd_loc[0]; mloc[1] = rd_loc[1]; mloc[2] = rd_loc[2];
         }
     }
+    // CRITICAL FIX: Never let an all-zero read (0,0,0) overwrite the UE4 CharacterMesh0 -90 deg Yaw!
+    // Overwriting mrot={0,-90,0} with {0,0,0} rotated every skeleton by +90 deg clockwise!
     if (cli.ReadRaw(mesh + rot_off, rd_rot, sizeof(rd_rot)) &&
         std::isfinite(rd_rot[0]) && std::isfinite(rd_rot[1]) && std::isfinite(rd_rot[2])) {
-        if (std::fabs(rd_rot[0]) <= 360.0f && std::fabs(rd_rot[1]) <= 360.0f && std::fabs(rd_rot[2]) <= 360.0f) {
+        const float rmag = std::fabs(rd_rot[0]) + std::fabs(rd_rot[1]) + std::fabs(rd_rot[2]);
+        if (rmag > 5.0f &&
+            std::fabs(rd_rot[0]) <= 360.0f && std::fabs(rd_rot[1]) <= 360.0f && std::fabs(rd_rot[2]) <= 360.0f) {
             mrot[0] = rd_rot[0]; mrot[1] = rd_rot[1]; mrot[2] = rd_rot[2];
         }
     }
@@ -1967,26 +1984,36 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
         if (!TryCalibrateMeshOffsets(cli, mesh, out.pos, sc)) return;
     }
 
+    // If C2W offset wasn't captured during initial lock (e.g. first character had C2W scrubbed),
+    // always probe live Mesh->ComponentToWorld (+0x310) directly so we get UE4's exact world mesh transform!
+    const uint32_t try_c2w_off = (sc.c2w_off != 0) ? sc.c2w_off
+        : ((ro.mesh_comp_to_world >= 0x80ULL && ro.mesh_comp_to_world <= 0x6F0ULL)
+            ? static_cast<uint32_t>(ro.mesh_comp_to_world) : 0U);
+
     FTransform48 c2w{};
     bool use_simd = sc.c2w_is_simd;
     bool c2w_valid = false;
-    if (sc.c2w_off != 0) {
+    if (try_c2w_off != 0) {
         FTransform48 rd{};
-        if (cli.Read(mesh + sc.c2w_off, rd)) {
+        if (cli.Read(mesh + try_c2w_off, rd)) {
             const float qn = rd.qx*rd.qx + rd.qy*rd.qy + rd.qz*rd.qz + rd.qw*rd.qw;
             if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
                 std::isfinite(rd.tx) && std::isfinite(rd.ty) && std::isfinite(rd.tz) &&
                 std::hypot(rd.tx - out.pos.x, rd.ty - out.pos.y) < 260.0f &&
                 std::fabs(rd.tz - out.pos.z) < 260.0f) {
                 float tsx = 1, tsy = 1, tsz = 1; bool tsimd = false;
-                if (FTransformScaleOk(rd, tsx, tsy, tsz, tsimd)) use_simd = tsimd;
+                if (FTransformScaleOk(rd, tsx, tsy, tsz, tsimd)) {
+                    use_simd = tsimd;
+                    if (sc.c2w_off == 0) { sc.c2w_off = try_c2w_off; sc.c2w_is_simd = tsimd; }
+                }
                 c2w = rd;
                 c2w_valid = true;
             }
         }
     }
     if (!c2w_valid) {
-        if (!BuildMeshWorldFromRoot(cli, root, mesh, loc_off, static_cast<uint32_t>(ro.scene_rel_rot), ro.mesh_comp_to_world, out.pos, c2w, fallback_root_quat)) return;
+        const uint32_t eff_rot_off = gr.has_scene_rot ? gr.scene_rel_rot_off : static_cast<uint32_t>(ro.scene_rel_rot);
+        if (!BuildMeshWorldFromRoot(cli, root, mesh, loc_off, eff_rot_off, ro.mesh_comp_to_world, out.pos, c2w, fallback_root_quat)) return;
         use_simd = false;
     }
 
@@ -2043,7 +2070,7 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
         byte_mem::Vec3 p1{}, p2{};
         if (!bone_w(bm->pairs[pi].child, p1) || !bone_w(bm->pairs[pi].parent, p2)) continue;
         const float d = std::sqrt((p1.x - p2.x)*(p1.x - p2.x) + (p1.y - p2.y)*(p1.y - p2.y) + (p1.z - p2.z)*(p1.z - p2.z));
-        if (d < 3.0f || d > 58.0f) continue;
+        if (d < 3.0f || d > 68.0f) continue;
         out.bone_segs[out.bone_seg_count++] = BoneSeg3D{ p1, p2 };
     }
 }
@@ -3820,9 +3847,10 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cam.aspect_constraint, ws.root_loc_off);
-    std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X PawnPS=+0x%X PCPS=+0x%X CharMove=+0x%X LastUpdLoc=+0x%X Vel=+0x%X RepMove=+0x%X\n",
+    std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) RelLoc=+0x%X RelRot=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X PawnPS=+0x%X PCPS=+0x%X CharMove=+0x%X LastUpdLoc=+0x%X Vel=+0x%X RepMove=+0x%X\n",
                  gr.actor_owner_off, gr.has_owner ? 1 : 0, gr.actor_hidden_off, gr.actor_hidden_mask,
-                 gr.scene_attach_off, gr.has_attach ? 1 : 0, gr.char_mesh_off, gr.skel_mesh_asset_off,
+                 gr.scene_attach_off, gr.has_attach ? 1 : 0, gr.scene_rel_loc_off, gr.scene_rel_rot_off, gr.has_scene_rot ? 1 : 0,
+                 gr.char_mesh_off, gr.skel_mesh_asset_off,
                  gr.pawn_player_state_off, gr.pc_player_state_off,
                  gr.char_move_comp_off, gr.move_last_loc_off, gr.move_vel_off, gr.actor_rep_move_off);
     std::fprintf(f, "WorldLvls : LevelsOff=+0x%X LoadedLevels=%d TotalActors=%d\n", levels_off, ws.level_count, ws.total_actors);
@@ -4144,7 +4172,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         }
     }
     // Dump raw Mesh diagnostic on the first alive BP_UamAICharacter_C if skeleton isn't locked yet
-    if (!sc.offsets_locked || sc.ref_bones_off == 0) {
+    if (!sc.offsets_locked || sc.ref_bones_off == 0 || sc.c2w_off == 0) {
         for (uint64_t ap : aptrs) {
             if (!IsValidPtr(ap)) continue;
             ap = byte_mem::Client::UntagUserPtr(ap);
@@ -4159,8 +4187,18 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             byte_mem::Vec3 rpos{};
             cli.Read<byte_mem::Vec3>(byte_mem::Client::UntagUserPtr(rt) + ws.root_loc_off, rpos);
             mesh = byte_mem::Client::UntagUserPtr(mesh);
+            float dbg_rrot[3] = {}, dbg_mrot[3] = {}, dbg_rq[4] = {}, dbg_mq[4] = {};
+            const uint32_t droff = gr.has_scene_rot ? gr.scene_rel_rot_off : static_cast<uint32_t>(ro.scene_rel_rot);
+            cli.ReadRaw(byte_mem::Client::UntagUserPtr(rt) + droff, dbg_rrot, sizeof(dbg_rrot));
+            cli.ReadRaw(mesh + droff, dbg_mrot, sizeof(dbg_mrot));
+            cli.ReadRaw(byte_mem::Client::UntagUserPtr(rt) + ro.mesh_comp_to_world, dbg_rq, sizeof(dbg_rq));
+            cli.ReadRaw(mesh + ro.mesh_comp_to_world, dbg_mq, sizeof(dbg_mq));
             std::fprintf(f, "\n--- Live Mesh Diagnostic (Pawn=0x%llx Mesh=0x%llx Root=(%.1f,%.1f,%.1f)) ---\n",
                          static_cast<unsigned long long>(ap), static_cast<unsigned long long>(mesh), rpos.x, rpos.y, rpos.z);
+            std::fprintf(f, "  Rot@+0x%X: Root=(%.1f,%.1f,%.1f) Mesh=(%.1f,%.1f,%.1f) | C2W.Q@+0x%llX: Root=(%.2f,%.2f,%.2f,%.2f) Mesh=(%.2f,%.2f,%.2f,%.2f)\n",
+                         droff, dbg_rrot[0], dbg_rrot[1], dbg_rrot[2], dbg_mrot[0], dbg_mrot[1], dbg_mrot[2],
+                         static_cast<unsigned long long>(ro.mesh_comp_to_world),
+                         dbg_rq[0], dbg_rq[1], dbg_rq[2], dbg_rq[3], dbg_mq[0], dbg_mq[1], dbg_mq[2], dbg_mq[3]);
             std::vector<uint8_t> mb(0x1400, 0U);
             for (size_t off = 0; off < mb.size(); off += 0x400) {
                 cli.ReadRaw(mesh + off, mb.data() + off, static_cast<uint32_t>(std::min<size_t>(0x400, mb.size() - off)));
@@ -6184,7 +6222,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                         float ax = 0, ay = 0, ad = 0, bx = 0, by = 0, bd = 0;
                         if (ProjectUE4(ws.cam, e.bone_segs[bi].a, sw, sh, ax, ay, ad, cfg.w2s_aspect_mode) &&
                             ProjectUE4(ws.cam, e.bone_segs[bi].b, sw, sh, bx, by, bd, cfg.w2s_aspect_mode) &&
-                            ad >= 25.0f && bd >= 25.0f) {
+                            ad >= 8.0f && bd >= 8.0f) {
                             segA[drawnSegs] = ImVec2(ax, ay);
                             segB[drawnSegs] = ImVec2(bx, by);
                             drawnSegs++;
@@ -6195,14 +6233,14 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                 }
 
                 float bH = 0.0f, bW = 0.0f, x = 0.0f, y = 0.0f;
-                if (drawnSegs >= 4 && h_ok && f_ok && hd >= 30.0f && fd >= 30.0f) {
-                    // Tight skeleton-wrapped 2D bounds (perfectly hugs standing, crouching, and leaning enemies!)
-                    const float topY = std::min(minSY, hy);
-                    const float botY = std::max(maxSY, fy);
-                    bH = std::clamp(botY - topY, 16.0f, sh * 0.90f);
+                if (drawnSegs >= 4 && ((h_ok && hd >= 12.0f) || (c_ok && cd >= 12.0f))) {
+                    // Tight skeleton-wrapped 2D bounds (hugs standing, crouching, leaning, AND close-range enemies!)
+                    const float topY = (h_ok && hd >= 12.0f) ? std::min(minSY, hy) : minSY;
+                    const float botY = (f_ok && fd >= 12.0f) ? std::max(maxSY, fy) : maxSY;
+                    bH = std::clamp(botY - topY, 16.0f, sh * 0.92f);
                     const float padX = std::max(4.0f, bH * 0.09f);
                     const float rawW = (maxSX - minSX) + padX * 2.0f;
-                    bW = std::clamp(std::max(rawW, bH * 0.34f), 10.0f, sw * 0.45f);
+                    bW = std::clamp(std::max(rawW, bH * 0.34f), 10.0f, sw * 0.55f);
                     x  = (minSX + maxSX) * 0.5f - bW * 0.5f;
                     y  = topY;
                 } else if (h_ok && f_ok && hd >= 30.0f && fd >= 30.0f) {
@@ -6251,7 +6289,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                     }
                     if (e.has_head_bone) {
                         float hbx = 0, hby = 0, hbd = 0;
-                        if (ProjectUE4(ws.cam, e.head_pos, sw, sh, hbx, hby, hbd, cfg.w2s_aspect_mode) && hbd >= 25.0f) {
+                        if (ProjectUE4(ws.cam, e.head_pos, sw, sh, hbx, hby, hbd, cfg.w2s_aspect_mode) && hbd >= 8.0f) {
                             draw->AddCircle(ImVec2(hbx, hby), std::clamp(bH * 0.075f, 2.8f, 6.5f * uiScale), bcol, 14, sth);
                         }
                     }
@@ -7036,9 +7074,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.19")
+        // Right: Brand Signature ("STUDIO · 3.20")
         {
-            const char* brand = "STUDIO · 3.19";
+            const char* brand = "STUDIO · 3.20";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
