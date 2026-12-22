@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.27 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.28 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -1036,6 +1036,8 @@ struct GlobalReflectionCache {
     bool     cmov_calibrated    = false;
     uint32_t cmov_loc_offs[4]   = {0, 0, 0, 0}; // Live LocalPos-calibrated FVector offsets inside CharacterMovement
     int      cmov_loc_cnt       = 0;
+    uint32_t pawn_live_loc_off  = 0x534U; // SGCharacter live unscrubbed FVector (verified in dc_a_diag_4.txt; auto-calibrated vs R320!)
+    bool     pawn_live_loc_locked = false;
     bool     ps_dummy_reflected = false;
     uint32_t ps_dummy_mgr_off   = 0;
     uint32_t ps_dummy_items_off = 0;
@@ -2931,8 +2933,39 @@ struct DecoyZoneTracker {
 // PRIORITY #1: RootComponent->ComponentToWorld.Translation (Root + 0x310 + 0x10 = Root + 0x320)!
 // Proven live in ab_live_debug_21.txt: Bee_chang037 had Root+0x154 decoyed at (2598.5, 3057.5, -602.8) [335.3m]
 // while Root+0x320 held exact live ground world coordinates (29032.6, 23649.1, 449.1) [7.4m]!
+static void AutoCalibratePawnLiveLoc(const byte_mem::Client& cli, uint64_t pawn,
+                                     const byte_mem::Vec3& r320_pos, GlobalReflectionCache& gr) {
+    if (gr.pawn_live_loc_locked || !IsValidPtr(pawn)) return;
+    // Fast check: verify seeded +0x534 first
+    if (gr.pawn_live_loc_off >= 0x380U && gr.pawn_live_loc_off <= 0x800U) {
+        byte_mem::Vec3 v{};
+        if (cli.Read(pawn + gr.pawn_live_loc_off, v) &&
+            std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
+            std::hypot(v.x - r320_pos.x, v.y - r320_pos.y) < 40.0f &&
+            std::fabs(v.z - r320_pos.z) < 60.0f) {
+            gr.pawn_live_loc_locked = true;
+            return;
+        }
+    }
+    // Dynamic future-update scan on Pawn+0x400..0x780
+    uint8_t pbuf[0x380] = {};
+    for (size_t o = 0; o < sizeof(pbuf); o += 0x1C0) {
+        cli.ReadRaw(pawn + 0x400ULL + o, pbuf + o, 0x1C0);
+    }
+    for (size_t o = 0; o + 12U <= sizeof(pbuf); o += 4U) {
+        float v[3] = {}; std::memcpy(v, pbuf + o, 12);
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) continue;
+        if (std::hypot(v[0] - r320_pos.x, v[1] - r320_pos.y) < 40.0f &&
+            std::fabs(v[2] - r320_pos.z) < 60.0f) {
+            gr.pawn_live_loc_off = static_cast<uint32_t>(0x400U + o);
+            gr.pawn_live_loc_locked = true;
+            return;
+        }
+    }
+}
+
 static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, uint64_t root,
-                                    uint32_t mesh_off, const GlobalReflectionCache& gr,
+                                    uint32_t mesh_off, GlobalReflectionCache& gr,
                                     const RuntimeOffsets& ro, const SkeletonCalib& sc,
                                     const byte_mem::Vec3& root_pos, const byte_mem::Vec3& local_pos,
                                     byte_mem::Vec3& out_pos, float* out_quat = nullptr, bool* out_has_quat = nullptr,
@@ -2994,9 +3027,53 @@ static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, 
                             *out_has_vel = true;
                         }
                     }
+                    if (!gr.pawn_live_loc_locked) AutoCalibratePawnLiveLoc(cli, pawn, c2w_pos, gr);
                     return true;
                 }
             }
+        }
+    }
+
+    // 1a. PRIORITY #2 (UNSCRUBBED!): SGCharacter live world FVector @ Pawn+0x534 (verified in dc_a_diag_4.txt;
+    //     auto-calibrated vs R320 for future patches!). Keeps remote players rock-solid even while Root+0x320 is FLT_MAX!
+    if (gr.pawn_live_loc_off != 0) {
+        byte_mem::Vec3 p534{};
+        if (cli.Read(pawn + gr.pawn_live_loc_off, p534) && valid_world_vec(p534) && diverges_from_root(p534)) {
+            out_pos = p534;
+            if (gr.char_move_comp_off != 0 && gr.move_vel_off != 0 && out_vel && out_has_vel) {
+                uint64_t cm_ptr = 0;
+                if (cli.Read<uint64_t>(pawn + gr.char_move_comp_off, cm_ptr) && IsValidPtr(cm_ptr)) {
+                    byte_mem::Vec3 mv{};
+                    if (cli.Read(byte_mem::Client::UntagUserPtr(cm_ptr) + gr.move_vel_off, mv) &&
+                        std::isfinite(mv.x) && std::isfinite(mv.y) && std::isfinite(mv.z) &&
+                        (std::fabs(mv.x) + std::fabs(mv.y) + std::fabs(mv.z)) < 2500.0f) {
+                        *out_vel = mv;
+                        *out_has_vel = true;
+                    }
+                }
+            }
+            if (gr.actor_rep_move_off != 0) {
+                uint8_t rbuf[0x34] = {};
+                if (cli.ReadRaw(pawn + gr.actor_rep_move_off, rbuf, sizeof(rbuf))) {
+                    byte_mem::Vec3 velC{}, rot24{};
+                    std::memcpy(&velC,  rbuf + 0x0C, sizeof(velC));
+                    std::memcpy(&rot24, rbuf + 0x24, sizeof(rot24));
+                    if (out_vel && out_has_vel && !(*out_has_vel) &&
+                        std::isfinite(velC.x) && std::isfinite(velC.y) && std::isfinite(velC.z) &&
+                        (velC.x*velC.x + velC.y*velC.y + velC.z*velC.z) < (1600.0f * 1600.0f)) {
+                        *out_vel = velC;
+                        *out_has_vel = true;
+                    }
+                    if (out_quat && out_has_quat && !(*out_has_quat) &&
+                        std::isfinite(rot24.x) && std::isfinite(rot24.y) && std::isfinite(rot24.z) &&
+                        std::fabs(rot24.x) <= 90.0f && std::fabs(rot24.y) <= 360.5f && std::fabs(rot24.z) <= 90.0f &&
+                        (std::fabs(rot24.y) > 0.01f || std::fabs(rot24.x) > 0.01f)) {
+                        Ue4RotatorToQuat(rot24.x, rot24.y, rot24.z, out_quat[0], out_quat[1], out_quat[2], out_quat[3]);
+                        *out_has_quat = true;
+                    }
+                }
+            }
+            return true;
         }
     }
 
@@ -3177,14 +3254,15 @@ static bool TryHoldRemotePlayer(std::unordered_map<uint64_t, RemotePlayerHold>& 
                                 const byte_mem::Vec3* live_vel, bool has_live_vel,
                                 const float* live_q, bool has_live_q,
                                 byte_mem::Vec3& out_pos, const float*& out_q,
-                                const RemotePlayerHold*& out_entry) {
+                                const RemotePlayerHold*& out_entry,
+                                float max_age_s = 3.50f) {
     out_q = nullptr;
     out_entry = nullptr;
     auto it = cache.find(ap);
     if (it == cache.end() || !it->second.ever_r320) return false;
     auto& h = it->second;
     const float age_s = std::chrono::duration<float>(now - h.last_live_tp).count();
-    if (age_s < 0.0f || age_s > 2.00f) return false;
+    if (age_s < 0.0f || age_s > max_age_s) return false;
 
     if (has_live_vel && live_vel) {
         h.vel = *live_vel;
@@ -3240,9 +3318,10 @@ static void SyncOrApplyHeldSkeleton(std::unordered_map<uint64_t, RemotePlayerHol
         h.has_head_bone = es.has_head_bone; h.head_pos = es.head_pos;
         h.has_foot_bone = es.has_foot_bone; h.foot_pos = es.foot_pos;
         h.last_skel_tp = now;
-    } else if (used_hold && h.bone_seg_count >= 4) {
+    } else if (h.bone_seg_count >= 4) {
+        (void)used_hold;
         const float sk_age = std::chrono::duration<float>(now - h.last_skel_tp).count();
-        if (sk_age >= 0.0f && sk_age <= 0.85f) {
+        if (sk_age >= 0.0f && sk_age <= 2.50f) {
             const float ox = es.pos.x - h.skel_base_pos.x;
             const float oy = es.pos.y - h.skel_base_pos.y;
             const float oz = es.pos.z - h.skel_base_pos.z;
@@ -3288,7 +3367,7 @@ struct FastCatchTarget {
 // 3) Sets out_new_target_caught=true if a brand-new enemy not yet in g_eng.snap wakes up -> immediate full-pass!
 static int FastCatchRemoteR320Batch(const byte_mem::Client& cli,
                                     const std::vector<FastCatchTarget>& targets,
-                                    uint64_t c2w_off, uint32_t move_vel_off, uint32_t rep_move_off,
+                                    uint64_t c2w_off, uint32_t pawn_loc_off, uint32_t move_vel_off, uint32_t rep_move_off,
                                     const byte_mem::Vec3& local_pos, float max_dist_m,
                                     std::unordered_map<uint64_t, RemotePlayerHold>& hold_cache,
                                     DecoyZoneTracker& decoy,
@@ -3298,14 +3377,16 @@ static int FastCatchRemoteR320Batch(const byte_mem::Client& cli,
     if (targets.empty() || c2w_off < 0x80ULL || c2w_off > 0x6F0ULL) return 0;
     const size_t n = std::min<size_t>(targets.size(), 16U);
     FTransform48 c2ws[16]{};
+    byte_mem::Vec3 p534s[16]{};
     byte_mem::Vec3 cm_vels[16]{};
     byte_mem::Vec3 rep_vels[16]{};
     int cm_idx[16];
     int rep_idx[16];
     int c2w_idx[16];
+    int p534_idx[16];
 
     std::vector<byte_batch_item> batch;
-    batch.reserve(n * 3U);
+    batch.reserve(n * 4U);
     for (size_t i = 0; i < n; ++i) {
         c2w_idx[i] = static_cast<int>(batch.size());
         byte_batch_item it{};
@@ -3313,6 +3394,16 @@ static int FastCatchRemoteR320Batch(const byte_mem::Client& cli,
         it.user_buf = reinterpret_cast<uint64_t>(&c2ws[i]);
         it.size = sizeof(FTransform48);
         batch.push_back(it);
+
+        p534_idx[i] = -1;
+        if (pawn_loc_off != 0) {
+            p534_idx[i] = static_cast<int>(batch.size());
+            byte_batch_item pv{};
+            pv.target_addr = targets[i].pawn + pawn_loc_off;
+            pv.user_buf = reinterpret_cast<uint64_t>(&p534s[i]);
+            pv.size = sizeof(byte_mem::Vec3);
+            batch.push_back(pv);
+        }
 
         cm_idx[i] = -1;
         if (move_vel_off != 0 && IsValidPtr(targets[i].char_move)) {
@@ -3399,7 +3490,32 @@ static int FastCatchRemoteR320Batch(const byte_mem::Client& cli,
             }
         }
 
-        // Even while R320 is scrubbed on this 0.8ms slice, step held enemies smoothly with fresh live velocity!
+        // If Root+0x320 was scrubbed on this slice, immediately fall back to unscrubbed Pawn+0x534!
+        if (!caught_r320 && p534_idx[i] >= 0 && batch[static_cast<size_t>(p534_idx[i])].status == 0) {
+            const byte_mem::Vec3& cp = p534s[i];
+            if (std::isfinite(cp.x) && std::isfinite(cp.y) && std::isfinite(cp.z) &&
+                std::fabs(cp.x) <= 1000000.0f && std::fabs(cp.y) <= 1000000.0f && std::fabs(cp.z) <= 1000000.0f) {
+                const float mag = std::fabs(cp.x) + std::fabs(cp.y) + std::fabs(cp.z);
+                if (mag >= 50.0f && mag <= 2000000.0f && !decoy.IsNear(cp)) {
+                    const float dr = std::sqrt((cp.x - targets[i].raw_r154.x)*(cp.x - targets[i].raw_r154.x) +
+                                               (cp.y - targets[i].raw_r154.y)*(cp.y - targets[i].raw_r154.y) +
+                                               (cp.z - targets[i].raw_r154.z)*(cp.z - targets[i].raw_r154.z));
+                    const float dx = cp.x - local_pos.x, dy = cp.y - local_pos.y, dz = cp.z - local_pos.z;
+                    const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                    if (dr >= 250.0f && dm >= 0.60f && dm <= max_dist_m) {
+                        if (dr > 5000.0f && (std::fabs(targets[i].raw_r154.x) + std::fabs(targets[i].raw_r154.y)) > 50.0f) {
+                            decoy.Learn(targets[i].raw_r154);
+                        }
+                        UpdateRemoteHoldOnLive(hold_cache, targets[i].pawn, cp, nullptr, false, &lv, has_v, now);
+                        patches[patch_cnt++] = LivePatch{ targets[i].pawn, cp, has_v ? lv : hold_cache[targets[i].pawn].vel, dm, true };
+                        caught_r320 = true;
+                        r320_hits++;
+                    }
+                }
+            }
+        }
+
+        // Even while both R320 & P534 are unavailable on this 0.8ms slice, step held enemies smoothly with fresh live velocity!
         if (!caught_r320 && has_v) {
             byte_mem::Vec3 hp{}; const float* hq = nullptr; const RemotePlayerHold* hent = nullptr;
             if (TryHoldRemotePlayer(hold_cache, targets[i].pawn, now, &lv, true, nullptr, false, hp, hq, hent)) {
@@ -4104,12 +4220,13 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                  static_cast<unsigned long long>(g_rt_layout.ref_child_props),
                  g_rt_layout.ref_ff_class, g_rt_layout.ref_ff_next,
                  g_rt_layout.ref_ff_name, g_rt_layout.ref_fp_offset, g_rt_layout.ref_fp_bool_mask);
-    std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) RelLoc=+0x%X RelRot=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X PawnPS=+0x%X PCPS=+0x%X CharMove=+0x%X LastUpdLoc=+0x%X Vel=+0x%X RepMove=+0x%X\n",
+    std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) RelLoc=+0x%X RelRot=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X PawnPS=+0x%X PCPS=+0x%X CharMove=+0x%X LastUpdLoc=+0x%X Vel=+0x%X RepMove=+0x%X PawnLiveLoc=+0x%X(%d)\n",
                  gr.actor_owner_off, gr.has_owner ? 1 : 0, gr.actor_hidden_off, gr.actor_hidden_mask,
                  gr.scene_attach_off, gr.has_attach ? 1 : 0, gr.scene_rel_loc_off, gr.scene_rel_rot_off, gr.has_scene_rot ? 1 : 0,
                  gr.char_mesh_off, gr.skel_mesh_asset_off,
                  gr.pawn_player_state_off, gr.pc_player_state_off,
-                 gr.char_move_comp_off, gr.move_last_loc_off, gr.move_vel_off, gr.actor_rep_move_off);
+                 gr.char_move_comp_off, gr.move_last_loc_off, gr.move_vel_off, gr.actor_rep_move_off,
+                 gr.pawn_live_loc_off, gr.pawn_live_loc_locked ? 1 : 0);
     std::fprintf(f, "WorldLvls : LevelsOff=+0x%X LoadedLevels=%d TotalActors=%d\n", levels_off, ws.level_count, ws.total_actors);
     std::fprintf(f, "FastCatch : targets=%d total_r320_hits=%llu\n", ws.fast_catch_targets, static_cast<unsigned long long>(ws.fast_catch_hits));
     std::fprintf(f, "Skeleton  : locked=%d C2W=+0x%X(simd=%d) BoneArr=+0x%X RefBones=+0x%X (%s)\n",
@@ -4330,9 +4447,20 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                                     repm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                 }
                             }
-                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx R154=%.1fm R320=%.1fm(q=%.2f) CMov=%.1fm RepM=%.1fm Hid=%u Team=%d Name='%s'%s\n",
+                            float p534m = -1.0f;
+                            if (IsValidPtr(lp) && gr.pawn_live_loc_off != 0) {
+                                byte_mem::Vec3 p5{};
+                                if (cli.Read(lp + gr.pawn_live_loc_off, p5) &&
+                                    std::isfinite(p5.x) && std::isfinite(p5.y) && std::isfinite(p5.z) &&
+                                    (std::fabs(p5.x) + std::fabs(p5.y) + std::fabs(p5.z)) >= 50.0f &&
+                                    std::fabs(p5.x) < 1000000.0f) {
+                                    const float dx = p5.x - ws.local_pos.x, dy = p5.y - ws.local_pos.y, dz = p5.z - ws.local_pos.z;
+                                    p534m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                }
+                            }
+                            std::fprintf(f, "  [%2d] PS=0x%llx Pawn=0x%llx R154=%.1fm R320=%.1fm(q=%.2f) P534=%.1fm CMov=%.1fm RepM=%.1fm Hid=%u Team=%d Name='%s'%s\n",
                                          i, static_cast<unsigned long long>(ps), static_cast<unsigned long long>(up),
-                                         pdm, r320m, std::isfinite(qn) ? qn : -1.0f, cmovm, repm, ph, tm,
+                                         pdm, r320m, std::isfinite(qn) ? qn : -1.0f, p534m, cmovm, repm, ph, tm,
                                          nm.c_str(), (ps == local_ps) ? " <-- LOCAL" : "");
                         }
                     }
@@ -5425,6 +5553,7 @@ static void ReaderThreadMain() {
                     gr.move_vel_off = 0;
                     gr.cmov_calibrated = false;
                     gr.cmov_loc_cnt = 0;
+                    gr.pawn_live_loc_locked = false;
                     remote_hold_cache.clear();
                     char_vel_map.clear();
                     decoy_zone.Reset();
@@ -5726,6 +5855,7 @@ static void ReaderThreadMain() {
 
                 // 3. FAST HOT PASS (~100Hz): Batch-read ONLY PersistentLevel (Characters, Throwables, Dynamic Drops!)
                 const bool need_actors = want_any_read;
+                bool actors_read_ok = false; (void)actors_read_ok;
                 uint64_t persistent_level = 0;
                 if (need_actors && cli.Read<uint64_t>(gworld + ro.world_persistent_lvl, persistent_level) && IsValidPtr(persistent_level)) {
                     persistent_level = byte_mem::Client::UntagUserPtr(persistent_level);
@@ -5852,6 +5982,7 @@ static void ReaderThreadMain() {
                         raw_ptrs.assign(static_cast<size_t>(read_n), 0ULL);
                         if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(ptarr.data), raw_ptrs.data(),
                                         static_cast<uint32_t>(raw_ptrs.size() * 8U))) {
+                            actors_read_ok = true;
                             aptrs.clear();
                             for (uint64_t ra : raw_ptrs) {
                                 const uint64_t ua = byte_mem::Client::UntagUserPtr(ra);
@@ -5870,7 +6001,7 @@ static void ReaderThreadMain() {
                             if ((tick_cnt & 63U) == 0U && !remote_hold_cache.empty()) {
                                 for (auto hit = remote_hold_cache.begin(); hit != remote_hold_cache.end(); ) {
                                     const float age = std::chrono::duration<float>(tick_now - hit->second.last_live_tp).count();
-                                    if (age > 2.5f || age < 0.0f) hit = remote_hold_cache.erase(hit);
+                                    if (age > 4.5f || age < 0.0f) hit = remote_hold_cache.erase(hit);
                                     else ++hit;
                                 }
                             }
@@ -6108,13 +6239,20 @@ static void ReaderThreadMain() {
                                         char_positions.push_back(pos);
                                         continue;
                                     }
+                                    bool actor_is_hidden = false;
                                     if (gr.actor_hidden_off != 0) {
                                         uint8_t hb = 0;
                                         if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) {
-                                            remote_hold_cache.erase(ap);
-                                            continue;
+                                            actor_is_hidden = true;
+                                            // AI pawns with bHidden=1 are unspawned pool actors; non-AI remote PMCs can be occlusion-culled behind walls!
+                                            if (cm.is_ai_char) continue;
                                         }
                                     }
+                                    const bool is_personal_battle_pre = (cm.name.find("PersonalBattle") != std::string::npos);
+                                    const bool eff_tf_pre = team_filter_valid && !is_personal_battle_pre;
+                                    auto pit_pre = pawn_ps_map.find(ap);
+                                    const bool known_teammate = (eff_tf_pre && pit_pre != pawn_ps_map.end() && pit_pre->second.team_idx == local_team_idx);
+
                                     const byte_mem::Vec3 raw_r154 = pos;
                                     bool got_live_r320 = false;
                                     bool used_hold = false;
@@ -6122,7 +6260,7 @@ static void ReaderThreadMain() {
                                     bool has_live_yaw_q = false;
                                     const float* hold_quat = nullptr;
                                     const RemotePlayerHold* hold_entry = nullptr;
-                                    if (!cm.is_ai_char && ws.has_local_pos) {
+                                    if (!cm.is_ai_char && !known_teammate && ws.has_local_pos) {
                                         const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
                                         byte_mem::Vec3 live_mp{}, live_v{};
                                         float live_q[4] = {}; bool has_lq = false, has_lv = false;
@@ -6152,7 +6290,8 @@ static void ReaderThreadMain() {
                                             got_live_r320 = true;
                                             const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                             dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
-                                        } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry)) {
+                                        } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry,
+                                                                       actor_is_hidden ? 1.25f : 3.50f)) {
                                             pos = live_mp;
                                             used_hold = true;
                                             const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
@@ -6162,6 +6301,10 @@ static void ReaderThreadMain() {
                                             for (int k = 0; k < 4; ++k) live_yaw_q[k] = live_q[k];
                                             has_live_yaw_q = true;
                                         }
+                                    }
+                                    // Dormant / out-of-relevancy hidden pawn with NO live R320/P534 and NO active hold -> skip cleanly
+                                    if (actor_is_hidden && !got_live_r320 && !used_hold) {
+                                        continue;
                                     }
                                     all_char_ptrs.insert(ap);
 
@@ -6378,9 +6521,10 @@ static void ReaderThreadMain() {
                                 if (all_char_ptrs.count(ap)) continue; // Already processed in PersistentLevel
                                 if (team_filter_valid && pe.team_idx == local_team_idx) continue;
 
+                                bool pa_is_hidden = false;
                                 if (gr.actor_hidden_off != 0) {
                                     uint8_t hb = 0;
-                                    if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) continue;
+                                    if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) pa_is_hidden = true;
                                 }
 
                                 uint64_t cp = 0;
@@ -6438,10 +6582,11 @@ static void ReaderThreadMain() {
                                         UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, nullptr, false, nullptr, false, tick_now);
                                         pos = gp;
                                         got_live_r320 = true;
-                                    } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry)) {
+                                    } else if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry,
+                                                                   pa_is_hidden ? 1.25f : 3.50f)) {
                                         pos = live_mp;
                                         used_hold = true;
-                                    } else if (!has_r154 || remote_hold_cache.count(ap) != 0 || decoy_zone.IsNear(raw_r154)) {
+                                    } else if (pa_is_hidden || !has_r154 || remote_hold_cache.count(ap) != 0 || decoy_zone.IsNear(raw_r154)) {
                                         continue;
                                     }
                                     if (has_lq) {
@@ -6726,6 +6871,19 @@ static void ReaderThreadMain() {
         if (ws.snap_tp.time_since_epoch().count() == 0) ws.snap_tp = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lk(g_eng.snap_mtx);
+            // Anti-flicker guard: if Actors read transiently failed on 1 tick during an ACE sweep while in-raid,
+            // keep the previous entities for up to 150ms instead of flashing every player OFF for a frame!
+            const auto prev_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - g_eng.snap.snap_tp).count();
+            if (want_any_read && cached_gworld != 0 && ws.gworld == cached_gworld &&
+                ws.entities.empty() && !g_eng.snap.entities.empty() &&
+                g_eng.snap.gworld == cached_gworld && prev_age_ms >= 0 && prev_age_ms <= 150) {
+                ws.entities         = std::move(g_eng.snap.entities);
+                ws.count_chars      = g_eng.snap.count_chars;
+                ws.count_pmcs       = g_eng.snap.count_pmcs;
+                ws.count_containers = g_eng.snap.count_containers;
+                ws.count_items      = g_eng.snap.count_items;
+                ws.snap_tp          = g_eng.snap.snap_tp;
+            }
             g_eng.snap = std::move(ws);
         }
 
@@ -6746,7 +6904,7 @@ static void ReaderThreadMain() {
                 const auto catch_now = std::chrono::steady_clock::now();
                 bool new_caught = false;
                 const int hits = FastCatchRemoteR320Batch(
-                    cli, fast_catch_targets, ro.mesh_comp_to_world, gr.move_vel_off, gr.actor_rep_move_off,
+                    cli, fast_catch_targets, ro.mesh_comp_to_world, gr.pawn_live_loc_off, gr.move_vel_off, gr.actor_rep_move_off,
                     cur_lpos, cfg.player_max_dist, remote_hold_cache, decoy_zone, catch_now, new_caught);
                 fast_catch_total_hits += static_cast<uint64_t>(hits);
                 if (new_caught) { fast_wake_new = true; break; }
@@ -7792,9 +7950,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.27")
+        // Right: Brand Signature ("STUDIO · 3.28")
         {
-            const char* brand = "STUDIO · 3.27";
+            const char* brand = "STUDIO · 3.28";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
