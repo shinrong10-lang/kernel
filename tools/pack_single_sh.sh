@@ -103,7 +103,7 @@ apply_sepolicy() {
 # - no dev_name= argument (v4.1 removed the module_param; insmod would fail with -ENOENT)
 # - no /dev/<name> node to check; the handshake is done by the client via nf_sockopt
 # - boot_id stamp: skips insmod on repeat launches within the same boot
-# - insmod "File exists" from nf_register_sockopt() is treated as already-loaded
+# - insmod "File exists" (-EEXIST) or "Device or resource busy" (-EBUSY from nf_register_sockopt) is treated as already-loaded
 # - Layer 4: first insmod attempt runs WITHOUT touching setenforce. Only if the
 #   first try fails do we drop to Permissive, retry, and restore Enforcing.
 ensure_driver() {
@@ -127,9 +127,9 @@ ensure_driver() {
     INS_ERR="$(insmod "${STAGE_DIR}/byte_mem.ko" 2>&1)"
     INS_RC=$?
 
-    # Success (or "File exists" — module already loaded): no setenforce
+    # Success (or already loaded: "File exists" / "Device or resource busy"): no setenforce
     # transition was needed. Wipe the .ko from staging and stamp the boot_id.
-    if [ "$INS_RC" -eq 0 ] || printf '%s' "$INS_ERR" | grep -qi "exists"; then
+    if [ "$INS_RC" -eq 0 ] || printf '%s' "$INS_ERR" | grep -qiE "exists|busy"; then
         rm -f "${STAGE_DIR}/byte_mem.ko" 2>/dev/null || true
         dmesg -c >/dev/null 2>&1 || true
         printf '%s' "$BOOT_ID" > "$BOOT_STAMP" 2>/dev/null || true
@@ -149,7 +149,7 @@ ensure_driver() {
     rm -f "${STAGE_DIR}/byte_mem.ko" 2>/dev/null || true
     dmesg -c >/dev/null 2>&1 || true
 
-    if [ "$INS_RC" -eq 0 ] || printf '%s' "$INS_ERR" | grep -qi "exists"; then
+    if [ "$INS_RC" -eq 0 ] || printf '%s' "$INS_ERR" | grep -qiE "exists|busy"; then
         printf '%s' "$BOOT_ID" > "$BOOT_STAMP" 2>/dev/null || true
         return 0
     fi
