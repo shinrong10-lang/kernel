@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.29 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.30 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -1059,6 +1059,7 @@ struct CachedClassMeta {
 
     // Per-UClass* character reflection (CRITICAL: BP_UamCharacter_C != BP_UamAICharacter_C!)
     bool char_refl_done          = false;
+    int  char_refl_tries         = 0;
     uint32_t mesh_off            = static_cast<uint32_t>(ab::kCharacterMesh);
     uint32_t corpse_comp_off     = 0;     // SGCharacterBeUsedCorpseComponent* (+0x140 bIsReadyForLoot)
     uint32_t corpse_ready_off    = 0x140U;
@@ -1383,11 +1384,20 @@ static void ReflectCharacterClassOnce(const byte_mem::Client& cli, CachedFNamePo
             }
         }
     }
-    if (cm.is_ai_char && cm.corpse_comp_off == 0 && ro.sgchar_corpse_comp != 0) {
-        cm.corpse_comp_off = static_cast<uint32_t>(ro.sgchar_corpse_comp);
+    // Only latch done once CorpseComp is found (prevents transient FNamePool misses from locking CorpseComp=0!)
+    // After 6 attempts, apply verified AB Global fallbacks (+0x25F8 AI / +0x2178 Player) and lock.
+    ++cm.char_refl_tries;
+    if (cm.corpse_comp_off != 0 || cm.char_refl_tries >= 6) {
+        if (cm.corpse_comp_off == 0) {
+            if (cm.is_ai_char) cm.corpse_comp_off = (ro.sgchar_corpse_comp != 0) ? static_cast<uint32_t>(ro.sgchar_corpse_comp) : 0x25F8U;
+            else if (cm.name.find("UamCharacter") != std::string::npos) cm.corpse_comp_off = 0x2178U;
+        }
+        if (cm.death_comp_off == 0) {
+            if (cm.is_ai_char) cm.death_comp_off = 0x2560U;
+            else if (cm.name.find("UamCharacter") != std::string::npos) cm.death_comp_off = 0x2088U;
+        }
+        if (props_seen >= 8 || cm.char_refl_tries >= 6) cm.char_refl_done = true;
     }
-    // Only latch done if reflection actually walked properties (retries cleanly after any transient .bss blip!)
-    if (props_seen >= 8) cm.char_refl_done = true;
 }
 
 static bool IsCharacterDeadPerClass(const byte_mem::Client& cli, uint64_t pawn,
@@ -1483,6 +1493,7 @@ struct SkeletonCalib {
     uint32_t c2w_off       = 0;
     uint32_t bone_arr_off  = 0;
     uint32_t ref_bones_off = 0; // Offset of FinalRefBoneInfo TArray inside USkeletalMesh
+    int fail_streak        = 0;
     std::unordered_map<uint64_t, BoneIndexMap> skel_asset_cache;
     std::string diag       = "SCAN";
 };
@@ -1613,7 +1624,7 @@ static std::string ToLowerStr(std::string s) {
 }
 
 static bool TryCalibrateMeshOffsets(const byte_mem::Client& cli, uint64_t mesh,
-                                    const byte_mem::Vec3& root_pos, SkeletonCalib& sc) {
+                                    const byte_mem::Vec3& root_pos, const RuntimeOffsets& ro, SkeletonCalib& sc) {
     if (sc.offsets_locked || !IsValidPtr(mesh)) return sc.offsets_locked;
     std::vector<uint8_t> mbuf(0x1400, 0U);
     for (size_t off = 0; off < mbuf.size(); off += 0x400) {
@@ -1639,31 +1650,53 @@ static bool TryCalibrateMeshOffsets(const byte_mem::Client& cli, uint64_t mesh,
         }
     }
 
-    if (sc.bone_arr_off == 0) {
-        for (uint32_t off = 0x580U; off + 16U <= static_cast<uint32_t>(mbuf.size()); off += 8U) {
-            uint64_t data = 0; int32_t cnt = 0, mx = 0;
-            std::memcpy(&data, mbuf.data() + off, 8);
-            std::memcpy(&cnt,  mbuf.data() + off + 8, 4);
-            std::memcpy(&mx,   mbuf.data() + off + 12, 4);
-            if (!IsValidPtr(data) || cnt < 20 || cnt > 512 || mx < cnt || mx > 1024) continue;
-            FTransform48 b[6]{};
-            if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(data), b, sizeof(b))) continue;
-            int good = 0;
-            for (int k = 0; k < 6; ++k) {
-                const float qn = b[k].qx*b[k].qx + b[k].qy*b[k].qy + b[k].qz*b[k].qz + b[k].qw*b[k].qw;
-                float sx = 1, sy = 1, sz = 1; bool simd = false;
-                if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
-                    std::isfinite(b[k].tx) && std::isfinite(b[k].ty) && std::isfinite(b[k].tz) &&
-                    std::fabs(b[k].tx) + std::fabs(b[k].ty) + std::fabs(b[k].tz) < 5000.0f &&
-                    FTransformScaleOk(b[k], sx, sy, sz, simd)) {
-                    good++;
-                }
+    auto check_bone_slot = [&](uint32_t off, int32_t& out_cnt) -> bool {
+        out_cnt = 0;
+        if (off + 16U > static_cast<uint32_t>(mbuf.size())) return false;
+        uint64_t data = 0; int32_t cnt = 0, mx = 0;
+        std::memcpy(&data, mbuf.data() + off, 8);
+        std::memcpy(&cnt,  mbuf.data() + off + 8, 4);
+        std::memcpy(&mx,   mbuf.data() + off + 12, 4);
+        if (!IsValidPtr(data) || cnt < 20 || cnt > 512 || mx < cnt || mx > 1024) return false;
+        FTransform48 b[6]{};
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(data), b, sizeof(b))) return false;
+        int good = 0;
+        for (int k = 0; k < 6; ++k) {
+            const float qn = b[k].qx*b[k].qx + b[k].qy*b[k].qy + b[k].qz*b[k].qz + b[k].qw*b[k].qw;
+            float sx = 1, sy = 1, sz = 1; bool simd = false;
+            if (std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.12f &&
+                std::isfinite(b[k].tx) && std::isfinite(b[k].ty) && std::isfinite(b[k].tz) &&
+                std::fabs(b[k].tx) + std::fabs(b[k].ty) + std::fabs(b[k].tz) < 5000.0f &&
+                FTransformScaleOk(b[k], sx, sy, sz, simd)) {
+                good++;
             }
-            if (good >= 3) {
+        }
+        if (good >= 3) { out_cnt = cnt; return true; }
+        return false;
+    };
+
+    // 1. ALWAYS probe verified ro.mesh_bone_array (+0x700) first (prevents locking onto Lobby +0x9B0!)
+    if (sc.bone_arr_off == 0 && ro.mesh_bone_array >= 0x580ULL && ro.mesh_bone_array + 0x20ULL <= mbuf.size()) {
+        int32_t c0 = 0, c1 = 0;
+        const uint32_t hint = static_cast<uint32_t>(ro.mesh_bone_array);
+        if (check_bone_slot(hint, c0) || check_bone_slot(hint + 0x10U, c1)) {
+            sc.bone_arr_off = hint;
+        }
+    }
+
+    // 2. Fallback scan: prefer UE4's double-buffered pair (off & off+0x10 sharing identical bone count!)
+    if (sc.bone_arr_off == 0) {
+        uint32_t single_fb = 0;
+        for (uint32_t off = 0x580U; off + 0x20U <= static_cast<uint32_t>(mbuf.size()); off += 8U) {
+            int32_t c0 = 0, c1 = 0;
+            if (!check_bone_slot(off, c0)) continue;
+            if (check_bone_slot(off + 0x10U, c1) && c0 == c1) {
                 sc.bone_arr_off = off;
                 break;
             }
+            if (single_fb == 0) single_fb = off;
         }
+        if (sc.bone_arr_off == 0 && single_fb != 0) sc.bone_arr_off = single_fb;
     }
 
     // Lock as soon as BoneArray is found (uses inline C2W if found, else exact Root*MeshRel!)
@@ -2044,7 +2077,7 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
                 }
             }
         }
-        if (!TryCalibrateMeshOffsets(cli, mesh, out.pos, sc)) return;
+        if (!TryCalibrateMeshOffsets(cli, mesh, out.pos, ro, sc)) return;
     }
 
     // If C2W offset wasn't captured during initial lock (e.g. first character had C2W scrubbed),
@@ -2097,8 +2130,17 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
     BoneArr barr{};
     if (!cli.Read(mesh + primary_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) {
         std::swap(primary_off, alt_off);
-        if (!cli.Read(mesh + primary_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) return;
+        if (!cli.Read(mesh + primary_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) {
+            if (++sc.fail_streak >= 25 && sc.bone_arr_off != static_cast<uint32_t>(ro.mesh_bone_array)) {
+                sc.offsets_locked = false;
+                sc.bone_arr_off = 0;
+                sc.fail_streak = 0;
+                sc.diag = "RESCAN";
+            }
+            return;
+        }
     }
+    sc.fail_streak = 0;
     barr.data = byte_mem::Client::UntagUserPtr(barr.data);
 
     const BoneIndexMap* bm = ResolveBoneMapForMesh(cli, fn, mesh, barr.cnt, gr, sc);
@@ -3073,9 +3115,10 @@ static bool UpdateRemoteHoldOnLive(std::unordered_map<uint64_t, RemotePlayerHold
                                    uint64_t ap, const byte_mem::Vec3& live_pos,
                                    const float* live_q, bool has_q,
                                    const byte_mem::Vec3* true_vel, bool has_vel,
-                                   const std::chrono::steady_clock::time_point& now) {
+                                   const std::chrono::steady_clock::time_point& now,
+                                   bool force_accept = false) {
     auto& h = cache[ap];
-    if (h.ever_r320) {
+    if (h.ever_r320 && !force_accept) {
         const float dt = std::chrono::duration<float>(now - h.last_live_tp).count();
         const float jx = live_pos.x - h.held_pos.x;
         const float jy = live_pos.y - h.held_pos.y;
@@ -4539,10 +4582,30 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                     own_cls = fn.Get(cli, ocf);
                 }
             }
-            std::fprintf(f, "  %5.1fm Class=%-28s Ptr=0x%llx Owner=0x%llx(%s) AttOwn=0x%llx Pos=(%.0f,%.0f,%.0f)\n",
-                         dm, cnm.c_str(), static_cast<unsigned long long>(ap),
-                         static_cast<unsigned long long>(own), own_cls.c_str(),
-                         static_cast<unsigned long long>(att_own), p.x, p.y, p.z);
+            int own_in_aptrs = 0, own_tm = -1; uint8_t own_hid = 0, own_crdy = 255; uint64_t own_dps = 0; std::string own_nm;
+            if (IsValidPtr(own) && own_cls.find("Character") != std::string::npos) {
+                for (uint64_t a2 : aptrs) if (a2 == own) { own_in_aptrs = 1; break; }
+                if (gr.actor_hidden_off != 0) {
+                    uint8_t hb = 0;
+                    if (cli.Read<uint8_t>(own + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) own_hid = 1;
+                }
+                if (gr.pawn_player_state_off != 0 && cli.Read<uint64_t>(own + gr.pawn_player_state_off, own_dps) && IsValidPtr(own_dps)) {
+                    own_dps = byte_mem::Client::UntagUserPtr(own_dps);
+                    cli.Read<int32_t>(own_dps + ro.sgps_team_index, own_tm);
+                    own_nm = ReadUe4FString(cli, own_dps + ro.sgps_zone_name, 16);
+                    if (own_nm.empty()) own_nm = ReadUe4FString(cli, own_dps + ro.ps_player_name, 16);
+                }
+                const uint32_t cc_off = (own_cls.find("AI") != std::string::npos) ? 0x25F8U : 0x2178U;
+                uint64_t cc = 0;
+                if (cli.Read<uint64_t>(own + cc_off, cc) && IsValidPtr(cc)) {
+                    cli.Read<uint8_t>(byte_mem::Client::UntagUserPtr(cc) + 0x140ULL, own_crdy);
+                }
+            }
+            std::fprintf(f, "  %5.1fm Class=%-22s Owner=0x%llx(%s inA=%d PS=0x%llx Tm=%d Hid=%u cRdy=%u Nm='%s') Pos=(%.0f,%.0f,%.0f)\n",
+                         dm, cnm.c_str(),
+                         static_cast<unsigned long long>(own), own_cls.c_str(), own_in_aptrs,
+                         static_cast<unsigned long long>(own_dps), own_tm, own_hid, own_crdy, own_nm.c_str(),
+                         p.x, p.y, p.z);
             dg_n++;
         }
 
@@ -4833,6 +4896,8 @@ struct GUObjDummyScanner {
     int32_t  cached_num_ch = 0;
     uint64_t dummy_cls_ptr = 0;
     uint64_t fallback_mgr = 0;
+    uint64_t best_mgr = 0;
+    int32_t  best_score = -1;
     bool     last_hdr_ok = false;
     std::unordered_set<uint64_t> non_dummy_cls;
     std::chrono::steady_clock::time_point last_finish_tp{};
@@ -4840,7 +4905,7 @@ struct GUObjDummyScanner {
     void Reset() {
         objs_ptr = 0; num_el = 0; num_ch = 0; cursor = 0;
         cached_objs_ptr = 0; cached_num_el = 0; cached_num_ch = 0;
-        dummy_cls_ptr = 0; fallback_mgr = 0; last_hdr_ok = false;
+        dummy_cls_ptr = 0; fallback_mgr = 0; best_mgr = 0; best_score = -1; last_hdr_ok = false;
         non_dummy_cls.clear();
         last_finish_tp = std::chrono::steady_clock::time_point{};
     }
@@ -4990,7 +5055,7 @@ static uint64_t StepFindWorldInGUObjects(const byte_mem::Client& cli, CachedFNam
                     st.world_cls_ptr = cp;
                     is_w = true;
                 } else {
-                    if (st.non_world_cls.size() < 16384U) st.non_world_cls.insert(cp);
+                    if (!cnm.empty() && st.non_world_cls.size() < 16384U) st.non_world_cls.insert(cp);
                     continue;
                 }
             }
@@ -5056,18 +5121,16 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
             return 0ULL;
         }
         st.objs_ptr = op; st.num_el = nel; st.num_ch = nch; st.cursor = 0;
-        st.fallback_mgr = 0;
+        st.fallback_mgr = 0; st.best_mgr = 0; st.best_score = -1;
     }
 
-    // Time-slice: scan 4096 GUObject slots per tick (~1.1ms, completes full 350k scan in <0.9s!)
+    // Time-slice: scan 8192 GUObject slots per tick (~1.8ms, completes full 330k scan in ~0.4s!)
     std::vector<uint64_t> objs;
-    ReadGUObjectSlice(cli, st.objs_ptr, st.num_el, st.num_ch, st.cursor, 4096, objs);
+    ReadGUObjectSlice(cli, st.objs_ptr, st.num_el, st.num_ch, st.cursor, 8192, objs);
 
     if (!objs.empty()) {
         std::vector<uint64_t> ccls;
         BatchReadClassPtrs(cli, objs, ccls);
-        uint64_t best_mgr = 0ULL;
-        int32_t  best_score = -1;
         for (size_t i = 0; i < objs.size(); ++i) {
             const uint64_t cp = ccls[i];
             if (!IsValidPtr(cp)) continue;
@@ -5081,7 +5144,7 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
                     st.dummy_cls_ptr = cp;
                     is_dm = true;
                 } else {
-                    if (st.non_dummy_cls.size() < 16384U) st.non_dummy_cls.insert(cp);
+                    if (!cnm.empty() && st.non_dummy_cls.size() < 16384U) st.non_dummy_cls.insert(cp);
                     continue;
                 }
             }
@@ -5092,7 +5155,7 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
                 if (onm.rfind("Default__", 0) == 0) continue;
             }
             if (!dc.mgr_reflected) ReflectDummyInvMgrOnce(cli, fn, objs[i], dc);
-            if (st.fallback_mgr == 0ULL) st.fallback_mgr = objs[i];
+            st.fallback_mgr = objs[i]; // Prefer latest-allocated instance!
 
             int32_t ic = 0;
             Ue4TMapHeader dmh{}, rth{};
@@ -5102,24 +5165,21 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
             const int32_t score = (ic > 0 && ic < 20000 ? ic : 0) +
                                   (rth.num > 0 && rth.num < 8192 ? rth.num * 2 : 0) +
                                   (dmh.num > 0 && dmh.num < 8192 ? dmh.num * 4 : 0);
-            if (score > best_score && (score > 0 || best_mgr == 0ULL)) {
-                best_score = score;
-                best_mgr = objs[i];
+            if (score >= st.best_score && score > 0) {
+                st.best_score = score;
+                st.best_mgr = objs[i];
             }
-        }
-        if (best_mgr != 0ULL && best_score > 0) {
-            st.objs_ptr = 0;
-            st.last_finish_tp = now;
-            return best_mgr;
         }
     }
 
     if (st.cursor >= st.num_el) {
-        const uint64_t fb = st.fallback_mgr;
+        const uint64_t pick = (st.best_mgr != 0ULL) ? st.best_mgr : st.fallback_mgr;
         st.objs_ptr = 0;
         st.fallback_mgr = 0;
+        st.best_mgr = 0;
+        st.best_score = -1;
         st.last_finish_tp = now;
-        return fb;
+        return pick;
     }
     return 0ULL;
 }
@@ -5391,6 +5451,7 @@ static void ReaderThreadMain() {
                     cached_gworld = gworld;
                     cached_local_ps = 0;
                     cached_dummy_mgr = 0;
+                    skel = SkeletonCalib{};
                     dummy_mgr_cache = DummyInvMgrCache{};
                     guobj_dummy_scan.Reset();
                     gr.char_move_comp_off = 0;
@@ -5823,7 +5884,7 @@ static void ReaderThreadMain() {
                         ws.level_count = cached_level_count;
                         ws.total_actors = ptarr.cnt + cached_total_actors;
 
-                        const int32_t read_n = std::min<int32_t>(ptarr.cnt, 4096);
+                        const int32_t read_n = std::min<int32_t>(ptarr.cnt, 8192);
                         raw_ptrs.assign(static_cast<size_t>(read_n), 0ULL);
                         if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(ptarr.data), raw_ptrs.data(),
                                         static_cast<uint32_t>(raw_ptrs.size() * 8U))) {
@@ -5904,7 +5965,9 @@ static void ReaderThreadMain() {
                                         cm.name.find("Dogtag") != std::string::npos ||
                                         cm.name.find("MainWeapon") != std::string::npos ||
                                         cm.name.find("Vest") != std::string::npos ||
-                                        cm.name.find("Helmet") != std::string::npos);
+                                        cm.name.find("Helmet") != std::string::npos ||
+                                        cm.name.find("Headset") != std::string::npos ||
+                                        cm.name.find("Armor") != std::string::npos);
                                     if (!keep_cont && !keep_inv) {
                                         if (!is_worn_anchor) continue;
                                         // Only keep if actively owned by an ENEMY pawn (skips loose floor & local gear!)
@@ -6137,16 +6200,16 @@ static void ReaderThreadMain() {
                                                 const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                                 dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                             }
-                                        } else if (owner_live_pos_map.count(ap) != 0 &&
-                                                   !decoy_zone.IsNear(owner_live_pos_map[ap].pos)) {
+                                        }
+                                        if (!accepted_live && owner_live_pos_map.count(ap) != 0 &&
+                                            !decoy_zone.IsNear(owner_live_pos_map[ap].pos)) {
                                             const byte_mem::Vec3& gp = owner_live_pos_map[ap].pos;
-                                            if (UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, nullptr, false, nullptr, false, tick_now)) {
-                                                pos = gp;
-                                                got_live_r320 = true;
-                                                accepted_live = true;
-                                                const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
-                                                dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
-                                            }
+                                            UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, live_q, has_lq, &live_v, has_lv, tick_now, true);
+                                            pos = gp;
+                                            got_live_r320 = true;
+                                            accepted_live = true;
+                                            const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
+                                            dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                         }
                                         if (!accepted_live && TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry,
                                                                                   actor_is_hidden ? 2.50f : 12.0f)) {
@@ -6457,14 +6520,14 @@ static void ReaderThreadMain() {
                                             got_live_r320 = true;
                                             accepted_live = true;
                                         }
-                                    } else if (owner_live_pos_map.count(ap) != 0 &&
-                                               !decoy_zone.IsNear(owner_live_pos_map[ap].pos)) {
+                                    }
+                                    if (!accepted_live && owner_live_pos_map.count(ap) != 0 &&
+                                        !decoy_zone.IsNear(owner_live_pos_map[ap].pos)) {
                                         const byte_mem::Vec3& gp = owner_live_pos_map[ap].pos;
-                                        if (UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, nullptr, false, nullptr, false, tick_now)) {
-                                            pos = gp;
-                                            got_live_r320 = true;
-                                            accepted_live = true;
-                                        }
+                                        UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, live_q, has_lq, &live_v, has_lv, tick_now, true);
+                                        pos = gp;
+                                        got_live_r320 = true;
+                                        accepted_live = true;
                                     }
                                     if (!accepted_live) {
                                         if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry,
@@ -6519,6 +6582,163 @@ static void ReaderThreadMain() {
                                 }
                                 ws.count_chars++;
                                 ws.count_pmcs++;
+                                ws.entities.push_back(std::move(es));
+                            }
+
+                            // 3b-3. Direct Worn-Gear Owner PMC Recovery Pass:
+                            // Catches live enemy players (e.g. 0x72c501bed0 @ 15.2m in dc_a_diag_4.txt!) whose Dogtag / MainWeapon /
+                            // Vest / Helmet are live in PersistentLevel, even if their Pawn is unlinked from PlayerArray (Pawn=0x0)
+                            // AND missing from PersistentLevel->Actors!
+                            if (want_chars && ws.has_local_pos) for (const auto& okv : owner_live_pos_map) {
+                                const uint64_t ap = okv.first;
+                                const byte_mem::Vec3& gear_pos = okv.second.pos;
+                                if (!IsValidPtr(ap) || ap == ws.local_pawn) continue;
+                                if (all_char_ptrs.count(ap)) continue;
+                                if (decoy_zone.IsNear(gear_pos)) continue;
+
+                                uint64_t cp = 0;
+                                if (!cli.Read<uint64_t>(ap + g_rt_layout.uobj_cls, cp) || !IsValidPtr(cp)) continue;
+                                cp = byte_mem::Client::UntagUserPtr(cp);
+                                auto cit = class_meta_cache.find(cp);
+                                if (cit == class_meta_cache.end()) {
+                                    auto meta = InspectClassHierarchyCached(cli, fnames, cp);
+                                    if (class_meta_cache.size() < 8192U) cit = class_meta_cache.emplace(cp, std::move(meta)).first;
+                                    else continue;
+                                }
+                                CachedClassMeta& cm = cit->second;
+                                if (cm.rejected || !cm.is_character) continue;
+                                if (!cm.char_refl_done) ReflectCharacterClassOnce(cli, fnames, cp, ap, gr, ro, cm);
+
+                                const bool is_pb = (cm.name.find("PersonalBattle") != std::string::npos);
+                                const bool eff_tf = team_filter_valid && !is_pb;
+
+                                ActorRole role = ROLE_PMC;
+                                std::string label = "PMC";
+                                if (cm.is_ai_char) {
+                                    uint8_t safe_keeper = 0, sq_type = 0, b_act = 0;
+                                    cli.Read<uint8_t>(ap + ro.sgai_safe_keeper, safe_keeper);
+                                    cli.Read<uint8_t>(ap + ro.sgai_squad_type, sq_type);
+                                    if (ro.sgai_active != 0) cli.Read<uint8_t>(ap + ro.sgai_active, b_act);
+                                    std::string aname = ReadUe4FString(cli, ap + ro.sgai_name, 22);
+                                    if (sq_type == 0U || aname.rfind("BP_", 0) == 0 || (b_act == 0U && aname.empty())) continue;
+                                    int32_t ai_team = -1;
+                                    cli.Read<int32_t>(ap + ro.sgai_team_index, ai_team);
+                                    if (eff_tf && ai_team == local_team_idx) continue;
+                                    if (eff_tf && gr.char_team_off != 0) {
+                                        int32_t ct = -1;
+                                        if (cli.Read<int32_t>(ap + gr.char_team_off, ct) && ct == local_team_idx) continue;
+                                    }
+                                    const bool is_boss = (cm.name.find("Boss") != std::string::npos || safe_keeper != 0U);
+                                    const bool is_bot_pmc = !is_boss && (
+                                        (sq_type != 1U) || cm.name.find("PMC") != std::string::npos ||
+                                        (!aname.empty() && !LooksLikeScavGuardName(aname)));
+                                    if (is_boss) { role = ROLE_BOSS; label = "BOSS"; }
+                                    else if (is_bot_pmc) { role = ROLE_AI_PMC; label = (cfg.esp_show_ai_names && !aname.empty()) ? aname : "BOT PMC"; }
+                                    else { role = ROLE_SCAV; label = "SCAV"; }
+                                } else {
+                                    uint64_t direct_ps = 0;
+                                    if (gr.pawn_player_state_off != 0) {
+                                        cli.Read<uint64_t>(ap + gr.pawn_player_state_off, direct_ps);
+                                        direct_ps = byte_mem::Client::UntagUserPtr(direct_ps);
+                                    }
+                                    if (IsValidPtr(direct_ps)) {
+                                        int32_t p_team = -1;
+                                        cli.Read<int32_t>(direct_ps + ro.sgps_team_index, p_team);
+                                        if (eff_tf && p_team == local_team_idx) continue;
+                                        uint8_t b_flags = 0;
+                                        cli.Read<uint8_t>(direct_ps + ro.ps_bot_flags, b_flags);
+                                        const bool is_bot = (b_flags & ro.ps_bot_mask) != 0U;
+                                        std::string raw_p = ReadUe4FString(cli, direct_ps + ro.sgps_zone_name, 24);
+                                        if (raw_p.empty()) raw_p = ReadUe4FString(cli, direct_ps + ro.ps_player_name, 24);
+                                        std::string pname = SanitizeDisplayName(raw_p, is_bot ? "BOT PMC" : "PMC");
+                                        if (!is_bot) { role = ROLE_PMC; label = pname.empty() ? "PMC" : pname; }
+                                        else { role = ROLE_AI_PMC; label = (cfg.esp_show_ai_names && !pname.empty()) ? pname : "BOT PMC"; }
+                                    } else {
+                                        if (is_pb || is_ffa_mode) continue;
+                                        if (eff_tf && gr.char_team_off != 0) {
+                                            int32_t ct = -1;
+                                            if (cli.Read<int32_t>(ap + gr.char_team_off, ct) && ct == local_team_idx) continue;
+                                        }
+                                        uint64_t pmesh = 0;
+                                        const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
+                                        if (m_off == 0 || !cli.Read<uint64_t>(ap + m_off, pmesh) || !IsValidPtr(pmesh)) continue;
+                                        role = ROLE_PMC;
+                                        label = "PMC";
+                                    }
+                                }
+
+                                if (IsCharacterDeadPerClass(cli, ap, cm, ro, ai_bactive_seen_one)) {
+                                    remote_hold_cache.erase(ap);
+                                    ws.count_dead_filtered++;
+                                    const float ddx = gear_pos.x - ws.local_pos.x, ddy = gear_pos.y - ws.local_pos.y, ddz = gear_pos.z - ws.local_pos.z;
+                                    const float ddm = std::sqrt(ddx*ddx + ddy*ddy + ddz*ddz) * 0.01f;
+                                    if (PassesLootFilters(cfg, ACTOR_CONTAINER, RARITY_BLUE, LCAT_CORPSES) && ddm <= cfg.loot_max_dist) {
+                                        ActorSnap cs{}; cs.actor = ap; cs.kind = ACTOR_CONTAINER; cs.rarity = RARITY_BLUE; cs.category = LCAT_CORPSES; cs.label = "Corpse"; cs.pos = gear_pos; cs.dist_m = ddm;
+                                        pending_loot.push_back(PendingLootItem{ std::move(cs), 0ULL, 0ULL });
+                                    }
+                                    continue;
+                                }
+
+                                uint64_t rt = 0;
+                                cli.Read<uint64_t>(ap + ro.actor_root_comp, rt);
+                                rt = byte_mem::Client::UntagUserPtr(rt);
+
+                                byte_mem::Vec3 pos = gear_pos;
+                                byte_mem::Vec3 live_v{}; float live_q[4] = {}; bool has_lq = false, has_lv = false;
+                                if (IsValidPtr(rt)) {
+                                    byte_mem::Vec3 raw_r154{}, live_mp{};
+                                    ReadSceneWorldPos(cli, rt, verified_loc_off, gr, ro, raw_r154);
+                                    const uint32_t m_off = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
+                                    if (TryReadLiveMeshWorldPos(cli, ap, rt, m_off, gr, ro, skel, raw_r154, ws.local_pos, live_mp, live_q, &has_lq, &live_v, &has_lv, &decoy_zone)) {
+                                        // Only prefer R320 over gear_pos if it agrees within 6m (avoids stale decoy override)
+                                        const float dg = std::sqrt((live_mp.x - gear_pos.x)*(live_mp.x - gear_pos.x) +
+                                                                   (live_mp.y - gear_pos.y)*(live_mp.y - gear_pos.y) +
+                                                                   (live_mp.z - gear_pos.z)*(live_mp.z - gear_pos.z));
+                                        if (dg <= 600.0f) pos = live_mp;
+                                    }
+                                    if (!cm.is_ai_char && fast_catch_targets.size() < 16U) {
+                                        bool already_fc = false;
+                                        for (const auto& ft : fast_catch_targets) if (ft.pawn == ap) { already_fc = true; break; }
+                                        if (!already_fc) {
+                                            uint64_t cm_ptr = 0;
+                                            if (gr.char_move_comp_off != 0) {
+                                                cli.Read<uint64_t>(ap + gr.char_move_comp_off, cm_ptr);
+                                                cm_ptr = byte_mem::Client::UntagUserPtr(cm_ptr);
+                                            }
+                                            fast_catch_targets.insert(fast_catch_targets.begin(), FastCatchTarget{ ap, rt, cm_ptr, raw_r154 });
+                                        }
+                                    }
+                                } else {
+                                    ReadLiveVelAndRot(cli, ap, gr, live_q, &has_lq, &live_v, &has_lv);
+                                }
+
+                                UpdateRemoteHoldOnLive(remote_hold_cache, ap, pos, live_q, has_lq, &live_v, has_lv, tick_now, true);
+                                const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
+                                const float dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                                if (dist_m < 0.25f || dist_m > cfg.player_max_dist) continue;
+
+                                all_char_ptrs.insert(ap);
+                                char_positions.push_back(pos);
+                                if (cfg.esp_hide_ai && role == ROLE_SCAV) continue;
+
+                                ActorSnap es{};
+                                es.actor = ap; es.kind = ACTOR_CHARACTER; es.role = role;
+                                es.pos_verified = true;
+                                es.label = std::move(label); es.pos = pos; es.dist_m = dist_m;
+                                if (has_lv) es.vel = live_v;
+                                else if (remote_hold_cache.count(ap)) es.vel = remote_hold_cache[ap].vel;
+
+                                if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f && IsValidPtr(rt)) {
+                                    ReadCharacterSkeleton(cli, fnames, ap, rt, cm, gr, ro, verified_loc_off, skel, es, has_lq ? live_q : nullptr);
+                                    if (IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
+                                        remote_hold_cache.erase(ap);
+                                        ws.count_dead_filtered++;
+                                        continue;
+                                    }
+                                    SyncOrApplyHeldSkeleton(remote_hold_cache, ap, false, es, tick_now);
+                                }
+                                ws.count_chars++;
+                                if (role == ROLE_PMC || role == ROLE_AI_PMC) ws.count_pmcs++;
                                 ws.entities.push_back(std::move(es));
                             }
 
@@ -7836,9 +8056,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.29")
+        // Right: Brand Signature ("STUDIO · 3.30")
         {
-            const char* brand = "STUDIO · 3.29";
+            const char* brand = "STUDIO · 3.30";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
