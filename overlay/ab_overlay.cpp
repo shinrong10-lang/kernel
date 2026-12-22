@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.20 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.21 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -2018,10 +2018,22 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
     }
 
     // Read UE4 double-buffered ComponentSpaceTransformsArray ([0] at +0x700, [1] at +0x710)
+    // Prefer UE4's active CurrentReadComponentTransforms index (+0x24) when paired with EditIndex (+0x20 == 1-ReadIndex)!
     struct BoneArr { uint64_t data; int32_t cnt; int32_t mx; };
+    uint32_t primary_off = sc.bone_arr_off;
+    uint32_t alt_off     = sc.bone_arr_off + 0x10U;
+    {
+        int32_t idxs[2] = { -1, -1 };
+        if (cli.ReadRaw(mesh + sc.bone_arr_off + 0x20U, idxs, sizeof(idxs)) &&
+            (idxs[1] == 0 || idxs[1] == 1) && (idxs[0] == 1 - idxs[1])) {
+            primary_off = sc.bone_arr_off + static_cast<uint32_t>(idxs[1]) * 0x10U;
+            alt_off     = sc.bone_arr_off + static_cast<uint32_t>(1 - idxs[1]) * 0x10U;
+        }
+    }
     BoneArr barr{};
-    if (!cli.Read(mesh + sc.bone_arr_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) {
-        if (!cli.Read(mesh + sc.bone_arr_off + 0x10U, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) return;
+    if (!cli.Read(mesh + primary_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) {
+        std::swap(primary_off, alt_off);
+        if (!cli.Read(mesh + primary_off, barr) || !IsValidPtr(barr.data) || barr.cnt < 20 || barr.cnt > 512) return;
     }
     barr.data = byte_mem::Client::UntagUserPtr(barr.data);
 
@@ -2038,7 +2050,7 @@ static void ReadCharacterSkeleton(const byte_mem::Client& cli, CachedFNamePool& 
         const float hp_d = std::sqrt((hb.tx - pb.tx)*(hb.tx - pb.tx) + (hb.ty - pb.ty)*(hb.ty - pb.ty) + (hb.tz - pb.tz)*(hb.tz - pb.tz));
         if (!std::isfinite(hp_d) || hp_d < 15.0f || hp_d > 140.0f) {
             BoneArr alt{};
-            if (cli.Read(mesh + sc.bone_arr_off + 0x10U, alt) && IsValidPtr(alt.data) && alt.cnt > bm->max_bone_idx) {
+            if (cli.Read(mesh + alt_off, alt) && IsValidPtr(alt.data) && alt.cnt > bm->max_bone_idx) {
                 cli.ReadRaw(byte_mem::Client::UntagUserPtr(alt.data), bones.data(),
                             static_cast<uint32_t>(bones.size() * sizeof(FTransform48)));
             }
@@ -2676,20 +2688,32 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
 #endif
 
 
+static inline float WrapAngle180(float deg) {
+    float r = std::remainder(deg, 360.0f);
+    if (r == -180.0f) r = 180.0f;
+    return r;
+}
+
 static bool ReadValidPov(const byte_mem::Client& cli, uint64_t cam_mgr, uint64_t pov_off, Ue4Camera& out) {
     float raw[7] = {};
     if (!cli.ReadRaw(cam_mgr + pov_off, raw, sizeof(raw))) return false;
     for (float v : raw) if (!std::isfinite(v)) return false;
     const float loc_mag = std::fabs(raw[0]) + std::fabs(raw[1]) + std::fabs(raw[2]);
     if (loc_mag < 5.0f || loc_mag > 5000000.0f) return false;
-    if (std::fabs(raw[3]) > 89.9f || std::fabs(raw[4]) > 360.5f || std::fabs(raw[5]) > 45.0f) return false;
+    // Reject garbage memory outside valid Euler angle ranges, then unwrap UE4 [0, 360) -> [-180, +180]!
+    // CRITICAL: When shot/flinching or looking down, UE4 wraps negative Pitch/Roll to ~330..359.9 deg!
+    if (std::fabs(raw[3]) > 360.5f || std::fabs(raw[4]) > 360.5f || std::fabs(raw[5]) > 360.5f) return false;
+    const float pitch = WrapAngle180(raw[3]);
+    const float yaw   = WrapAngle180(raw[4]);
+    const float roll  = WrapAngle180(raw[5]);
+    if (std::fabs(pitch) > 90.0f || std::fabs(roll) > 65.0f) return false;
     if (raw[6] < 2.0f || raw[6] > 140.0f) return false;
 
     out.valid = true;
     out.loc   = { raw[0], raw[1], raw[2] };
-    out.pitch = raw[3];
-    out.yaw   = raw[4];
-    out.roll  = raw[5];
+    out.pitch = pitch;
+    out.yaw   = yaw;
+    out.roll  = roll;
     out.fov   = raw[6];
     BuildUe4CameraAxes(out);
     return true;
@@ -4186,6 +4210,10 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             if (!cli.Read<uint64_t>(ap + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
             byte_mem::Vec3 rpos{};
             cli.Read<byte_mem::Vec3>(byte_mem::Client::UntagUserPtr(rt) + ws.root_loc_off, rpos);
+            const float d_m = std::sqrt((rpos.x - ws.local_pos.x)*(rpos.x - ws.local_pos.x) +
+                                        (rpos.y - ws.local_pos.y)*(rpos.y - ws.local_pos.y) +
+                                        (rpos.z - ws.local_pos.z)*(rpos.z - ws.local_pos.z)) * 0.01f;
+            if (!std::isfinite(d_m) || d_m < 1.0f || d_m > 85.0f) continue;
             mesh = byte_mem::Client::UntagUserPtr(mesh);
             float dbg_rrot[3] = {}, dbg_mrot[3] = {}, dbg_rq[4] = {}, dbg_mq[4] = {};
             const uint32_t droff = gr.has_scene_rot ? gr.scene_rel_rot_off : static_cast<uint32_t>(ro.scene_rel_rot);
@@ -5126,7 +5154,7 @@ static void ReaderThreadMain() {
 
                         // Process at most 3 sub-levels per tick (<0.5ms!)
                         if (sub_level_cursor < sub_levels_list.size()) {
-                            const size_t end_i = std::min<size_t>(sub_level_cursor + 3U, sub_levels_list.size());
+                            const size_t end_i = std::min<size_t>(sub_level_cursor + 1U, sub_levels_list.size());
                             std::vector<uint64_t> slice_aptrs;
                             slice_aptrs.reserve(512);
                             for (; sub_level_cursor < end_i; ++sub_level_cursor) {
@@ -5379,6 +5407,12 @@ static void ReaderThreadMain() {
                                                  raw_inst.find("SafeBox") != std::string::npos)) {
                                                 continue;
                                             }
+                                            const std::string ril = ToLowerStr(raw_inst);
+                                            if (!cfg.loot_show_spawn_spots &&
+                                                (ril.find("lootloose") != std::string::npos || ril.find("loose_") != std::string::npos ||
+                                                 ril.find("_loose") != std::string::npos || ril.find("piecemeal") != std::string::npos)) {
+                                                continue;
+                                            }
                                             std::string inst = CleanInstanceLabel(raw_inst);
                                             if (!inst.empty() && inst != "Container") clbl = inst;
                                         }
@@ -5450,7 +5484,7 @@ static void ReaderThreadMain() {
                                     const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                     dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                 }
-                                if (has_r154 && dist_m < 0.75f) continue;
+                                if (has_r154 && dist_m < 0.25f) continue;
                                 // --- 2. Characters (PMC / BOSS / BOT PMC / SCAV) ---
                                 if (cm.is_character) {
                                     if (!want_chars) {
@@ -5827,6 +5861,9 @@ static void ReaderThreadMain() {
                                 ws.count_pmcs++;
                                 ws.entities.push_back(std::move(es));
                             }
+
+                            // Stamp exact character pose capture time BEFORE loot work so 120Hz extrapolation matches true age!
+                            if (ws.snap_tp.time_since_epoch().count() == 0) ws.snap_tp = std::chrono::steady_clock::now();
 
                             // 3c. Merge Cold Static Sub-Level Loot (pure RAM — zero syscalls!)
                             if (want_static_loot && ws.has_local_pos) {
@@ -6211,9 +6248,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                 const bool h_ok = ProjectUE4(ws.cam, headW, sw, sh, hx, hy, hd, cfg.w2s_aspect_mode);
                 const bool f_ok = ProjectUE4(ws.cam, feetW, sw, sh, fx, fy, fd, cfg.w2s_aspect_mode);
                 const bool c_ok = ProjectUE4(ws.cam, e.pos, sw, sh, cxp, cyp, cd, cfg.w2s_aspect_mode);
-                const bool any_ok = (h_ok && f_ok && hd >= 30.0f && fd >= 30.0f) || (c_ok && cd >= 30.0f);
-
-                // Project skeleton segments once so both skeleton drawing & tight box wrapping share exact coordinates!
+                // Project skeleton segments FIRST so close-range enemies stay visible even when feet clip behind near-plane!
                 ImVec2 segA[kMaxSkelSegs]{}, segB[kMaxSkelSegs]{};
                 int drawnSegs = 0;
                 float minSX = FLT_MAX, maxSX = -FLT_MAX, minSY = FLT_MAX, maxSY = -FLT_MAX;
@@ -6232,31 +6267,42 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                     }
                 }
 
+                const bool any_ok = (drawnSegs >= 2) || (h_ok && hd >= 8.0f) || (c_ok && cd >= 8.0f);
+
                 float bH = 0.0f, bW = 0.0f, x = 0.0f, y = 0.0f;
-                if (drawnSegs >= 4 && ((h_ok && hd >= 12.0f) || (c_ok && cd >= 12.0f))) {
-                    // Tight skeleton-wrapped 2D bounds (hugs standing, crouching, leaning, AND close-range enemies!)
-                    const float topY = (h_ok && hd >= 12.0f) ? std::min(minSY, hy) : minSY;
-                    const float botY = (f_ok && fd >= 12.0f) ? std::max(maxSY, fy) : maxSY;
-                    bH = std::clamp(botY - topY, 16.0f, sh * 0.92f);
+                if (drawnSegs >= 2) {
+                    // Tight skeleton-wrapped 2D bounds (hugs standing, crouching, leaning, AND point-blank enemies!)
+                    const float topY = (h_ok && hd >= 8.0f) ? std::min(minSY, hy) : minSY;
+                    const float botY = (f_ok && fd >= 8.0f) ? std::max(maxSY, fy) : maxSY;
+                    bH = std::clamp(botY - topY, 16.0f, sh * 0.94f);
                     const float padX = std::max(4.0f, bH * 0.09f);
                     const float rawW = (maxSX - minSX) + padX * 2.0f;
-                    bW = std::clamp(std::max(rawW, bH * 0.34f), 10.0f, sw * 0.55f);
+                    bW = std::clamp(std::max(rawW, bH * 0.34f), 10.0f, sw * 0.65f);
                     x  = (minSX + maxSX) * 0.5f - bW * 0.5f;
                     y  = topY;
-                } else if (h_ok && f_ok && hd >= 30.0f && fd >= 30.0f) {
-                    bH = std::clamp(std::fabs(fy - hy), 14.0f, sh * 0.90f);
-                    bW = std::clamp(bH * 0.48f, 8.0f, sw * 0.45f);
+                } else if (h_ok && f_ok && hd >= 8.0f && fd >= 8.0f) {
+                    bH = std::clamp(std::fabs(fy - hy), 14.0f, sh * 0.94f);
+                    bW = std::clamp(bH * 0.48f, 8.0f, sw * 0.65f);
                     x  = (hx + fx) * 0.5f - bW * 0.5f;
                     y  = std::min(hy, fy);
-                } else if (c_ok && cd >= 30.0f) {
+                } else if (c_ok && cd >= 8.0f) {
                     const float tan_hf = std::tan(std::clamp(ws.cam.fov, 2.0f, 140.0f) * 0.5f * kDeg2Rad);
                     const bool use_yfov = (cfg.w2s_aspect_mode == 2) ||
                         (cfg.w2s_aspect_mode == 0 && (sw / std::max(1.0f, sh)) > 1.85f);
                     const float focal = (use_yfov ? (sh * 0.5f * (16.0f / 9.0f)) : (sw * 0.5f)) / std::max(0.01f, tan_hf);
-                    bH = std::clamp((176.0f * focal) / cd, 14.0f, sh * 0.90f);
-                    bW = std::clamp(bH * 0.48f, 8.0f, sw * 0.45f);
+                    bH = std::clamp((176.0f * focal) / cd, 14.0f, sh * 0.94f);
+                    bW = std::clamp(bH * 0.48f, 8.0f, sw * 0.65f);
                     x  = cxp - bW * 0.5f;
                     y  = cyp - bH * 0.5f;
+                } else if (h_ok && hd >= 8.0f) {
+                    const float tan_hf = std::tan(std::clamp(ws.cam.fov, 2.0f, 140.0f) * 0.5f * kDeg2Rad);
+                    const bool use_yfov = (cfg.w2s_aspect_mode == 2) ||
+                        (cfg.w2s_aspect_mode == 0 && (sw / std::max(1.0f, sh)) > 1.85f);
+                    const float focal = (use_yfov ? (sh * 0.5f * (16.0f / 9.0f)) : (sw * 0.5f)) / std::max(0.01f, tan_hf);
+                    bH = std::clamp((176.0f * focal) / hd, 14.0f, sh * 0.94f);
+                    bW = std::clamp(bH * 0.48f, 8.0f, sw * 0.65f);
+                    x  = hx - bW * 0.5f;
+                    y  = hy;
                 }
 
                 const float boxCenterX = x + bW * 0.5f;
@@ -7074,9 +7120,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.20")
+        // Right: Brand Signature ("STUDIO · 3.21")
         {
-            const char* brand = "STUDIO · 3.20";
+            const char* brand = "STUDIO · 3.21";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
@@ -7650,14 +7696,16 @@ static void RenderThreadMain() {
                     if (ReadValidPov(cam_cli, lcm, p1, fresh_cam) || ReadValidPov(cam_cli, lcm, p2, fresh_cam)) {
                         ws.cam = fresh_cam;
                     }
-                    // Render-time micro-extrapolation (bridges the 4-16ms gap between Reader commit and EGL swap!)
-                    const float render_dt = std::chrono::duration<float>(now_tp - ws.snap_tp).count();
-                    if (render_dt > 0.001f && render_dt <= 0.045f) {
+                    // Render-time micro-extrapolation (bridges Reader pose capture -> EGL swap; capped <= 55cm so stops never overshoot!)
+                    const float render_dt = std::clamp(std::chrono::duration<float>(now_tp - ws.snap_tp).count(), 0.0f, 0.075f);
+                    if (render_dt > 0.001f) {
                         for (auto& e : ws.entities) {
                             if (e.kind != ACTOR_CHARACTER) continue;
                             const float spd2 = e.vel.x*e.vel.x + e.vel.y*e.vel.y + e.vel.z*e.vel.z;
-                            if (spd2 < 25.0f || spd2 > (700.0f * 700.0f)) continue;
-                            const float dx = e.vel.x * render_dt, dy = e.vel.y * render_dt, dz = e.vel.z * render_dt;
+                            if (spd2 < 25.0f || spd2 > (750.0f * 750.0f)) continue;
+                            float dx = e.vel.x * render_dt, dy = e.vel.y * render_dt, dz = e.vel.z * render_dt;
+                            const float step = std::sqrt(dx*dx + dy*dy + dz*dz);
+                            if (step > 55.0f) { const float s = 55.0f / step; dx *= s; dy *= s; dz *= s; }
                             e.pos.x += dx; e.pos.y += dy; e.pos.z += dz;
                             if (e.has_head_bone) { e.head_pos.x += dx; e.head_pos.y += dy; e.head_pos.z += dz; }
                             if (e.has_foot_bone) { e.foot_pos.x += dx; e.foot_pos.y += dy; e.foot_pos.z += dz; }
