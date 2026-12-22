@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.18 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.19 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -2263,6 +2263,7 @@ static std::string FormatCleanLootName(const std::string& raw) {
     if (sl.find("food") != std::string::npos) return "Food";
     if (sl.find("paper") != std::string::npos) return "Paper";
     if (sl.find("fridge") != std::string::npos) return "Fridge";
+    if (sl.find("antichemical") != std::string::npos || sl.find("chemicalcloth") != std::string::npos) return "Hazmat Suit";
     if (sl.find("safe") != std::string::npos) return "SAFE";
     if (sl.find("airdrop") != std::string::npos) return "AIRDROP";
 
@@ -2544,7 +2545,11 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         // so empty spawn points NEVER masquerade as real containers or mislabel a Fuse as HIGH LOOT!
         const bool is_loose_spawn = (clsl.find("lootloose") != std::string::npos ||
                                      clsl.find("looseweapon") != std::string::npos ||
+                                     clsl.find("loose_weapon") != std::string::npos ||
                                      clsl.find("looseitem") != std::string::npos ||
+                                     clsl.find("loose_item") != std::string::npos ||
+                                     clsl.find("loose_") != std::string::npos ||
+                                     clsl.find("_loose") != std::string::npos ||
                                      clsl.find("piecemeal") != std::string::npos ||
                                      clsl.find("specialdrop") != std::string::npos ||
                                      clsl.find("militarysuppl") != std::string::npos ||
@@ -3293,8 +3298,9 @@ struct CachedStaticLoot {
 };
 
 struct DummyInvMgrCache {
-    bool mgr_reflected = false;
-    bool sm_reflected  = false;
+    bool mgr_reflected  = false;
+    bool sm_reflected   = false;
+    bool lite_reflected = false;
     uint32_t inv_count_off   = 0x0308U;
     uint32_t dummy_items_off = 0x0310U; // MapProperty DummyItems (TMap<Key, FDummyItem>)
     uint32_t reuse_sm_off    = 0x0360U;
@@ -3307,6 +3313,23 @@ struct DummyInvMgrCache {
     uint8_t  sc_vis_mask     = 0U;
     uint32_t sc_hid_off      = 0U;      // Reflected USceneComponent::bHiddenInGame
     uint8_t  sc_hid_mask     = 0U;
+
+    // Reflected LiteInventory fields (loose floor/desk items like Film Stock, Gold Lions, Keys!)
+    uint64_t lite_cls_ptr        = 0ULL;
+    uint32_t lite_owner_off      = 0U;
+    uint32_t lite_parent_off     = 0U;
+    uint32_t lite_root_off       = 0U;
+    uint32_t lite_mesh_comp_off  = 0U;
+    uint32_t lite_mesh_asset_off = 0U;
+    uint32_t lite_loc_off        = 0U;
+    uint32_t lite_name_str_off   = 0U;
+    uint32_t lite_name_fn_off    = 0U;
+    uint32_t lite_item_id_off    = 0U;
+    uint32_t lite_hidden_off     = 0U;
+    uint8_t  lite_hidden_mask    = 0U;
+    uint32_t lite_obj_offs[8]    = {};
+    int      lite_obj_cnt        = 0;
+    std::string lite_fields_diag;
 };
 
 struct Ue4TMapHeader {
@@ -3360,6 +3383,51 @@ static void ReflectStaticMeshCompOnce(const byte_mem::Client& cli, CachedFNamePo
         });
     if (seen >= 8 && dc.sm_asset_off != 0) dc.sm_reflected = true;
 }
+
+static void ReflectLiteInventoryOnce(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                     uint64_t lite_obj, DummyInvMgrCache& dc) {
+    if (dc.lite_reflected || !IsValidPtr(lite_obj)) return;
+    uint64_t lcls = 0;
+    if (!cli.Read<uint64_t>(lite_obj + ab::kUObjectClassPrivate, lcls) || !IsValidPtr(lcls)) return;
+    lcls = byte_mem::Client::UntagUserPtr(lcls);
+    dc.lite_cls_ptr = lcls;
+    dc.lite_obj_cnt = 0;
+    dc.lite_fields_diag.clear();
+    int seen = 0;
+    ScanClassFFields(cli, fn, lcls, 6,
+        [&](const std::string&, const std::string& pn, const std::string& pt, uint32_t po, uint8_t bmask) {
+            seen++;
+            const std::string pnl = ToLowerStr(pn);
+            if (dc.lite_fields_diag.size() < 420U) {
+                char fb[80];
+                std::snprintf(fb, sizeof(fb), "%s(%s)+0x%X ", pn.c_str(), pt.c_str(), po);
+                dc.lite_fields_diag += fb;
+            }
+            if (pt == "ObjectProperty") {
+                if (dc.lite_obj_cnt < 8 && po >= 0x28U && po < 0x500U) dc.lite_obj_offs[dc.lite_obj_cnt++] = po;
+                if (dc.lite_owner_off == 0 && (pnl == "owner" || pnl == "owneractor" || pnl == "ownercharacter")) dc.lite_owner_off = po;
+                else if (dc.lite_parent_off == 0 && (pnl.find("parent") != std::string::npos || pnl.find("container") != std::string::npos)) dc.lite_parent_off = po;
+                else if (dc.lite_root_off == 0 && pnl == "rootcomponent") dc.lite_root_off = po;
+                else if (dc.lite_mesh_comp_off == 0 && (pnl.find("meshcomp") != std::string::npos || pnl == "mesh" || pnl == "staticmeshcomponent")) dc.lite_mesh_comp_off = po;
+                else if (dc.lite_mesh_asset_off == 0 && (pnl == "staticmesh" || pnl == "skeletalmesh" || pnl.find("meshasset") != std::string::npos)) dc.lite_mesh_asset_off = po;
+            } else if (pt == "StructProperty") {
+                if (dc.lite_loc_off == 0 && (pnl.find("location") != std::string::npos || pnl == "pos" || pnl == "position")) dc.lite_loc_off = po;
+            } else if (pt == "StrProperty") {
+                if (dc.lite_name_str_off == 0 && (pnl.find("name") != std::string::npos || pnl.find("asset") != std::string::npos || pnl.find("res") != std::string::npos)) dc.lite_name_str_off = po;
+            } else if (pt == "NameProperty") {
+                if (dc.lite_name_fn_off == 0 && (pnl.find("name") != std::string::npos || pnl.find("row") != std::string::npos)) dc.lite_name_fn_off = po;
+            } else if (pt == "IntProperty" || pt == "UInt32Property" || pt == "Int64Property") {
+                if (dc.lite_item_id_off == 0 && (pnl == "itemid" || pnl == "templateid" || pnl == "cfgid" || pnl == "configid" || pnl == "resid" || pnl == "id")) dc.lite_item_id_off = po;
+            } else if (pt == "BoolProperty") {
+                if (dc.lite_hidden_off == 0 && (pnl == "bhidden" || pnl == "bispickedup" || pnl == "bincontainer" || pnl == "bdestroyed")) {
+                    dc.lite_hidden_off = po; dc.lite_hidden_mask = bmask;
+                }
+            }
+        });
+    if (seen >= 1) dc.lite_reflected = true;
+}
+
+static std::string LookupDummyItemLabel(uint32_t item_id, LootRarity& out_rarity);
 
 // Reads EVERY live loose ground/desk item (Silver Badge, Canned Carp, Canned Stew, Portable Jack, Gold Lion, Keys!)
 // directly from SGClientDummyInventoryMgr::DummyItems (+0x310 TMap) & RuntimeIDToInventory (+0x380 TMap)!
@@ -3518,6 +3586,106 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                     out_items.push_back(std::move(s));
                     break;
                 }
+            } else if (cnm.find("LiteInventory") != std::string::npos) {
+                ReflectLiteInventoryOnce(cli, fn, obj, dc);
+                // Skip LiteInventory owned by a character or sitting inside a container/backpack
+                if (dc.lite_hidden_off != 0) {
+                    uint8_t hb = 0;
+                    if (cli.Read<uint8_t>(obj + dc.lite_hidden_off, hb) && (hb & dc.lite_hidden_mask) != 0U) continue;
+                }
+                if (dc.lite_owner_off != 0) {
+                    uint64_t own = 0;
+                    if (cli.Read<uint64_t>(obj + dc.lite_owner_off, own) && IsValidPtr(own)) continue;
+                }
+                if (dc.lite_parent_off != 0) {
+                    uint64_t par = 0;
+                    if (cli.Read<uint64_t>(obj + dc.lite_parent_off, par) && IsValidPtr(par)) continue;
+                }
+
+                // 1) Try reflected MeshComp / ObjectProperty pointers first (UStaticMeshComponent / USkeletalMeshComponent)
+                bool handled = false;
+                auto try_mesh_ptr = [&](uint64_t mp) -> bool {
+                    mp = byte_mem::Client::UntagUserPtr(mp);
+                    if (!IsValidPtr(mp)) return false;
+                    uint64_t mcls = 0; uint32_t mfn = 0;
+                    if (!cli.Read<uint64_t>(mp + ab::kUObjectClassPrivate, mcls) || !IsValidPtr(mcls)) return false;
+                    if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(mcls) + ab::kUObjectNamePrivate, mfn)) return false;
+                    const std::string mcn = fn.Get(cli, mfn);
+                    if (mcn.find("StaticMeshComponent") != std::string::npos) return inspect_mesh_comp(mp, false);
+                    if (mcn.find("SkeletalMeshComponent") != std::string::npos) return inspect_mesh_comp(mp, true);
+                    return false;
+                };
+                if (dc.lite_mesh_comp_off != 0) {
+                    uint64_t mp = 0;
+                    if (cli.Read<uint64_t>(obj + dc.lite_mesh_comp_off, mp)) handled = try_mesh_ptr(mp);
+                }
+                if (!handled) {
+                    for (int oi = 0; oi < dc.lite_obj_cnt; ++oi) {
+                        const uint32_t oo = dc.lite_obj_offs[oi];
+                        if (oo == dc.lite_owner_off || oo == dc.lite_parent_off || oo == dc.lite_mesh_comp_off) continue;
+                        uint64_t mp = 0;
+                        if (cli.Read<uint64_t>(obj + oo, mp) && try_mesh_ptr(mp)) {
+                            dc.lite_mesh_comp_off = oo;
+                            handled = true;
+                            break;
+                        }
+                    }
+                }
+                if (handled) continue;
+
+                // 2) Fallback: read world position from reflected Location or RootComponent + label from MeshAsset/Str/FName/ItemID
+                byte_mem::Vec3 lpos{};
+                bool has_lpos = false;
+                if (dc.lite_loc_off != 0) {
+                    byte_mem::Vec3 cand{};
+                    if (cli.Read(obj + dc.lite_loc_off, cand) &&
+                        std::isfinite(cand.x) && std::isfinite(cand.y) && std::isfinite(cand.z) &&
+                        (std::fabs(cand.x) + std::fabs(cand.y) + std::fabs(cand.z)) >= 50.0f &&
+                        (std::fabs(cand.x) + std::fabs(cand.y) + std::fabs(cand.z)) < 2000000.0f) {
+                        lpos = cand; has_lpos = true;
+                    }
+                }
+                if (!has_lpos && dc.lite_root_off != 0) {
+                    uint64_t lrt = 0;
+                    if (cli.Read<uint64_t>(obj + dc.lite_root_off, lrt) && IsValidPtr(lrt)) {
+                        has_lpos = ReadSceneWorldPos(cli, lrt, loc_off, gr, ro, lpos);
+                    }
+                }
+                if (!has_lpos) continue;
+                const float dx = lpos.x - local_pos.x, dy = lpos.y - local_pos.y, dz = lpos.z - local_pos.z;
+                const float dm = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
+                if (dm < 0.15f || dm > max_dist_m) continue;
+
+                std::string raw_nm;
+                if (dc.lite_mesh_asset_off != 0) {
+                    uint64_t ma = 0; uint32_t af = 0;
+                    if (cli.Read<uint64_t>(obj + dc.lite_mesh_asset_off, ma) && IsValidPtr(ma) &&
+                        cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ma) + ab::kUObjectNamePrivate, af)) {
+                        raw_nm = fn.Get(cli, af);
+                    }
+                }
+                if (raw_nm.empty() && dc.lite_name_str_off != 0) raw_nm = ReadUe4FString(cli, obj + dc.lite_name_str_off, 28);
+                if (raw_nm.empty() && dc.lite_name_fn_off != 0) {
+                    uint32_t nf = 0;
+                    if (cli.Read<uint32_t>(obj + dc.lite_name_fn_off, nf)) raw_nm = fn.Get(cli, nf);
+                }
+                LootRarity rar = RARITY_BLUE;
+                std::string lbl;
+                if (!raw_nm.empty() && raw_nm != "None") {
+                    if (IsJunkOrPlaceDummyName(raw_nm)) continue;
+                    lbl = FormatDummyMeshItemName(raw_nm, rar);
+                } else if (dc.lite_item_id_off != 0) {
+                    uint32_t iid = 0;
+                    if (cli.Read<uint32_t>(obj + dc.lite_item_id_off, iid) && iid != 0U) {
+                        lbl = LookupDummyItemLabel(iid, rar);
+                    }
+                }
+                if (lbl.empty()) continue;
+                ActorSnap s{};
+                s.actor = obj; s.kind = ACTOR_LOOT_ITEM; s.rarity = rar; s.category = LCAT_GROUND;
+                s.loot_prio = (rar >= RARITY_PURPLE) ? 3U : 2U;
+                s.label = std::move(lbl); s.pos = lpos; s.dist_m = dm;
+                out_items.push_back(std::move(s));
             } else if (cnm.find("BP_") == 0 || cnm.find("SGInventory") != std::string::npos || cnm.find("Item") != std::string::npos) {
                 // Live AActor* / SGInventory* pointer inside RuntimeIDToInventory
                 if (IsJunkOrPlaceDummyName(cnm)) continue;
@@ -3558,7 +3726,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
 
     // 1. Scan active DummyItems TMap (+0x310) & RuntimeIDToInventory TMap (+0x380)
     scan_tmap_objects(dc.dummy_items_off, 196608U);
-    scan_tmap_objects(dc.rt_to_inv_off, 65536U);
+    scan_tmap_objects(dc.rt_to_inv_off, 131072U);
 
     // 2. Also scan ReUseStaticMeshComponents (+0x360) & ReUseSKMeshComponents (+0x370) if non-empty
     auto scan_mesh_array = [&](uint32_t arr_off, bool is_skeletal) {
@@ -3745,6 +3913,37 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             };
             dump_map_sample("DummyItems", dm_hdr);
             dump_map_sample("RTToInv", rt_hdr);
+            if (!dbg_dc.lite_fields_diag.empty()) {
+                std::fprintf(f, "  LiteInventory FFields: %s\n", dbg_dc.lite_fields_diag.c_str());
+            }
+            if (rt_hdr.num > 0 && IsValidPtr(rt_hdr.data)) {
+                uint8_t rtb[0x120] = {};
+                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(rt_hdr.data), rtb, sizeof(rtb))) {
+                    for (size_t o = 0; o + 8U <= sizeof(rtb); o += 8U) {
+                        uint64_t p = 0; std::memcpy(&p, rtb + o, 8);
+                        if (!IsValidPtr(p) || (p & 7ULL) != 0ULL) continue;
+                        p = byte_mem::Client::UntagUserPtr(p);
+                        uint64_t uc = 0; uint32_t cf = 0;
+                        if (cli.Read<uint64_t>(p + ab::kUObjectClassPrivate, uc) && IsValidPtr(uc) &&
+                            cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(uc) + ab::kUObjectNamePrivate, cf) &&
+                            fn.Get(cli, cf).find("LiteInventory") != std::string::npos) {
+                            uint8_t lb[0x120] = {};
+                            if (cli.ReadRaw(p, lb, sizeof(lb))) {
+                                std::fprintf(f, "  LiteInventory sample @0x%llx (+0x28..+0x118):\n", static_cast<unsigned long long>(p));
+                                for (size_t lo = 0x28; lo + 16 <= sizeof(lb); lo += 16) {
+                                    uint64_t q[2] = {}; float fl[4] = {};
+                                    std::memcpy(q, lb + lo, 16); std::memcpy(fl, lb + lo, 16);
+                                    std::fprintf(f, "    +0x%03zX: %016llx %016llx | f=(%.1f,%.1f,%.1f,%.1f)\n",
+                                                 lo, static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]),
+                                                 std::isfinite(fl[0]) ? fl[0] : 0.0f, std::isfinite(fl[1]) ? fl[1] : 0.0f,
+                                                 std::isfinite(fl[2]) ? fl[2] : 0.0f, std::isfinite(fl[3]) ? fl[3] : 0.0f);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             std::sort(live_mesh_items.begin(), live_mesh_items.end(),
                       [](const ActorSnap& a, const ActorSnap& b) { return a.dist_m < b.dist_m; });
             for (size_t li = 0; li < std::min<size_t>(live_mesh_items.size(), 15U); ++li) {
@@ -4333,7 +4532,14 @@ static void ReaderThreadMain() {
     byte_mem::Client cli;
     if (!cli.Open(g_eng.dev_path)) {
         const std::string fb = DC_STR("/dev/diag_ipc0");
-        if (!cli.Open(fb)) return;
+        if (!cli.Open(fb)) {
+            WorldSnapshot err_ws{};
+            err_ws.map_name = "Sealed / Reboot";
+            err_ws.gw_diag  = "NO DRIVER (REBOOT)";
+            { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(err_ws); }
+            SetToast("Driver sealed/missing — reboot phone", 5000);
+            return;
+        }
     }
     g_eng.hook_sealable.store(cli.IsSealable(), std::memory_order_relaxed);
     g_eng.hook_sealed.store(cli.IsSealed(), std::memory_order_relaxed);
@@ -4368,6 +4574,13 @@ static void ReaderThreadMain() {
     SkeletonCalib skel{};
     DummyInvMgrCache dummy_mgr_cache{};
     std::unordered_map<uint64_t, RemotePlayerHold> remote_hold_cache;
+    struct CharVelTrack {
+        byte_mem::Vec3 pos{};
+        byte_mem::Vec3 vel{};
+        std::chrono::steady_clock::time_point tp{};
+        uint32_t last_seen = 0;
+    };
+    std::unordered_map<uint64_t, CharVelTrack> char_vel_map;
     DecoyZoneTracker decoy_zone{};
     std::unordered_map<uint64_t, CachedClassMeta> class_meta_cache;
 
@@ -4448,6 +4661,7 @@ static void ReaderThreadMain() {
             if (!was_true_idle) {
                 was_true_idle = true;
                 remote_hold_cache.clear();
+                char_vel_map.clear();
                 cached_dummy_loot.clear();
                 WorldSnapshot empty_ws{};
                 empty_ws.pid = cached_pid;
@@ -4504,6 +4718,7 @@ static void ReaderThreadMain() {
                 skel = SkeletonCalib{};
                 dummy_mgr_cache = DummyInvMgrCache{};
                 remote_hold_cache.clear();
+                char_vel_map.clear();
                 decoy_zone.Reset();
                 ps_name_cache.clear();
                 cached_dummy_loot.clear();
@@ -4559,6 +4774,7 @@ static void ReaderThreadMain() {
                     gr.cmov_calibrated = false;
                     gr.cmov_loc_cnt = 0;
                     remote_hold_cache.clear();
+                    char_vel_map.clear();
                     decoy_zone.Reset();
                     ps_name_cache.clear();
                     cached_dummy_loot.clear();
@@ -4963,6 +5179,12 @@ static void ReaderThreadMain() {
                             BatchReadClassPtrs(cli, aptrs, cls_ptrs);
 
                             const auto tick_now = loop_start;
+                            if ((tick_cnt & 63U) == 0U && char_vel_map.size() > 64U) {
+                                for (auto vit = char_vel_map.begin(); vit != char_vel_map.end(); ) {
+                                    if (tick_cnt - vit->second.last_seen > 80U) vit = char_vel_map.erase(vit);
+                                    else ++vit;
+                                }
+                            }
                             if ((tick_cnt & 63U) == 0U && !remote_hold_cache.empty()) {
                                 for (auto hit = remote_hold_cache.begin(); hit != remote_hold_cache.end(); ) {
                                     const float age = std::chrono::duration<float>(tick_now - hit->second.last_live_tp).count();
@@ -5388,10 +5610,39 @@ static void ReaderThreadMain() {
                                     es.pos_verified = (cm.is_ai_char || got_live_r320 || used_hold);
                                     es.label = std::move(label); es.pos = pos; es.dist_m = dist_m;
                                     {
+                                        bool got_v = false;
                                         auto hit_v = remote_hold_cache.find(ap);
                                         if (hit_v != remote_hold_cache.end() && hit_v->second.ever_r320) {
                                             es.vel = hit_v->second.vel;
+                                            got_v = true;
                                         }
+                                        auto& vt = char_vel_map[ap];
+                                        if (!got_v) {
+                                            if (vt.last_seen != 0 && (tick_cnt - vt.last_seen) <= 10U) {
+                                                const float dt = std::chrono::duration<float>(tick_now - vt.tp).count();
+                                                if (dt >= 0.005f && dt <= 0.16f) {
+                                                    const float vx = (pos.x - vt.pos.x) / dt;
+                                                    const float vy = (pos.y - vt.pos.y) / dt;
+                                                    const float vz = (pos.z - vt.pos.z) / dt;
+                                                    const float spd = std::sqrt(vx*vx + vy*vy + vz*vz);
+                                                    if (std::isfinite(spd) && spd <= 750.0f) {
+                                                        vt.vel.x = vt.vel.x * 0.45f + vx * 0.55f;
+                                                        vt.vel.y = vt.vel.y * 0.45f + vy * 0.55f;
+                                                        vt.vel.z = vt.vel.z * 0.45f + vz * 0.55f;
+                                                    } else {
+                                                        vt.vel = {};
+                                                    }
+                                                }
+                                            } else {
+                                                vt.vel = {};
+                                            }
+                                            es.vel = vt.vel;
+                                        } else {
+                                            vt.vel = es.vel;
+                                        }
+                                        vt.pos = pos;
+                                        vt.tp  = tick_now;
+                                        vt.last_seen = tick_cnt;
                                     }
 
                                     if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f) {
@@ -6785,9 +7036,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.18")
+        // Right: Brand Signature ("STUDIO · 3.19")
         {
-            const char* brand = "STUDIO · 3.18";
+            const char* brand = "STUDIO · 3.19";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
