@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.25 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.26 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -108,6 +108,18 @@ struct RuntimeOffsets {
     uint32_t fname_len_shift       = ab::kFNameLenShift;
     uint32_t fname_stride          = ab::kFNameStride;
     uint8_t  fname_xor_key         = ab::kFNameXorKey;
+    uint32_t uobj_chunk_size       = ab::kUObjectChunkSize;
+    uint32_t uobj_item_stride      = ab::kUObjectItemStride;
+    uint64_t uobj_class_private    = ab::kUObjectClassPrivate;
+    uint64_t uobj_name_private     = ab::kUObjectNamePrivate;
+    uint64_t uobj_outer_private    = ab::kUObjectOuterPrivate;
+    uint64_t ref_super_off         = 0x40ULL;
+    uint64_t ref_child_props_off   = 0x50ULL;
+    uint32_t ref_ff_class_off      = 0x08U;
+    uint32_t ref_ff_next_off       = 0x20U;
+    uint32_t ref_ff_name_off       = 0x28U;
+    uint32_t ref_fp_offset_off     = 0x4CU;
+    uint32_t ref_fp_bool_mask_off  = 0x7AU;
     uint64_t world_persistent_lvl  = ab::kWorldPersistentLevel;
     uint64_t world_levels          = ab::kWorldLevels;
     uint64_t world_game_state      = ab::kWorldGameState;
@@ -152,6 +164,37 @@ struct RuntimeOffsets {
     bool     loaded_ini            = false;
 };
 
+struct Ue4DynamicLayout {
+    uint32_t uobj_chunk_size     = ab::kUObjectChunkSize;
+    uint32_t uobj_item_stride    = ab::kUObjectItemStride;
+    uint64_t uobj_cls            = ab::kUObjectClassPrivate;
+    uint64_t uobj_name           = ab::kUObjectNamePrivate;
+    uint64_t uobj_outer          = ab::kUObjectOuterPrivate;
+    uint64_t ref_super           = 0x40ULL;
+    uint64_t ref_child_props     = 0x50ULL;
+    uint32_t ref_ff_class        = 0x08U;
+    uint32_t ref_ff_next         = 0x20U;
+    uint32_t ref_ff_name         = 0x28U;
+    uint32_t ref_fp_offset       = 0x4CU;
+    uint32_t ref_fp_bool_mask    = 0x7AU;
+};
+static Ue4DynamicLayout g_rt_layout{};
+
+static void SyncDynamicLayout(const RuntimeOffsets& ro) {
+    g_rt_layout.uobj_chunk_size  = (ro.uobj_chunk_size >= 4096U && ro.uobj_chunk_size <= 262144U) ? ro.uobj_chunk_size : ab::kUObjectChunkSize;
+    g_rt_layout.uobj_item_stride = (ro.uobj_item_stride >= 16U && ro.uobj_item_stride <= 64U) ? ro.uobj_item_stride : ab::kUObjectItemStride;
+    g_rt_layout.uobj_cls         = (ro.uobj_class_private >= 0x08ULL && ro.uobj_class_private <= 0x40ULL) ? ro.uobj_class_private : ab::kUObjectClassPrivate;
+    g_rt_layout.uobj_name        = (ro.uobj_name_private >= 0x08ULL && ro.uobj_name_private <= 0x40ULL) ? ro.uobj_name_private : ab::kUObjectNamePrivate;
+    g_rt_layout.uobj_outer       = (ro.uobj_outer_private >= 0x08ULL && ro.uobj_outer_private <= 0x48ULL) ? ro.uobj_outer_private : ab::kUObjectOuterPrivate;
+    g_rt_layout.ref_super        = (ro.ref_super_off >= 0x20ULL && ro.ref_super_off <= 0x80ULL) ? ro.ref_super_off : 0x40ULL;
+    g_rt_layout.ref_child_props  = (ro.ref_child_props_off >= 0x30ULL && ro.ref_child_props_off <= 0x90ULL) ? ro.ref_child_props_off : 0x50ULL;
+    g_rt_layout.ref_ff_class     = (ro.ref_ff_class_off <= 0x40U) ? ro.ref_ff_class_off : 0x08U;
+    g_rt_layout.ref_ff_next      = (ro.ref_ff_next_off <= 0x50U) ? ro.ref_ff_next_off : 0x20U;
+    g_rt_layout.ref_ff_name      = (ro.ref_ff_name_off <= 0x50U) ? ro.ref_ff_name_off : 0x28U;
+    g_rt_layout.ref_fp_offset    = (ro.ref_fp_offset_off <= 0x70U) ? ro.ref_fp_offset_off : 0x4CU;
+    g_rt_layout.ref_fp_bool_mask = (ro.ref_fp_bool_mask_off <= 0x86U) ? ro.ref_fp_bool_mask_off : 0x7AU;
+}
+
 static RuntimeOffsets LoadRuntimeOffsets() {
     RuntimeOffsets o{};
     const std::string p_ini = PathRuntimeOffsets();
@@ -184,6 +227,18 @@ static RuntimeOffsets LoadRuntimeOffsets() {
         else if (k == "kFNameLenShift" && uv) { o.fname_len_shift = static_cast<uint32_t>(uv); }
         else if (k == "kFNameStride" && uv) { o.fname_stride = static_cast<uint32_t>(uv); }
         else if (k == "kFNameXorKey") { o.fname_xor_key = static_cast<uint8_t>(uv); }
+        else if (k == "kUObjectChunkSize" && uv >= 4096ULL && uv <= 262144ULL) { o.uobj_chunk_size = static_cast<uint32_t>(uv); }
+        else if (k == "kUObjectItemStride" && uv >= 16ULL && uv <= 64ULL) { o.uobj_item_stride = static_cast<uint32_t>(uv); }
+        else if (k == "kUObjectClassPrivate" && uv >= 0x08ULL && uv <= 0x40ULL) { o.uobj_class_private = uv; }
+        else if (k == "kUObjectNamePrivate" && uv >= 0x08ULL && uv <= 0x40ULL) { o.uobj_name_private = uv; }
+        else if (k == "kUObjectOuterPrivate" && uv >= 0x08ULL && uv <= 0x48ULL) { o.uobj_outer_private = uv; }
+        else if (k == "kUStructSuperStruct" && uv >= 0x20ULL && uv <= 0x80ULL) { o.ref_super_off = uv; }
+        else if (k == "kUStructChildProperties" && uv >= 0x30ULL && uv <= 0x90ULL) { o.ref_child_props_off = uv; }
+        else if (k == "kFFieldClass" && uv <= 0x40ULL) { o.ref_ff_class_off = static_cast<uint32_t>(uv); }
+        else if (k == "kFFieldNext" && uv <= 0x50ULL) { o.ref_ff_next_off = static_cast<uint32_t>(uv); }
+        else if (k == "kFFieldName" && uv <= 0x50ULL) { o.ref_ff_name_off = static_cast<uint32_t>(uv); }
+        else if (k == "kFPropOffset" && uv <= 0x70ULL) { o.ref_fp_offset_off = static_cast<uint32_t>(uv); }
+        else if (k == "kFBoolByteMask" && uv <= 0x86ULL) { o.ref_fp_bool_mask_off = static_cast<uint32_t>(uv); }
         else if (k == "kWorldPersistentLevel" && uv) { o.world_persistent_lvl = uv; }
         else if (k == "kWorldLevels" && uv) { o.world_levels = uv; }
         else if (k == "kWorldGameState" && uv) { o.world_game_state = uv; }
@@ -229,6 +284,7 @@ static RuntimeOffsets LoadRuntimeOffsets() {
     if (o.char_mesh < 0x300ULL) o.char_mesh = ab::kCharacterMesh;
     if (o.cam_pov_primary > 0x2400ULL) o.cam_pov_primary = ab::kCamMgrPovPrimary;
     o.loaded_ini = (applied >= 3);
+    SyncDynamicLayout(o);
     return o;
 }
 
@@ -1021,21 +1077,21 @@ static void ScanClassFFields(const byte_mem::Client& cli, CachedFNamePool& fn,
     for (int depth = 0; depth < max_depth && IsValidPtr(cur_cls); ++depth) {
         uint32_t cfidx = 0;
         std::string cls_nm;
-        if (cli.Read<uint32_t>(cur_cls + ab::kUObjectNamePrivate, cfidx)) cls_nm = fn.Get(cli, cfidx);
+        if (cli.Read<uint32_t>(cur_cls + g_rt_layout.uobj_name, cfidx)) cls_nm = fn.Get(cli, cfidx);
         if (cls_nm == "Object" || cls_nm.empty()) break;
 
         uint64_t head = 0;
-        if (cli.Read<uint64_t>(cur_cls + 0x50ULL, head) && IsValidPtr(head)) {
+        if (cli.Read<uint64_t>(cur_cls + g_rt_layout.ref_child_props, head) && IsValidPtr(head)) {
             uint64_t cur = byte_mem::Client::UntagUserPtr(head);
             for (int step = 0; step < 512 && IsValidPtr(cur); ++step) {
-                uint8_t buf[0x84] = {};
+                uint8_t buf[0x88] = {};
                 if (!cli.ReadRaw(cur, buf, sizeof(buf))) break;
                 uint64_t fcls = 0, nxt = 0;
                 uint32_t nf = 0, poff = 0;
-                std::memcpy(&fcls, buf + 0x08, 8);
-                std::memcpy(&nxt,  buf + 0x20, 8);
-                std::memcpy(&nf,   buf + 0x28, 4);
-                std::memcpy(&poff, buf + 0x4C, 4);
+                std::memcpy(&fcls, buf + g_rt_layout.ref_ff_class,  8);
+                std::memcpy(&nxt,  buf + g_rt_layout.ref_ff_next,   8);
+                std::memcpy(&nf,   buf + g_rt_layout.ref_ff_name,   4);
+                std::memcpy(&poff, buf + g_rt_layout.ref_fp_offset, 4);
                 const std::string pnm = fn.Get(cli, nf);
                 std::string ptp;
                 fcls = byte_mem::Client::UntagUserPtr(fcls);
@@ -1043,7 +1099,8 @@ static void ScanClassFFields(const byte_mem::Client& cli, CachedFNamePool& fn,
                     uint32_t tf = 0;
                     if (cli.Read<uint32_t>(fcls, tf)) ptp = fn.Get(cli, tf);
                 }
-                const uint8_t bmask = (buf[0x7A] != 0U) ? buf[0x7A] : 0xFFU;
+                const uint8_t raw_bm = buf[g_rt_layout.ref_fp_bool_mask];
+                const uint8_t bmask = (raw_bm != 0U) ? raw_bm : 0xFFU;
                 if (!pnm.empty() && pnm != "None" && poff < 0x10000U) {
                     cb(cls_nm, pnm, ptp, poff, bmask);
                 }
@@ -1051,7 +1108,7 @@ static void ScanClassFFields(const byte_mem::Client& cli, CachedFNamePool& fn,
             }
         }
         uint64_t sup = 0;
-        if (!cli.Read<uint64_t>(cur_cls + 0x40ULL, sup)) break;
+        if (!cli.Read<uint64_t>(cur_cls + g_rt_layout.ref_super, sup)) break;
         cur_cls = byte_mem::Client::UntagUserPtr(sup);
     }
 }
@@ -1079,7 +1136,7 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
 
     if (gr.calibrated || !IsValidPtr(local_pawn)) return;
     uint64_t pawn_cls = 0;
-    if (!cli.Read<uint64_t>(local_pawn + ab::kUObjectClassPrivate, pawn_cls) || !IsValidPtr(pawn_cls)) return;
+    if (!cli.Read<uint64_t>(local_pawn + g_rt_layout.uobj_cls, pawn_cls) || !IsValidPtr(pawn_cls)) return;
 
     bool saw_actor = false;
     ScanClassFFields(cli, fn, pawn_cls, 12,
@@ -1103,7 +1160,7 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
 
     if (IsValidPtr(local_root)) {
         uint64_t rcls = 0;
-        if (cli.Read<uint64_t>(local_root + ab::kUObjectClassPrivate, rcls) && IsValidPtr(rcls)) {
+        if (cli.Read<uint64_t>(local_root + g_rt_layout.uobj_cls, rcls) && IsValidPtr(rcls)) {
             ScanClassFFields(cli, fn, rcls, 6,
                 [&](const std::string& cls_nm, const std::string& pnm, const std::string&, uint32_t off, uint8_t) {
                     if (cls_nm == "SceneComponent") {
@@ -1125,7 +1182,7 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
     uint64_t lmesh = 0;
     if (cli.Read<uint64_t>(local_pawn + gr.char_mesh_off, lmesh) && IsValidPtr(lmesh)) {
         uint64_t mcls = 0;
-        if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lmesh) + ab::kUObjectClassPrivate, mcls) && IsValidPtr(mcls)) {
+        if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lmesh) + g_rt_layout.uobj_cls, mcls) && IsValidPtr(mcls)) {
             ScanClassFFields(cli, fn, mcls, 8,
                 [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
                     if (gr.skel_mesh_asset_off == 0 && pnm == "SkeletalMesh" && ptp == "ObjectProperty") {
@@ -1142,8 +1199,8 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
             if (!cli.Read<uint64_t>(local_pawn + off, ptr) || !IsValidPtr(ptr)) return false;
             ptr = byte_mem::Client::UntagUserPtr(ptr);
             uint64_t ccls = 0; uint32_t cfn = 0;
-            if (!cli.Read<uint64_t>(ptr + ab::kUObjectClassPrivate, ccls) || !IsValidPtr(ccls)) return false;
-            if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + ab::kUObjectNamePrivate, cfn)) return false;
+            if (!cli.Read<uint64_t>(ptr + g_rt_layout.uobj_cls, ccls) || !IsValidPtr(ccls)) return false;
+            if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + g_rt_layout.uobj_name, cfn)) return false;
             const std::string cnm = ToLowerStr(fn.Get(cli, cfn));
             if (cnm.find("movement") != std::string::npos) {
                 gr.char_move_comp_off = off;
@@ -1163,7 +1220,7 @@ static void CalibrateGlobalReflection(const byte_mem::Client& cli, CachedFNamePo
         uint64_t lcm = 0;
         if (cli.Read<uint64_t>(local_pawn + gr.char_move_comp_off, lcm) && IsValidPtr(lcm)) {
             uint64_t cm_cls = 0;
-            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lcm) + ab::kUObjectClassPrivate, cm_cls) && IsValidPtr(cm_cls)) {
+            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lcm) + g_rt_layout.uobj_cls, cm_cls) && IsValidPtr(cm_cls)) {
                 ScanClassFFields(cli, fn, cm_cls, 10,
                     [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
                         if (gr.move_last_loc_off == 0 && pnm == "LastUpdateLocation" && ptp == "StructProperty") gr.move_last_loc_off = off;
@@ -1194,8 +1251,8 @@ static void CalibrateCharMoveLiveOffsets(const byte_mem::Client& cli, CachedFNam
             if (!cli.Read<uint64_t>(local_pawn + off, ptr) || !IsValidPtr(ptr)) return false;
             ptr = byte_mem::Client::UntagUserPtr(ptr);
             uint64_t ccls = 0; uint32_t cfn = 0;
-            if (!cli.Read<uint64_t>(ptr + ab::kUObjectClassPrivate, ccls) || !IsValidPtr(ccls)) return false;
-            if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + ab::kUObjectNamePrivate, cfn)) return false;
+            if (!cli.Read<uint64_t>(ptr + g_rt_layout.uobj_cls, ccls) || !IsValidPtr(ccls)) return false;
+            if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + g_rt_layout.uobj_name, cfn)) return false;
             const std::string cnm = ToLowerStr(fn.Get(cli, cfn));
             if (cnm.find("movement") != std::string::npos) {
                 gr.char_move_comp_off = off;
@@ -1219,7 +1276,7 @@ static void CalibrateCharMoveLiveOffsets(const byte_mem::Client& cli, CachedFNam
     // 2. Reflect LastUpdateLocation / LastUpdateRotation / Velocity FFields on SGCharacterMovementComponent
     if (gr.move_last_loc_off == 0 || gr.move_vel_off == 0) {
         uint64_t cm_cls = 0;
-        if (cli.Read<uint64_t>(lcm + ab::kUObjectClassPrivate, cm_cls) && IsValidPtr(cm_cls)) {
+        if (cli.Read<uint64_t>(lcm + g_rt_layout.uobj_cls, cm_cls) && IsValidPtr(cm_cls)) {
             ScanClassFFields(cli, fn, byte_mem::Client::UntagUserPtr(cm_cls), 10,
                 [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
                     if (gr.move_last_loc_off == 0 && pnm == "LastUpdateLocation" && ptp == "StructProperty") gr.move_last_loc_off = off;
@@ -1302,7 +1359,7 @@ static void ReflectCharacterClassOnce(const byte_mem::Client& cli, CachedFNamePo
         uint64_t dcomp = 0;
         if (cli.Read<uint64_t>(sample_pawn + cm.death_comp_off, dcomp) && IsValidPtr(dcomp)) {
             uint64_t dcls = 0;
-            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(dcomp) + ab::kUObjectClassPrivate, dcls) && IsValidPtr(dcls)) {
+            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(dcomp) + g_rt_layout.uobj_cls, dcls) && IsValidPtr(dcls)) {
                 cm.death_comp_reflected = true;
                 ScanClassFFields(cli, fn, dcls, 5,
                     [&](const std::string& cnm, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t bmask) {
@@ -1935,7 +1992,7 @@ static const BoneIndexMap* ResolveBoneMapForMesh(const byte_mem::Client& cli, Ca
     // Fallback: follow USkeletalMesh::Skeleton (USkeleton*) if FinalRefBoneInfo wasn't directly on USkeletalMesh
     if (!ok) {
         uint64_t sm_cls = 0;
-        if (cli.Read<uint64_t>(skel_asset + ab::kUObjectClassPrivate, sm_cls) && IsValidPtr(sm_cls)) {
+        if (cli.Read<uint64_t>(skel_asset + g_rt_layout.uobj_cls, sm_cls) && IsValidPtr(sm_cls)) {
             uint32_t sk_off = 0;
             ScanClassFFields(cli, fn, sm_cls, 4,
                 [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
@@ -2518,7 +2575,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
                                                    uint64_t cls_ptr) {
     CachedClassMeta m{};
     uint32_t cfidx = 0;
-    if (cli.Read<uint32_t>(cls_ptr + ab::kUObjectNamePrivate, cfidx)) m.name = fn.Get(cli, cfidx);
+    if (cli.Read<uint32_t>(cls_ptr + g_rt_layout.uobj_name, cfidx)) m.name = fn.Get(cli, cfidx);
     const std::string& cls = m.name;
     if (cls.empty() || cls == "None") { m.rejected = true; return m; }
 
@@ -2586,7 +2643,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
     uint64_t cur = cls_ptr;
     for (int hop = 0; hop < 10 && IsValidPtr(cur); ++hop) {
         uint32_t fi = 0; std::string nm;
-        if (cli.Read<uint32_t>(cur + ab::kUObjectNamePrivate, fi)) nm = fn.Get(cli, fi);
+        if (cli.Read<uint32_t>(cur + g_rt_layout.uobj_name, fi)) nm = fn.Get(cli, fi);
         if (nm == "Object" || nm == "Actor" || nm.empty()) break;
 
         const std::string nml = ToLowerStr(nm);
@@ -2599,7 +2656,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
                  nml.find("deathbox") != std::string::npos || nml.find("searchable") != std::string::npos) { m.is_container = true; }
 
         uint64_t sup = 0;
-        if (!cli.Read<uint64_t>(cur + 0x40ULL, sup)) break;
+        if (!cli.Read<uint64_t>(cur + g_rt_layout.ref_super, sup)) break;
         cur = byte_mem::Client::UntagUserPtr(sup);
     }
 
@@ -2797,7 +2854,7 @@ static bool ReadSceneWorldPos(const byte_mem::Client& cli, uint64_t root,
     // Attached component: record AttachParent's owning actor (OuterPrivate +0x20) so we can reject worn character gear!
     if (out_attach_owner && IsValidPtr(att)) {
         uint64_t att_outer = 0;
-        if (cli.Read<uint64_t>(att + ab::kUObjectOuterPrivate, att_outer) && IsValidPtr(att_outer)) {
+        if (cli.Read<uint64_t>(att + g_rt_layout.uobj_outer, att_outer) && IsValidPtr(att_outer)) {
             *out_attach_owner = byte_mem::Client::UntagUserPtr(att_outer);
         }
     }
@@ -3445,7 +3502,7 @@ static void ReflectDummyInvMgrOnce(const byte_mem::Client& cli, CachedFNamePool&
                                    uint64_t dmgr, DummyInvMgrCache& dc) {
     if (dc.mgr_reflected || !IsValidPtr(dmgr)) return;
     uint64_t dcls = 0;
-    if (!cli.Read<uint64_t>(dmgr + ab::kUObjectClassPrivate, dcls) || !IsValidPtr(dcls)) return;
+    if (!cli.Read<uint64_t>(dmgr + g_rt_layout.uobj_cls, dcls) || !IsValidPtr(dcls)) return;
     int seen = 0;
     ScanClassFFields(cli, fn, dcls, 6,
         [&](const std::string&, const std::string& pn, const std::string& pt, uint32_t po, uint8_t) {
@@ -3465,7 +3522,7 @@ static void ReflectStaticMeshCompOnce(const byte_mem::Client& cli, CachedFNamePo
                                       uint64_t sm_comp, DummyInvMgrCache& dc) {
     if (dc.sm_reflected || !IsValidPtr(sm_comp)) return;
     uint64_t ccls = 0;
-    if (!cli.Read<uint64_t>(sm_comp + ab::kUObjectClassPrivate, ccls) || !IsValidPtr(ccls)) return;
+    if (!cli.Read<uint64_t>(sm_comp + g_rt_layout.uobj_cls, ccls) || !IsValidPtr(ccls)) return;
     int seen = 0;
     ScanClassFFields(cli, fn, ccls, 8,
         [&](const std::string&, const std::string& pn, const std::string& pt, uint32_t po, uint8_t bmask) {
@@ -3485,7 +3542,7 @@ static void ReflectLiteInventoryOnce(const byte_mem::Client& cli, CachedFNamePoo
                                      uint64_t lite_obj, DummyInvMgrCache& dc) {
     if (dc.lite_reflected || !IsValidPtr(lite_obj)) return;
     uint64_t lcls = 0;
-    if (!cli.Read<uint64_t>(lite_obj + ab::kUObjectClassPrivate, lcls) || !IsValidPtr(lcls)) return;
+    if (!cli.Read<uint64_t>(lite_obj + g_rt_layout.uobj_cls, lcls) || !IsValidPtr(lcls)) return;
     lcls = byte_mem::Client::UntagUserPtr(lcls);
     dc.lite_cls_ptr = lcls;
     dc.lite_obj_cnt = 0;
@@ -3569,7 +3626,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
 
         uint32_t af = 0;
         std::string raw_nm;
-        if (cli.Read<uint32_t>(asset + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
+        if (cli.Read<uint32_t>(asset + g_rt_layout.uobj_name, af)) raw_nm = fn.Get(cli, af);
         if (raw_nm.empty() || raw_nm == "None" || IsJunkOrPlaceDummyName(raw_nm)) return false;
 
         LootRarity rar = RARITY_BLUE;
@@ -3690,7 +3747,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
             batch.clear();
             for (size_t i = 0; i < n; ++i) {
                 byte_batch_item it{};
-                it.target_addr = cand_ptrs[b0 + i] + ab::kUObjectClassPrivate;
+                it.target_addr = cand_ptrs[b0 + i] + g_rt_layout.uobj_cls;
                 it.user_buf = reinterpret_cast<uint64_t>(&cls_ptrs[b0 + i]);
                 it.size = 8U;
                 batch.push_back(it);
@@ -3711,7 +3768,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
             auto it = cls_names.find(cp);
             if (it == cls_names.end()) {
                 uint32_t fi = 0; std::string nm;
-                if (cli.Read<uint32_t>(cp + ab::kUObjectNamePrivate, fi)) nm = fn.Get(cli, fi);
+                if (cli.Read<uint32_t>(cp + g_rt_layout.uobj_name, fi)) nm = fn.Get(cli, fi);
                 it = cls_names.emplace(cp, std::move(nm)).first;
             }
             const std::string& cnm = it->second;
@@ -3737,7 +3794,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                     if (dm < 0.15f || dm > max_dist_m) continue;
 
                     uint32_t af = 0; std::string raw_nm;
-                    if (cli.Read<uint32_t>(obj + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
+                    if (cli.Read<uint32_t>(obj + g_rt_layout.uobj_name, af)) raw_nm = fn.Get(cli, af);
                     if (raw_nm.empty() || raw_nm == "None" || IsJunkOrPlaceDummyName(raw_nm)) break;
                     LootRarity rar = RARITY_BLUE;
                     std::string lbl = FormatDummyMeshItemName(raw_nm, rar);
@@ -3776,8 +3833,8 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                     mp = byte_mem::Client::UntagUserPtr(mp);
                     if (!IsValidPtr(mp)) return false;
                     uint64_t mcls = 0; uint32_t mfn = 0;
-                    if (!cli.Read<uint64_t>(mp + ab::kUObjectClassPrivate, mcls) || !IsValidPtr(mcls)) return false;
-                    if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(mcls) + ab::kUObjectNamePrivate, mfn)) return false;
+                    if (!cli.Read<uint64_t>(mp + g_rt_layout.uobj_cls, mcls) || !IsValidPtr(mcls)) return false;
+                    if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(mcls) + g_rt_layout.uobj_name, mfn)) return false;
                     const std::string mcn = fn.Get(cli, mfn);
                     if (mcn.find("StaticMeshComponent") != std::string::npos) return inspect_mesh_comp(mp, false);
                     if (mcn.find("SkeletalMeshComponent") != std::string::npos) return inspect_mesh_comp(mp, true);
@@ -3828,7 +3885,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                 if (dc.lite_mesh_asset_off != 0) {
                     uint64_t ma = 0; uint32_t af = 0;
                     if (cli.Read<uint64_t>(obj + dc.lite_mesh_asset_off, ma) && IsValidPtr(ma) &&
-                        cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ma) + ab::kUObjectNamePrivate, af)) {
+                        cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ma) + g_rt_layout.uobj_name, af)) {
                         raw_nm = fn.Get(cli, af);
                     }
                 }
@@ -3881,7 +3938,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
                     if (cli.Read<uint8_t>(obj + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) continue;
                 }
                 uint32_t af = 0; std::string raw_nm;
-                if (cli.Read<uint32_t>(obj + ab::kUObjectNamePrivate, af)) raw_nm = fn.Get(cli, af);
+                if (cli.Read<uint32_t>(obj + g_rt_layout.uobj_name, af)) raw_nm = fn.Get(cli, af);
                 if (raw_nm.empty() || raw_nm == "None") raw_nm = cnm;
                 if (IsJunkOrPlaceDummyName(raw_nm)) continue;
                 LootRarity rar = RARITY_BLUE;
@@ -3985,7 +4042,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
             batch.clear();
             for (size_t i = 0; i < bn; ++i) {
                 byte_batch_item it{};
-                it.target_addr = uniq[b0 + i] + ab::kUObjectClassPrivate;
+                it.target_addr = uniq[b0 + i] + g_rt_layout.uobj_cls;
                 it.user_buf = reinterpret_cast<uint64_t>(&ccls[b0 + i]);
                 it.size = 8U;
                 batch.push_back(it);
@@ -4004,7 +4061,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
             auto it = cnames.find(ccls[i]);
             if (it == cnames.end()) {
                 uint32_t fi = 0; std::string nm;
-                if (cli.Read<uint32_t>(ccls[i] + ab::kUObjectNamePrivate, fi)) nm = fn.Get(cli, fi);
+                if (cli.Read<uint32_t>(ccls[i] + g_rt_layout.uobj_name, fi)) nm = fn.Get(cli, fi);
                 it = cnames.emplace(ccls[i], std::move(nm)).first;
             }
             const std::string& cn = it->second;
@@ -4033,6 +4090,15 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                  ws.local_pos.x, ws.local_pos.y, ws.local_pos.z, ws.cam.loc.x, ws.cam.loc.y, ws.cam.loc.z);
     std::fprintf(f, "PID=%d Map=%s INI=%d CamValid=%d FOV=%.1f Aspect=%u RootLoc=+0x%X\n",
                  ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cam.aspect_constraint, ws.root_loc_off);
+    std::fprintf(f, "DynLayout : UObj(Cls=+0x%llX Nm=+0x%llX Out=+0x%llX Chk=%u St=%u) Refl(Sup=+0x%llX ChP=+0x%llX FCls=+0x%X Nxt=+0x%X Nm=+0x%X Off=+0x%X BM=+0x%X)\n",
+                 static_cast<unsigned long long>(g_rt_layout.uobj_cls),
+                 static_cast<unsigned long long>(g_rt_layout.uobj_name),
+                 static_cast<unsigned long long>(g_rt_layout.uobj_outer),
+                 g_rt_layout.uobj_chunk_size, g_rt_layout.uobj_item_stride,
+                 static_cast<unsigned long long>(g_rt_layout.ref_super),
+                 static_cast<unsigned long long>(g_rt_layout.ref_child_props),
+                 g_rt_layout.ref_ff_class, g_rt_layout.ref_ff_next,
+                 g_rt_layout.ref_ff_name, g_rt_layout.ref_fp_offset, g_rt_layout.ref_fp_bool_mask);
     std::fprintf(f, "GlobalRefl: Owner=+0x%X(%d) Hidden=+0x%X(0x%02X) Attach=+0x%X(%d) RelLoc=+0x%X RelRot=+0x%X(%d) Mesh=+0x%X SkelAsset=+0x%X PawnPS=+0x%X PCPS=+0x%X CharMove=+0x%X LastUpdLoc=+0x%X Vel=+0x%X RepMove=+0x%X\n",
                  gr.actor_owner_off, gr.has_owner ? 1 : 0, gr.actor_hidden_off, gr.actor_hidden_mask,
                  gr.scene_attach_off, gr.has_attach ? 1 : 0, gr.scene_rel_loc_off, gr.scene_rel_rot_off, gr.has_scene_rot ? 1 : 0,
@@ -4111,9 +4177,9 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                     for (int k = 0; k < 2; ++k) {
                         if (IsValidPtr(q[k]) && (q[k] & 7ULL) == 0ULL) {
                             uint64_t uc = 0; uint32_t cf = 0, of = 0;
-                            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(q[k]) + ab::kUObjectClassPrivate, uc) && IsValidPtr(uc)) {
-                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(uc) + ab::kUObjectNamePrivate, cf);
-                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(q[k]) + ab::kUObjectNamePrivate, of);
+                            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(q[k]) + g_rt_layout.uobj_cls, uc) && IsValidPtr(uc)) {
+                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(uc) + g_rt_layout.uobj_name, cf);
+                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(q[k]) + g_rt_layout.uobj_name, of);
                                 pnote += " [" + fn.Get(cli, cf) + ":" + fn.Get(cli, of) + "]";
                             }
                         }
@@ -4138,8 +4204,8 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                         if (!IsValidPtr(p) || (p & 7ULL) != 0ULL) continue;
                         p = byte_mem::Client::UntagUserPtr(p);
                         uint64_t uc = 0; uint32_t cf = 0;
-                        if (cli.Read<uint64_t>(p + ab::kUObjectClassPrivate, uc) && IsValidPtr(uc) &&
-                            cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(uc) + ab::kUObjectNamePrivate, cf) &&
+                        if (cli.Read<uint64_t>(p + g_rt_layout.uobj_cls, uc) && IsValidPtr(uc) &&
+                            cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(uc) + g_rt_layout.uobj_name, cf) &&
                             fn.Get(cli, cf).find("LiteInventory") != std::string::npos) {
                             uint8_t lb[0x120] = {};
                             if (cli.ReadRaw(p, lb, sizeof(lb))) {
@@ -4280,7 +4346,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         ap = byte_mem::Client::UntagUserPtr(ap);
         if (ap == ws.local_pawn) continue;
         uint64_t cls = 0, rt = 0;
-        if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cls) || !IsValidPtr(cls)) continue;
+        if (!cli.Read<uint64_t>(ap + g_rt_layout.uobj_cls, cls) || !IsValidPtr(cls)) continue;
         cls = byte_mem::Client::UntagUserPtr(cls);
         auto it = cm_cache.find(cls);
         if (it == cm_cache.end() || it->second.rejected) continue;
@@ -4350,7 +4416,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             if (gr.has_owner)  cli.Read<uint64_t>(ap + gr.actor_owner_off, own);
             if (gr.has_attach) cli.Read<uint64_t>(rt + gr.scene_attach_off, att);
             uint32_t af = 0; std::string anm;
-            if (cli.Read<uint32_t>(ap + ab::kUObjectNamePrivate, af)) anm = fn.Get(cli, af);
+            if (cli.Read<uint32_t>(ap + g_rt_layout.uobj_name, af)) anm = fn.Get(cli, af);
             char lb[256];
             std::snprintf(lb, sizeof(lb), "  %5.1fm Class=%-28s Inst='%s' Own=%d Att=%d",
                           dm, cm.name.c_str(), anm.c_str(), own != 0 ? 1 : 0, att != 0 ? 1 : 0);
@@ -4365,7 +4431,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             ap = byte_mem::Client::UntagUserPtr(ap);
             if (ap == ws.local_pawn) continue;
             uint64_t cls = 0;
-            if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cls) || !IsValidPtr(cls)) continue;
+            if (!cli.Read<uint64_t>(ap + g_rt_layout.uobj_cls, cls) || !IsValidPtr(cls)) continue;
             auto it = cm_cache.find(byte_mem::Client::UntagUserPtr(cls));
             if (it == cm_cache.end() || !it->second.is_ai_char) continue;
             uint64_t mesh = 0, rt = 0;
@@ -4460,9 +4526,9 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             if (!IsValidPtr(ap) || dg_n >= 16) continue;
             ap = byte_mem::Client::UntagUserPtr(ap);
             uint64_t cls = 0, rt = 0;
-            if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cls) || !IsValidPtr(cls)) continue;
+            if (!cli.Read<uint64_t>(ap + g_rt_layout.uobj_cls, cls) || !IsValidPtr(cls)) continue;
             uint32_t cf = 0; std::string cnm;
-            if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(cls) + ab::kUObjectNamePrivate, cf)) cnm = fn.Get(cli, cf);
+            if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(cls) + g_rt_layout.uobj_name, cf)) cnm = fn.Get(cli, cf);
             const bool is_proxy = (cnm.find("Proxy") != std::string::npos && cnm.find("Character") != std::string::npos);
             const bool is_gear  = (cnm.find("Dogtag") != std::string::npos || cnm.find("MainWeapon") != std::string::npos);
             if (!is_proxy && !is_gear) continue;
@@ -4478,8 +4544,8 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             std::string own_cls = "NULL";
             if (IsValidPtr(own)) {
                 uint64_t ocp = 0; uint32_t ocf = 0;
-                if (cli.Read<uint64_t>(own + ab::kUObjectClassPrivate, ocp) && IsValidPtr(ocp) &&
-                    cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ocp) + ab::kUObjectNamePrivate, ocf)) {
+                if (cli.Read<uint64_t>(own + g_rt_layout.uobj_cls, ocp) && IsValidPtr(ocp) &&
+                    cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ocp) + g_rt_layout.uobj_name, ocf)) {
                     own_cls = fn.Get(cli, ocf);
                 }
             }
@@ -4506,8 +4572,8 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                         for (uint32_t co = 0x350U; co <= 0x420U; co += 8U) {
                             uint64_t cp = 0, ccls = 0; uint32_t cfn = 0;
                             if (cli.Read<uint64_t>(ws.local_pawn + co, cp) && IsValidPtr(cp) &&
-                                cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(cp) + ab::kUObjectClassPrivate, ccls) && IsValidPtr(ccls) &&
-                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + ab::kUObjectNamePrivate, cfn)) {
+                                cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(cp) + g_rt_layout.uobj_cls, ccls) && IsValidPtr(ccls) &&
+                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + g_rt_layout.uobj_name, cfn)) {
                                 std::fprintf(f, " +0x%X=%s", co, fn.Get(cli, cfn).c_str());
                             }
                         }
@@ -4591,9 +4657,9 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         ap = byte_mem::Client::UntagUserPtr(ap);
         if (ap == ws.local_pawn) continue;
         uint64_t cls = 0, rt = 0;
-        if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cls) || !IsValidPtr(cls)) continue;
+        if (!cli.Read<uint64_t>(ap + g_rt_layout.uobj_cls, cls) || !IsValidPtr(cls)) continue;
         uint32_t cf = 0; std::string cnm;
-        if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(cls) + ab::kUObjectNamePrivate, cf)) cnm = fn.Get(cli, cf);
+        if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(cls) + g_rt_layout.uobj_name, cf)) cnm = fn.Get(cli, cf);
         if (cnm.empty() ||
             (cnm.find("Pooled") != std::string::npos && cnm.find("Item") == std::string::npos &&
              cnm.find("Loot") == std::string::npos && cnm.find("Inventory") == std::string::npos &&
@@ -4616,7 +4682,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             if (cli.Read<uint8_t>(ap + gr.actor_hidden_off, hb) && (hb & gr.actor_hidden_mask) != 0U) hid = 1;
         }
         uint32_t af = 0; std::string anm;
-        if (cli.Read<uint32_t>(ap + ab::kUObjectNamePrivate, af)) anm = fn.Get(cli, af);
+        if (cli.Read<uint32_t>(ap + g_rt_layout.uobj_name, af)) anm = fn.Get(cli, af);
         std::fprintf(f, "  %4.1fm Class=%-30s Inst='%-32s' Own=%d(L=%d) Att=%d Hid=%u\n",
                      dm, cnm.c_str(), anm.c_str(), own != 0 ? 1 : 0, (own != 0 && own == ws.local_pawn) ? 1 : 0, att_own != 0 ? 1 : 0, hid);
         raw_n++;
@@ -4751,7 +4817,7 @@ static void BatchReadClassPtrs(const byte_mem::Client& cli,
         batch.clear();
         for (size_t i = 0; i < n; ++i) {
             byte_batch_item it{};
-            it.target_addr = aptrs[base + i] + ab::kUObjectClassPrivate;
+            it.target_addr = aptrs[base + i] + g_rt_layout.uobj_cls;
             it.user_buf    = reinterpret_cast<uint64_t>(&out_cls[base + i]);
             it.size        = 8U;
             batch.push_back(it);
@@ -4783,6 +4849,172 @@ struct GUObjDummyScanner {
     }
 };
 
+static bool ReadGUObjectArrayHeader(const byte_mem::Client& cli, uint64_t objs_va,
+                                    uint64_t& out_op, int32_t& out_nel, int32_t& out_nch) {
+    uint8_t hdr[32] = {};
+    if (!cli.ReadRaw(objs_va, hdr, sizeof(hdr))) return false;
+    uint64_t op = 0;
+    std::memcpy(&op, hdr + 0, 8);
+    op = byte_mem::Client::UntagUserPtr(op);
+    if (!IsValidPtr(op)) return false;
+
+    for (size_t i32_off : {16U, 8U}) {
+        int32_t f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+        std::memcpy(&f0, hdr + i32_off + 0,  4);
+        std::memcpy(&f1, hdr + i32_off + 4,  4);
+        std::memcpy(&f2, hdr + i32_off + 8,  4);
+        std::memcpy(&f3, hdr + i32_off + 12, 4);
+        // Standard (Max, Num, MaxChunks, NumChunks) or swapped (Num, Max, NumChunks, MaxChunks)
+        int32_t me = f0, ne = f1, mc = f2, nc = f3;
+        if (!(me >= 4096 && me <= 4000000 && ne > 0 && ne <= me && mc >= 1 && mc <= 512 && nc >= 1 && nc <= mc)) {
+            me = f1; ne = f0; mc = f3; nc = f2;
+            if (!(me >= 4096 && me <= 4000000 && ne > 0 && ne <= me && mc >= 1 && mc <= 512 && nc >= 1 && nc <= mc)) {
+                continue;
+            }
+        }
+        out_op = op; out_nel = ne; out_nch = nc;
+        return true;
+    }
+    return false;
+}
+
+static void ReadGUObjectSlice(const byte_mem::Client& cli, uint64_t objs_ptr,
+                              int32_t num_el, int32_t num_ch, int32_t& io_cursor,
+                              int32_t slice_cnt, std::vector<uint64_t>& out_objs) {
+    out_objs.clear();
+    const uint32_t chunk_sz = g_rt_layout.uobj_chunk_size;
+    const uint32_t stride   = g_rt_layout.uobj_item_stride;
+    const int32_t end_idx   = std::min<int32_t>(io_cursor + slice_cnt, num_el);
+    out_objs.reserve(static_cast<size_t>(std::max(0, end_idx - io_cursor)));
+
+    uint8_t sbuf[64 * 64]; // Supports stride up to 64B safely in <=4KB slices
+    while (io_cursor < end_idx) {
+        const int32_t ci = io_cursor / static_cast<int32_t>(chunk_sz);
+        const int32_t in_off = io_cursor % static_cast<int32_t>(chunk_sz);
+        if (ci >= num_ch) { io_cursor = num_el; break; }
+        uint64_t ch_ptr = 0;
+        if (!cli.Read<uint64_t>(objs_ptr + static_cast<uint64_t>(ci) * 8ULL, ch_ptr) || !IsValidPtr(ch_ptr)) {
+            io_cursor = (ci + 1) * static_cast<int32_t>(chunk_sz);
+            continue;
+        }
+        ch_ptr = byte_mem::Client::UntagUserPtr(ch_ptr);
+        const int32_t chunk_rem = static_cast<int32_t>(chunk_sz) - in_off;
+        const int32_t want_n = std::min<int32_t>(end_idx - io_cursor, chunk_rem);
+        int32_t done = 0;
+        while (done < want_n) {
+            const int32_t bn = std::min<int32_t>(64, want_n - done);
+            const uint64_t addr = ch_ptr + static_cast<uint64_t>(in_off + done) * stride;
+            if (cli.ReadRaw(addr, sbuf, static_cast<uint32_t>(bn) * stride)) {
+                for (int32_t k = 0; k < bn; ++k) {
+                    uint64_t o = 0;
+                    std::memcpy(&o, sbuf + static_cast<size_t>(k) * stride, 8);
+                    o = byte_mem::Client::UntagUserPtr(o);
+                    if (IsValidPtr(o)) out_objs.push_back(o);
+                }
+            }
+            done += bn;
+        }
+        io_cursor += want_n;
+    }
+}
+
+struct GUObjWorldScanner {
+    uint64_t objs_ptr = 0;
+    int32_t  num_el = 0;
+    int32_t  num_ch = 0;
+    int32_t  cursor = 0;
+    uint64_t world_cls_ptr = 0;
+    uint64_t best_world = 0;
+    int      best_score = 0;
+    std::unordered_set<uint64_t> non_world_cls;
+    std::chrono::steady_clock::time_point last_finish_tp{};
+
+    void Reset() {
+        objs_ptr = 0; num_el = 0; num_ch = 0; cursor = 0;
+        world_cls_ptr = 0; best_world = 0; best_score = 0;
+        non_world_cls.clear();
+        last_finish_tp = std::chrono::steady_clock::time_point{};
+    }
+};
+
+// Non-blocking GUObjectArray UWorld* fallback: if ACE zeroes .bss GWorld when launching mid-raid,
+// scans 2048 objects/tick (~0.8ms) to locate the active live UWorld* with PersistentLevel + LocalPlayers[0]!
+static uint64_t StepFindWorldInGUObjects(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                         uint64_t ue4_base, const RuntimeOffsets& ro,
+                                         GUObjWorldScanner& st,
+                                         const std::chrono::steady_clock::time_point& now) {
+    if (!ue4_base || ro.rva_guobject_objs == 0) return 0ULL;
+    if (st.objs_ptr == 0) {
+        if (st.last_finish_tp.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_finish_tp).count() < 1500) {
+            return 0ULL;
+        }
+        uint64_t op = 0; int32_t nel = 0, nch = 0;
+        if (!ReadGUObjectArrayHeader(cli, ue4_base + ro.rva_guobject_objs, op, nel, nch)) {
+            st.last_finish_tp = now;
+            return 0ULL;
+        }
+        st.objs_ptr = op; st.num_el = nel; st.num_ch = nch; st.cursor = 0;
+        st.best_world = 0; st.best_score = 0;
+    }
+
+    std::vector<uint64_t> objs;
+    ReadGUObjectSlice(cli, st.objs_ptr, st.num_el, st.num_ch, st.cursor, 2048, objs);
+
+    if (!objs.empty()) {
+        std::vector<uint64_t> ccls;
+        BatchReadClassPtrs(cli, objs, ccls);
+        for (size_t i = 0; i < objs.size(); ++i) {
+            const uint64_t cp = ccls[i];
+            if (!IsValidPtr(cp)) continue;
+            bool is_w = (st.world_cls_ptr != 0ULL && cp == st.world_cls_ptr);
+            if (!is_w) {
+                if (st.non_world_cls.count(cp)) continue;
+                uint32_t fi = 0; std::string cnm;
+                if (cli.Read<uint32_t>(cp + g_rt_layout.uobj_name, fi)) cnm = fn.Get(cli, fi);
+                if (cnm == "World") {
+                    st.world_cls_ptr = cp;
+                    is_w = true;
+                } else {
+                    if (st.non_world_cls.size() < 16384U) st.non_world_cls.insert(cp);
+                    continue;
+                }
+            }
+            const uint64_t w = objs[i];
+            uint64_t plvl = 0, gi = 0;
+            if (!cli.Read<uint64_t>(w + ro.world_persistent_lvl, plvl) || !IsValidPtr(plvl)) continue;
+            int sc = 100;
+            if (cli.Read<uint64_t>(w + ro.world_owning_gi, gi) && IsValidPtr(gi)) {
+                gi = byte_mem::Client::UntagUserPtr(gi);
+                sc += 100;
+                uint64_t lp_arr = 0, lp0 = 0, pc = 0;
+                if (cli.Read<uint64_t>(gi + ro.gi_local_players, lp_arr) && IsValidPtr(lp_arr) &&
+                    cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lp_arr), lp0) && IsValidPtr(lp0) &&
+                    cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lp0) + ro.lp_player_controller, pc) && IsValidPtr(pc)) {
+                    sc += 200;
+                }
+            }
+            if (sc > st.best_score) {
+                st.best_score = sc;
+                st.best_world = w;
+            }
+            if (st.best_score >= 400) {
+                const uint64_t found = st.best_world;
+                st.objs_ptr = 0; st.last_finish_tp = now;
+                return found;
+            }
+        }
+    }
+
+    if (st.cursor >= st.num_el) {
+        const uint64_t found = (st.best_score >= 200) ? st.best_world : 0ULL;
+        st.objs_ptr = 0;
+        st.last_finish_tp = now;
+        return found;
+    }
+    return 0ULL;
+}
+
 static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedFNamePool& fn,
                                             uint64_t ue4_base, const RuntimeOffsets& ro,
                                             const DummyInvMgrCache& dc, GUObjDummyScanner& st,
@@ -4793,17 +5025,8 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
             std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_finish_tp).count() < 4000) {
             return 0ULL;
         }
-        uint8_t hdr[32] = {};
-        if (!cli.ReadRaw(ue4_base + ro.rva_guobject_objs, hdr, sizeof(hdr))) {
-            st.last_finish_tp = now;
-            return 0ULL;
-        }
         uint64_t op = 0; int32_t nel = 0, nch = 0;
-        std::memcpy(&op,  hdr + 0,  8);
-        std::memcpy(&nel, hdr + 20, 4);
-        std::memcpy(&nch, hdr + 28, 4);
-        op = byte_mem::Client::UntagUserPtr(op);
-        if (!IsValidPtr(op) || nel <= 0 || nel > 600000 || nch <= 0 || nch > 64) {
+        if (!ReadGUObjectArrayHeader(cli, ue4_base + ro.rva_guobject_objs, op, nel, nch)) {
             st.last_finish_tp = now;
             return 0ULL;
         }
@@ -4811,40 +5034,8 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
     }
 
     // Time-slice: scan 2048 GUObject slots per tick (~0.8ms, zero frame drop!)
-    const int32_t end_idx = std::min<int32_t>(st.cursor + 2048, st.num_el);
     std::vector<uint64_t> objs;
-    objs.reserve(2048);
-
-    while (st.cursor < end_idx) {
-        const int32_t ci = st.cursor / static_cast<int32_t>(ab::kUObjectChunkSize);
-        const int32_t in_off = st.cursor % static_cast<int32_t>(ab::kUObjectChunkSize);
-        if (ci >= st.num_ch) { st.cursor = st.num_el; break; }
-        uint64_t ch_ptr = 0;
-        if (!cli.Read<uint64_t>(st.objs_ptr + static_cast<uint64_t>(ci) * 8ULL, ch_ptr) || !IsValidPtr(ch_ptr)) {
-            st.cursor = (ci + 1) * static_cast<int32_t>(ab::kUObjectChunkSize);
-            continue;
-        }
-        ch_ptr = byte_mem::Client::UntagUserPtr(ch_ptr);
-        const int32_t chunk_rem = static_cast<int32_t>(ab::kUObjectChunkSize) - in_off;
-        const int32_t want_n = std::min<int32_t>(end_idx - st.cursor, chunk_rem);
-        // Read in safe 3072-byte slices (128 * 24B = 3072B)
-        int32_t done = 0;
-        uint8_t sbuf[128 * ab::kUObjectItemStride];
-        while (done < want_n) {
-            const int32_t bn = std::min<int32_t>(128, want_n - done);
-            const uint64_t addr = ch_ptr + static_cast<uint64_t>(in_off + done) * ab::kUObjectItemStride;
-            if (cli.ReadRaw(addr, sbuf, static_cast<uint32_t>(bn) * ab::kUObjectItemStride)) {
-                for (int32_t k = 0; k < bn; ++k) {
-                    uint64_t o = 0;
-                    std::memcpy(&o, sbuf + static_cast<size_t>(k) * ab::kUObjectItemStride, 8);
-                    o = byte_mem::Client::UntagUserPtr(o);
-                    if (IsValidPtr(o)) objs.push_back(o);
-                }
-            }
-            done += bn;
-        }
-        st.cursor += want_n;
-    }
+    ReadGUObjectSlice(cli, st.objs_ptr, st.num_el, st.num_ch, st.cursor, 2048, objs);
 
     if (!objs.empty()) {
         std::vector<uint64_t> ccls;
@@ -4858,7 +5049,7 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
             if (!is_dm) {
                 if (st.non_dummy_cls.count(cp)) continue;
                 uint32_t fi = 0; std::string cnm;
-                if (cli.Read<uint32_t>(cp + ab::kUObjectNamePrivate, fi)) cnm = fn.Get(cli, fi);
+                if (cli.Read<uint32_t>(cp + g_rt_layout.uobj_name, fi)) cnm = fn.Get(cli, fi);
                 if (cnm.find("ClientDummyInventoryMgr") != std::string::npos ||
                     cnm.find("DummyInventoryMgr") != std::string::npos) {
                     st.dummy_cls_ptr = cp;
@@ -4870,7 +5061,7 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
             }
             // Skip CDO (Default__SGClientDummyInventoryMgr) and prefer instance with live InvCnt / RTToInv / DummyItems!
             uint32_t ofi = 0;
-            if (cli.Read<uint32_t>(objs[i] + ab::kUObjectNamePrivate, ofi)) {
+            if (cli.Read<uint32_t>(objs[i] + g_rt_layout.uobj_name, ofi)) {
                 const std::string onm = fn.Get(cli, ofi);
                 if (onm.rfind("Default__", 0) == 0) continue;
             }
@@ -4905,7 +5096,7 @@ static void ReflectPlayerStateDummyOnce(const byte_mem::Client& cli, CachedFName
                                         uint64_t ps, GlobalReflectionCache& gr) {
     if (gr.ps_dummy_reflected || !IsValidPtr(ps)) return;
     uint64_t pcls = 0;
-    if (!cli.Read<uint64_t>(ps + ab::kUObjectClassPrivate, pcls) || !IsValidPtr(pcls)) return;
+    if (!cli.Read<uint64_t>(ps + g_rt_layout.uobj_cls, pcls) || !IsValidPtr(pcls)) return;
     int seen = 0;
     ScanClassFFields(cli, fn, byte_mem::Client::UntagUserPtr(pcls), 8,
         [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
@@ -4968,6 +5159,7 @@ static void ReaderThreadMain() {
     SkeletonCalib skel{};
     DummyInvMgrCache dummy_mgr_cache{};
     GUObjDummyScanner guobj_dummy_scan{};
+    GUObjWorldScanner guobj_world_scan{};
     std::unordered_map<uint64_t, RemotePlayerHold> remote_hold_cache;
     struct CharVelTrack {
         byte_mem::Vec3 pos{};
@@ -5039,6 +5231,10 @@ static void ReaderThreadMain() {
             ro = LoadRuntimeOffsets();
             verified_loc_off = static_cast<uint32_t>(ro.scene_rel_loc);
             cached_gworld = 0; cached_cam_mgr = 0; cached_local_ps = 0; cached_dummy_mgr = 0;
+            guobj_dummy_scan.Reset();
+            guobj_world_scan.Reset();
+            fnames.Reset(cached_ue4, ro);
+            class_meta_cache.clear();
             SetToast(ro.loaded_ini ? "Reloaded profile" : "No profile cache (defaults)");
         }
         const bool dump_req        = g_eng.dump_debug_req.load(std::memory_order_relaxed);
@@ -5113,6 +5309,7 @@ static void ReaderThreadMain() {
                 skel = SkeletonCalib{};
                 dummy_mgr_cache = DummyInvMgrCache{};
                 guobj_dummy_scan.Reset();
+                guobj_world_scan.Reset();
                 remote_hold_cache.clear();
                 char_vel_map.clear();
                 decoy_zone.Reset();
@@ -5201,13 +5398,22 @@ static void ReaderThreadMain() {
                     ws.gw_diag = "EXPIRED";
                 }
             } else {
-                ws.gw_diag = gw_rd_ok ? "SLOT=0x0" : "SLOT=EFAULT";
+                // Fallback #2: If ACE zeroes .bss GWorld on mid-raid launch, recover live UWorld* from GUObjectArray!
+                uint64_t fb_w = StepFindWorldInGUObjects(cli, fnames, cached_ue4, ro, guobj_world_scan, loop_start);
+                if (IsValidPtr(fb_w)) {
+                    gworld = byte_mem::Client::UntagUserPtr(fb_w);
+                    cached_gworld = gworld;
+                    gw_miss_ticks = 0;
+                    ws.gw_diag = "GUOBJ";
+                } else {
+                    ws.gw_diag = (guobj_world_scan.objs_ptr != 0ULL) ? "GUOBJ_SCAN" : (gw_rd_ok ? "SLOT=0x0" : "SLOT=EFAULT");
+                }
             }
 
             if (gworld != 0) {
                 ws.gworld = gworld;
                 uint32_t wfidx = 0;
-                if (cli.Read<uint32_t>(gworld + ab::kUObjectNamePrivate, wfidx)) {
+                if (cli.Read<uint32_t>(gworld + g_rt_layout.uobj_name, wfidx)) {
                     std::string wn = fnames.Get(cli, wfidx);
                     if (!wn.empty()) ws.map_name = wn;
                 }
@@ -5237,7 +5443,7 @@ static void ReaderThreadMain() {
                                 }
                                 if (gr.pc_player_state_off == 0) {
                                     uint64_t pc_cls = 0;
-                                    if (cli.Read<uint64_t>(pc + ab::kUObjectClassPrivate, pc_cls) && IsValidPtr(pc_cls)) {
+                                    if (cli.Read<uint64_t>(pc + g_rt_layout.uobj_cls, pc_cls) && IsValidPtr(pc_cls)) {
                                         ScanClassFFields(cli, fnames, byte_mem::Client::UntagUserPtr(pc_cls), 10,
                                             [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
                                                 if (gr.pc_player_state_off == 0 && pnm == "PlayerState" && ptp == "ObjectProperty") {
@@ -5750,7 +5956,7 @@ static void ReaderThreadMain() {
                                     std::string clbl = cm.clean_label;
                                     if (clbl == "Container" || clbl == "Loot") {
                                         uint32_t af = 0;
-                                        if (cli.Read<uint32_t>(ap + ab::kUObjectNamePrivate, af)) {
+                                        if (cli.Read<uint32_t>(ap + g_rt_layout.uobj_name, af)) {
                                             std::string raw_inst = fnames.Get(cli, af);
                                             if (own != 0ULL &&
                                                 (raw_inst.find("VestContainer") != std::string::npos ||
@@ -5800,7 +6006,7 @@ static void ReaderThreadMain() {
                                     if (is_main_wpn || llbl == "Adapter" || llbl == "Item" || llbl == "PickUp" ||
                                         llbl == "Loot" || llbl == "LootBox" || llbl == "Med" || llbl == "Food" || llbl == "Misc") {
                                         uint32_t af = 0;
-                                        if (cli.Read<uint32_t>(ap + ab::kUObjectNamePrivate, af)) {
+                                        if (cli.Read<uint32_t>(ap + g_rt_layout.uobj_name, af)) {
                                             std::string raw_i = fnames.Get(cli, af);
                                             if (IsJunkOrPlaceDummyName(raw_i)) continue;
                                             std::string inst = FormatDummyMeshItemName(raw_i, lrar);
@@ -6120,7 +6326,7 @@ static void ReaderThreadMain() {
                                 }
 
                                 uint64_t cp = 0;
-                                if (!cli.Read<uint64_t>(ap + ab::kUObjectClassPrivate, cp) || !IsValidPtr(cp)) continue;
+                                if (!cli.Read<uint64_t>(ap + g_rt_layout.uobj_cls, cp) || !IsValidPtr(cp)) continue;
                                 cp = byte_mem::Client::UntagUserPtr(cp);
                                 auto cit = class_meta_cache.find(cp);
                                 if (cit == class_meta_cache.end()) {
@@ -7528,9 +7734,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.25")
+        // Right: Brand Signature ("STUDIO · 3.26")
         {
-            const char* brand = "STUDIO · 3.25";
+            const char* brand = "STUDIO · 3.26";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }

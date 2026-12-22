@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.8
+# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.9
 # Packs byte_mem.ko + AB overlay/updater + CODM overlay/updater into ONE interactive byte_suite.sh!
 #
 # Usage:
@@ -26,7 +26,7 @@ mkdir -p "$(dirname "$OUT_SH")"
 cat > "$OUT_SH" <<'BYTE_RUNNER_EOF'
 #!/system/bin/sh
 # =========================================================================
-# BYTE Engineering — Unified Single-File Interactive Suite (AB v3.17 + CODM Stage 3.8) v1.8.0
+# BYTE Engineering — Unified Single-File Interactive Suite (AB v3.26 + CODM Stage 3.8) v1.9.0
 # Self-extracting runner: unpacks into a private temp dir, runs your choice,
 # and removes unpacked binaries from disk immediately after load.
 #
@@ -34,9 +34,13 @@ cat > "$OUT_SH" <<'BYTE_RUNNER_EOF'
 # deviceless kernel handshake via nf_sockopt (no /dev/* node), client-side
 # DC_STR string obfuscation and optional one-shot seal.
 #
+# Updater output (Option 2 / 4) now writes to root-only /data/local/tmp/.sys/offsets/
+# (chmod 700) instead of /sdcard/Download/, and enforces CoreVerified=1 before
+# overwriting the runtime .dc_*_off.dat files.
+#
 # Usage:
 #   sh byte_suite.sh                  -> Interactive menu (choose game/mode)
-#   sh byte_suite.sh 1 | ab           -> Arena Breakout Global Overlay (v3.17)
+#   sh byte_suite.sh 1 | ab           -> Arena Breakout Global Overlay (v3.26)
 #   sh byte_suite.sh 2 | ab-update    -> Arena Breakout Global Offset Updater
 #   sh byte_suite.sh 3 | codm         -> CODM Overlay (Stage 3.8)
 #   sh byte_suite.sh 4 | codm-update  -> CODM Auto-Offset Updater
@@ -47,6 +51,10 @@ ACTION="${1:-}"
 TMP_ROOT="/data/local/tmp"
 STAGE_DIR=""
 SCRIPT_PATH="$0"
+
+# Layer 4 v1.9.0: root-only updater output directory (was /sdcard/Download/.sys_*_offsets_*)
+UPD_OUT_ROOT="${TMP_ROOT}/.sys"
+UPD_OUT_DIR="${UPD_OUT_ROOT}/offsets"
 
 cleanup_stage() {
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
@@ -288,23 +296,35 @@ run_ab_updater() {
     [ -z "$VER_NAME" ] && VER_NAME="unknown"
     [ -z "$VER_CODE" ] && VER_CODE="0"
 
-    SAFE_VER="$(printf '%s' "$VER_NAME" | tr -c 'A-Za-z0-9._-' '_')"
-    OUT_DIR="/sdcard/Download/.sys_compat_offsets_${SAFE_VER}"
-    mkdir -p "$OUT_DIR"
+    # Layer 4 v1.9.0: root-only output dir under /data/local/tmp/.sys/offsets/
+    # instead of /sdcard/Download/.sys_compat_offsets_<ver>/ — avoids leaving
+    # the freshly-dumped offsets on world-readable storage.
+    mkdir -p "$UPD_OUT_DIR"
+    chown 0:0 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+    chmod 700 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+
+    # Clear stale prior .ini so a failed/aborted updater run can never match an old CoreVerified=1!
+    rm -f "${UPD_OUT_DIR}/.sys_compat_offsets.ini" 2>/dev/null || true
 
     echo "[*] Running Arena Breakout Auto-Offset Updater (ver=${VER_NAME})..."
     # Layer 4: deviceless client — pass "" as --dev to force the nf_sockopt handshake.
     "$BIN" --dev "" --pkg "$PKG" --ver "$VER_NAME" --vcode "$VER_CODE" \
-           --out-hpp "${OUT_DIR}/.sys_compat_offsets.hpp" \
-           --out-cpp "${OUT_DIR}/.sys_compat_offsets.cpp" \
-           --out-ini "${OUT_DIR}/.sys_compat_offsets.ini" \
-           --out-report "${OUT_DIR}/.sys_update_report.txt"
-    if [ -s "${OUT_DIR}/.sys_compat_offsets.ini" ] && grep -q "kRvaGWorld=0x" "${OUT_DIR}/.sys_compat_offsets.ini" 2>/dev/null; then
+           --out-hpp "${UPD_OUT_DIR}/.sys_compat_offsets.hpp" \
+           --out-cpp "${UPD_OUT_DIR}/.sys_compat_offsets.cpp" \
+           --out-ini "${UPD_OUT_DIR}/.sys_compat_offsets.ini" \
+           --out-report "${UPD_OUT_DIR}/.sys_ab_report.txt"
+    UPD_RC=$?
+    # Strict CoreVerified=1 gate: v2.0 updater emits this only when FNamePool,
+    # GUObjectArray, UWorld, reflection, PersistentLevel, RootComponent, and
+    # Mesh were all live-verified. Also requires UPD_RC=0 on a fresh .ini.
+    if [ "$UPD_RC" -eq 0 ] && [ -s "${UPD_OUT_DIR}/.sys_compat_offsets.ini" ] && grep -q "CoreVerified=1" "${UPD_OUT_DIR}/.sys_compat_offsets.ini" 2>/dev/null; then
         [ -f "${TMP_ROOT}/.dc_a_off.dat" ] && cp -f "${TMP_ROOT}/.dc_a_off.dat" "${TMP_ROOT}/.dc_a_off.dat.bak" 2>/dev/null || true
-        cp -f "${OUT_DIR}/.sys_compat_offsets.ini" "${TMP_ROOT}/.dc_a_off.dat" 2>/dev/null || true
-        echo "[OK] Saved -> ${OUT_DIR}/ (+ installed ${TMP_ROOT}/.dc_a_off.dat, backup .bak)"
+        cp -f "${UPD_OUT_DIR}/.sys_compat_offsets.ini" "${TMP_ROOT}/.dc_a_off.dat" 2>/dev/null || true
+        chmod 600 "${TMP_ROOT}/.dc_a_off.dat" "${TMP_ROOT}/.dc_a_off.dat.bak" 2>/dev/null || true
+        echo "[OK] Saved -> ${UPD_OUT_DIR}/ (+ installed ${TMP_ROOT}/.dc_a_off.dat, backup .bak)"
     else
-        echo "[WARN] Saved -> ${OUT_DIR}/ (skipped overwriting ${TMP_ROOT}/.dc_a_off.dat — verify inside Shooting Range/Raid)"
+        echo "[WARN] Updater failed (rc=${UPD_RC}) or CoreVerified=1 missing in ${UPD_OUT_DIR}/.sys_compat_offsets.ini"
+        echo "       (enter Shooting Range/Raid and re-run; skipped overwriting ${TMP_ROOT}/.dc_a_off.dat)"
     fi
 }
 
@@ -335,23 +355,33 @@ run_codm_updater() {
     [ -z "$VER_NAME" ] && VER_NAME="unknown"
     [ -z "$VER_CODE" ] && VER_CODE="0"
 
-    SAFE_VER="$(printf '%s' "$VER_NAME" | tr -c 'A-Za-z0-9._-' '_')"
-    OUT_DIR="/sdcard/Download/.sys_offsets_${SAFE_VER}"
-    mkdir -p "$OUT_DIR"
+    # Layer 4 v1.9.0: same root-only output dir as AB. Filenames are distinct
+    # (.sys_offsets.* vs .sys_compat_offsets.*) and report files are namespaced
+    # per-game (.sys_codm_report.txt vs .sys_ab_report.txt) so the two updaters
+    # do not clobber each other inside the shared directory.
+    mkdir -p "$UPD_OUT_DIR"
+    chown 0:0 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+    chmod 700 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+
+    # Clear stale prior .ini so a failed/aborted updater run can never match an old CoreVerified=1!
+    rm -f "${UPD_OUT_DIR}/.sys_offsets.ini" 2>/dev/null || true
 
     echo "[*] Running CODM Auto-Offset Updater (pkg=${DETECT_PKG}, ver=${VER_NAME})..."
     # Layer 4: deviceless client — pass "" as --dev to force the nf_sockopt handshake.
     "$BIN" --dev "" --pkg auto --ver "$VER_NAME" --vcode "$VER_CODE" \
-           --out-hpp "${OUT_DIR}/.sys_offsets.hpp" \
-           --out-cpp "${OUT_DIR}/.sys_offsets.cpp" \
-           --out-ini "${OUT_DIR}/.sys_offsets.ini" \
-           --out-report "${OUT_DIR}/.sys_update_report.txt"
-    if grep -q "CoreVerified=1" "${OUT_DIR}/.sys_offsets.ini" 2>/dev/null; then
+           --out-hpp "${UPD_OUT_DIR}/.sys_offsets.hpp" \
+           --out-cpp "${UPD_OUT_DIR}/.sys_offsets.cpp" \
+           --out-ini "${UPD_OUT_DIR}/.sys_offsets.ini" \
+           --out-report "${UPD_OUT_DIR}/.sys_codm_report.txt"
+    UPD_RC=$?
+    if [ "$UPD_RC" -eq 0 ] && [ -s "${UPD_OUT_DIR}/.sys_offsets.ini" ] && grep -q "CoreVerified=1" "${UPD_OUT_DIR}/.sys_offsets.ini" 2>/dev/null; then
         [ -f "${TMP_ROOT}/.dc_c_off.dat" ] && cp -f "${TMP_ROOT}/.dc_c_off.dat" "${TMP_ROOT}/.dc_c_off.dat.bak" 2>/dev/null || true
-        cp -f "${OUT_DIR}/.sys_offsets.ini" "${TMP_ROOT}/.dc_c_off.dat" 2>/dev/null || true
-        echo "[OK] Saved -> ${OUT_DIR}/ (+ installed ${TMP_ROOT}/.dc_c_off.dat, backup .bak)"
+        cp -f "${UPD_OUT_DIR}/.sys_offsets.ini" "${TMP_ROOT}/.dc_c_off.dat" 2>/dev/null || true
+        chmod 600 "${TMP_ROOT}/.dc_c_off.dat" "${TMP_ROOT}/.dc_c_off.dat.bak" 2>/dev/null || true
+        echo "[OK] Saved -> ${UPD_OUT_DIR}/ (+ installed ${TMP_ROOT}/.dc_c_off.dat, backup .bak)"
     else
-        echo "[WARN] Core offsets not live-verified (enter Practice Range/Match). Saved -> ${OUT_DIR}/ WITHOUT overwriting ${TMP_ROOT}/.dc_c_off.dat"
+        echo "[WARN] Updater failed (rc=${UPD_RC}) or core offsets not live-verified (enter Practice Range/Match)."
+        echo "       Saved -> ${UPD_OUT_DIR}/ WITHOUT overwriting ${TMP_ROOT}/.dc_c_off.dat"
     fi
 }
 
@@ -370,7 +400,7 @@ show_menu() {
     echo "  Driver  : ${DRV_STAT}"
     echo "  SELinux : $(getenforce 2>/dev/null || echo unknown)"
     echo "-------------------------------------------------"
-    echo "  [1] Arena Breakout (Global) — Launch Overlay (v3.17 — Layer-4 Stealth)"
+    echo "  [1] Arena Breakout (Global) — Launch Overlay (v3.26 — Layer-4 Stealth)"
     echo "  [2] Arena Breakout (Global) — Auto-Update Offsets"
     echo "  [3] Call of Duty: Mobile    — Launch Overlay (Stage 3.8 — Layer-4 Stealth + ESP/HB/AA)"
     echo "  [4] Call of Duty: Mobile    — Auto-Update Offsets"
@@ -383,7 +413,7 @@ show_menu() {
 dispatch_choice() {
     case "$1" in
         1|ab|ab-overlay)
-            launch_overlay ".sys_compat.so" "Arena Breakout v3.17 Overlay"
+            launch_overlay ".sys_compat.so" "Arena Breakout v3.26 Overlay"
             ;;
         2|ab-update|ab-offsets)
             run_ab_updater
@@ -426,4 +456,4 @@ chmod 755 "$OUT_SH"
 
 # Verify shell syntax of the generated single-file script (header before payload)
 awk '/^__BYTE_PAYLOAD__$/{exit} {print}' "$OUT_SH" | sh -n
-echo "[OK] Packed self-extracting bundle -> $OUT_SH ($(wc -c < $OUT_SH) bytes)"
+echo "[OK] Packed self-extracting bundle -> $OUT_SH ($(wc -c < "$OUT_SH") bytes)"
