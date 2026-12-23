@@ -12,6 +12,7 @@ foreach(req
     "${OVERLAY_DIR}/StudioFonts.h"
     "${OVERLAY_DIR}/mlbb_offsets.hpp"
     "${OVERLAY_DIR}/mlbb_overlay.cpp"
+    "${OVERLAY_DIR}/StudioFonts.cpp"
     "${IMGUI_DIR}/imgui.cpp"
     "${IMGUI_DIR}/imgui_draw.cpp"
     "${IMGUI_DIR}/imgui_tables.cpp"
@@ -25,6 +26,7 @@ endforeach()
 
 add_library(dc_mlbb SHARED
     "${OVERLAY_DIR}/mlbb_overlay.cpp"
+    "${OVERLAY_DIR}/StudioFonts.cpp"
     "${IMGUI_DIR}/imgui.cpp"
     "${IMGUI_DIR}/imgui_draw.cpp"
     "${IMGUI_DIR}/imgui_tables.cpp"
