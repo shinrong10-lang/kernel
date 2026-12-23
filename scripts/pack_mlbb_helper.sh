@@ -30,6 +30,7 @@ fi
 SO_B64="$(base64 < "$SO_PATH" | tr -d '\n')"
 DEX_B64="$(base64 < "$DEX_PATH" | tr -d '\n')"
 
+mkdir -p "$(dirname "$OUT_PATH")"
 cat > "$OUT_PATH" <<EOF
 #!/system/bin/sh
 # ==============================================================================
