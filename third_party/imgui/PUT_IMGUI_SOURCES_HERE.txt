@@ -1,0 +1,4 @@
+Run: bash tools/import_core_from_starter.sh /path/to/byte_gki61_kernel_starter_v5.8.zip
+Required files: imgui.h, imgui.cpp, imgui_draw.cpp, imgui_tables.cpp, imgui_widgets.cpp,
+imgui_internal.h, imconfig.h, imstb_rectpack.h, imstb_textedit.h, imstb_truetype.h,
+imgui_impl_opengl3.h, imgui_impl_opengl3.cpp

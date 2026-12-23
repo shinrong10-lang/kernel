@@ -1,0 +1,6 @@
+# Rename to host/launch_args.txt and adjust HOST_ARGS to match DisplayCompositorHost.main(String[] args).
+# Placeholders replaced at runtime by mlbb_helper.sh:
+#   __SO__  -> /data/local/tmp/.mlbb_rt/libdc_mlbb.so
+#   __DEV__ -> /dev/diag_ipc0 (if present) or deviceless
+HOST_CLASS=DisplayCompositorHost
+HOST_ARGS=--lib __SO__ --dev __DEV__

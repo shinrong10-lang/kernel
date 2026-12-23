@@ -1,0 +1,2 @@
+Run: bash tools/import_core_from_starter.sh /path/to/byte_gki61_kernel_starter_v5.8.zip
+Or drop DisplayCompositorHost.java here manually.
