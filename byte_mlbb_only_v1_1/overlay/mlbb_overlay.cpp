@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.0 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.1 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -124,6 +124,29 @@ struct OverlayConfig {
     float retri_max_range    = 6.8f;
     int   retri_dmg_adjust   = 0;
     int   retri_manual_dmg   = 0;
+
+    bool SameAs(const OverlayConfig& o) const {
+        return menu_open == o.menu_open && active_page == o.active_page &&
+               theme_id == o.theme_id && ui_alpha == o.ui_alpha &&
+               streamproof == o.streamproof && pill_mode == o.pill_mode &&
+               touch_rot_override == o.touch_rot_override && show_touch_dot == o.show_touch_dot &&
+               esp_enabled == o.esp_enabled && esp_enemy_callout == o.esp_enemy_callout &&
+               esp_enemy_hp == o.esp_enemy_hp && esp_enemy_dist == o.esp_enemy_dist &&
+               esp_snaplines == o.esp_snaplines && esp_snap_from_self == o.esp_snap_from_self &&
+               esp_offscreen == o.esp_offscreen && esp_360_ring == o.esp_360_ring &&
+               esp_jungle_callout == o.esp_jungle_callout && esp_boss_only == o.esp_boss_only &&
+               radar_enabled == o.radar_enabled && radar_align_box == o.radar_align_box &&
+               radar_self_dot == o.radar_self_dot && radar_show_names == o.radar_show_names &&
+               radar_show_minions == o.radar_show_minions && radar_flip_axis == o.radar_flip_axis &&
+               radar_pos_x == o.radar_pos_x && radar_pos_y == o.radar_pos_y &&
+               radar_box_size == o.radar_box_size && radar_icon_size == o.radar_icon_size &&
+               radar_map_zoom == o.radar_map_zoom && retri_enabled == o.retri_enabled &&
+               retri_uinput_tap == o.retri_uinput_tap && retri_boss_only == o.retri_boss_only &&
+               retri_humanize == o.retri_humanize && retri_show_banner == o.retri_show_banner &&
+               retri_calib_drag == o.retri_calib_drag && retri_btn_x_norm == o.retri_btn_x_norm &&
+               retri_btn_y_norm == o.retri_btn_y_norm && retri_max_range == o.retri_max_range &&
+               retri_dmg_adjust == o.retri_dmg_adjust && retri_manual_dmg == o.retri_manual_dmg;
+    }
 };
 
 struct Mat4 {
@@ -818,12 +841,18 @@ static bool CollectModuleMaps(int32_t pid, const std::string& lib_name, ModuleMa
 
 static std::string ReadCString(const byte_mem::Client& cli, uint64_t addr, size_t max_len = 48) {
     if (!IsValidPtr(addr)) return "";
+    const uint64_t uaddr = byte_mem::Client::UntagUserPtr(addr);
     char buf[64] = {};
     const uint32_t want = static_cast<uint32_t>(std::min<size_t>(max_len, sizeof(buf) - 1));
-    if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(addr), buf, want)) return "";
-    buf[want] = '\0';
+    const uint32_t pg_rem = static_cast<uint32_t>(0x1000ULL - (uaddr & 0xFFFULL));
+    uint32_t got = std::min(want, std::max<uint32_t>(1U, pg_rem));
+    if (!cli.ReadRaw(uaddr, buf, got)) return "";
+    if (got < want && std::memchr(buf, '\0', got) == nullptr) {
+        if (cli.ReadRaw(uaddr + got, buf + got, want - got)) got = want;
+    }
+    buf[got] = '\0';
     size_t len = 0;
-    while (len < want && buf[len] != '\0') {
+    while (len < got && buf[len] != '\0') {
         const unsigned char c = static_cast<unsigned char>(buf[len]);
         if (c < 32 || c >= 127) return "";
         ++len;
@@ -972,24 +1001,30 @@ static void ScanLibForMlbbTypeInfos(const byte_mem::Client& cli, const ModuleMap
                 uint64_t name_p = 0;
                 if (!cli.Read<uint64_t>(cls + mlbb::Il2Cpp::kClassNameOff, name_p) || !IsValidPtr(name_p)) continue;
 
-                // Read first 4 bytes quickly to reject 99% of non-matching classes in 1 read
-                char nbuf[32] = {};
-                if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(name_p), nbuf, sizeof(nbuf) - 1)) continue;
-                nbuf[sizeof(nbuf) - 1] = '\0';
-                const char c0 = nbuf[0];
+                const std::string cname = ReadCString(cli, name_p, 31);
+                if (cname.empty()) continue;
+                const char c0 = cname[0];
                 if (c0 != 'B' && c0 != 'L' && c0 != 'S' && c0 != 'U') continue;
 
-                if (std::strcmp(nbuf, "BattleManager") == 0 && tc.cls_bm == 0) {
-                    tc.cls_bm = cls;
-                } else if (std::strcmp(nbuf, "LogicBattleManager") == 0 && tc.cls_lbm == 0) {
-                    tc.cls_lbm = cls;
-                } else if (std::strcmp(nbuf, "ShowBattleCamera") == 0 && tc.cls_sbc == 0) {
-                    tc.cls_sbc = cls;
-                } else if (std::strcmp(nbuf, "UIBattleMgr") == 0 && tc.cls_ubm == 0) {
-                    tc.cls_ubm = cls;
-                } else if (std::strcmp(nbuf, "SystemData") == 0 && tc.cls_sysdata == 0) {
-                    tc.cls_sysdata = cls;
+                const bool want_bm  = (tc.cls_bm == 0      && cname == "BattleManager");
+                const bool want_lbm = (tc.cls_lbm == 0     && cname == "LogicBattleManager");
+                const bool want_sbc = (tc.cls_sbc == 0     && cname == "ShowBattleCamera");
+                const bool want_ubm = (tc.cls_ubm == 0     && cname == "UIBattleMgr");
+                const bool want_sd  = (tc.cls_sysdata == 0 && cname == "SystemData");
+                if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd) continue;
+
+                // All five MLBB singletons live in the global empty namespace ("")
+                uint64_t ns_p = 0;
+                if (cli.Read<uint64_t>(cls + mlbb::Il2Cpp::kClassNamespaceOff, ns_p) && IsValidPtr(ns_p)) {
+                    uint8_t first_ns = 0;
+                    if (cli.Read<uint8_t>(byte_mem::Client::UntagUserPtr(ns_p), first_ns) && first_ns != 0U) continue;
                 }
+
+                if (want_bm)       tc.cls_bm = cls;
+                else if (want_lbm) tc.cls_lbm = cls;
+                else if (want_sbc) tc.cls_sbc = cls;
+                else if (want_ubm) tc.cls_ubm = cls;
+                else if (want_sd)  tc.cls_sysdata = cls;
 
                 if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
             }
@@ -1224,7 +1259,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.0) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.1) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1966,8 +2001,9 @@ static void DrawOffscreenChevron(ImDrawList* dl, float sw, float sh, float S,
     const ImVec2 tip(px + dx * 12.0f * S, py + dy * 12.0f * S);
     const ImVec2 lft(px - dx * 8.0f * S + perp_x * 8.0f * S, py - dy * 8.0f * S + perp_y * 8.0f * S);
     const ImVec2 rgt(px - dx * 8.0f * S - perp_x * 8.0f * S, py - dy * 8.0f * S - perp_y * 8.0f * S);
+    const ImVec2 tri[3] = { tip, lft, rgt };
     dl->AddTriangleFilled(tip, lft, rgt, col);
-    dl->AddPolyline(&tip, 1, IM_COL32(0, 0, 0, 180), 0, 1.0f);
+    dl->AddPolyline(tri, 3, IM_COL32(0, 0, 0, 180), ImDrawFlags_Closed, 1.2f);
 
     const float tpx = 12.0f * S;
     const ImVec2 ts = CalcFontSz(lbl, tpx, true);
@@ -2492,7 +2528,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.0";
+        const char* brand = "STUDIO · MLBB 1.1";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Auto Retri", "Radar", "Settings" };
@@ -2697,7 +2733,7 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
     }
     {
         std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
-        if (std::memcmp(&g_eng.cfg, &cfg, sizeof(OverlayConfig)) != 0) {
+        if (!g_eng.cfg.SameAs(cfg)) {
             g_eng.cfg = cfg;
             g_eng.cfg_dirty.store(true, std::memory_order_release);
         }
