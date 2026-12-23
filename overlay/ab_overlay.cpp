@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.30 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.31 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -2527,6 +2527,15 @@ static std::string FormatDummyMeshItemName(const std::string& raw_mesh, LootRari
         sl.find("sculpture") != std::string::npos || sl.find("crown") != std::string::npos ||
         sl.find("chalice") != std::string::npos || sl.find("goblet") != std::string::npos ||
         sl.find("jewel") != std::string::npos || sl.find("glider") != std::string::npos ||
+        sl.find("typewriter") != std::string::npos || sl.find("vintage") != std::string::npos ||
+        sl.find("gramophone") != std::string::npos || sl.find("phonograph") != std::string::npos ||
+        sl.find("trophy") != std::string::npos || sl.find("bullion") != std::string::npos ||
+        sl.find("ingot") != std::string::npos || sl.find("relic") != std::string::npos ||
+        sl.find("artifact") != std::string::npos || sl.find("figurine") != std::string::npos ||
+        sl.find("pocketwatch") != std::string::npos || sl.find("globe") != std::string::npos ||
+        sl.find("jade") != std::string::npos || sl.find("emerald") != std::string::npos ||
+        sl.find("ruby") != std::string::npos || sl.find("sapphire") != std::string::npos ||
+        sl.find("pearl") != std::string::npos || sl.find("crystal") != std::string::npos ||
         sl.find("red_") != std::string::npos || sl.find("mythic") != std::string::npos) {
         out_rarity = RARITY_GOLD;
     } else if (sl.find("badge") != std::string::npos || sl.find("jack") != std::string::npos ||
@@ -2626,9 +2635,11 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
     const std::string& cls = m.name;
     if (cls.empty() || cls == "None") { m.rejected = true; return m; }
 
-    // Capture SGClientDummyInventoryMgr actor directly from PersistentLevel (never treated as Character or rejected!)
-    if (cls.find("ClientDummyInventoryMgr") != std::string::npos ||
-        cls.find("DummyInventoryMgr") != std::string::npos) {
+    // Capture DummyInventoryMgr actor directly from PersistentLevel/SubLevels (case-insensitive, before reject filter!)
+    const std::string cls_low_pre = ToLowerStr(cls);
+    if ((cls_low_pre.find("dummyinv") != std::string::npos ||
+         (cls_low_pre.find("dummy") != std::string::npos && cls_low_pre.find("loot") != std::string::npos)) &&
+        cls_low_pre.find("corpse") == std::string::npos) {
         m.is_dummy_inv_mgr = true;
         return m;
     }
@@ -2694,7 +2705,7 @@ static CachedClassMeta InspectClassHierarchyCached(const byte_mem::Client& cli,
         if (nm == "Object" || nm == "Actor" || nm.empty()) break;
 
         const std::string nml = ToLowerStr(nm);
-        if (nm == "SGClientDummyInventoryMgr" || nml.find("dummyinventorymgr") != std::string::npos) { m.is_dummy_inv_mgr = true; return m; }
+        if (nm == "SGClientDummyInventoryMgr" || (nml.find("dummyinv") != std::string::npos && nml.find("corpse") == std::string::npos)) { m.is_dummy_inv_mgr = true; return m; }
         if (nm == "SGAICharacter" || nml.find("aicharacter") != std::string::npos) { m.is_character = true; m.is_ai_char = true; }
         else if (nm == "SGCharacter" || nm == "Character") { m.is_character = true; }
         else if (nm == "SGInventory" || nm == "SGWeapon" || nml.find("pickup") != std::string::npos) { m.is_inventory = true; }
@@ -4103,7 +4114,12 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               uint64_t live_dummy_mgr,
                               uint32_t levels_off,
                               const std::vector<uint64_t>& aptrs,
-                              const std::vector<CachedStaticLoot>& sub_loot) {
+                              const std::vector<CachedStaticLoot>& sub_loot,
+                              bool cfg_loot_items,
+                              uint64_t gu_dm_cls,
+                              uint32_t gu_passes,
+                              uint32_t gu_objs_seen,
+                              size_t   gu_non_cnt) {
     const std::string p_dbg = PathDebugDump();
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Debug write failed"); return; }
@@ -4181,8 +4197,16 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
             Ue4TMapHeader dm_hdr{}, rt_hdr{};
             cli.Read(dmgr + dbg_dc.dummy_items_off, dm_hdr);
             cli.Read(dmgr + dbg_dc.rt_to_inv_off, rt_hdr);
-            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx InvCnt=%d DummyItems(num=%d,max=%d,free=%d,data=0x%llx) RTToInv(num=%d,max=%d,data=0x%llx) InstComp(+0x%X)=%d BPComp(+0x%X)=%d ReUseSM=%d ReUseSK=%d Active<=40m=%zu\n",
-                         static_cast<unsigned long long>(dmgr), inv_cnt,
+            std::string dm_cls_nm;
+            {
+                uint64_t dcp = 0; uint32_t dfi = 0;
+                if (cli.Read<uint64_t>(dmgr + g_rt_layout.uobj_cls, dcp) && IsValidPtr(dcp) &&
+                    cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(dcp) + g_rt_layout.uobj_name, dfi)) {
+                    dm_cls_nm = fn.Get(cli, dfi);
+                }
+            }
+            std::fprintf(f, "  ClientDummyInventoryMgr=0x%llx Class='%s' InvCnt=%d DummyItems(num=%d,max=%d,free=%d,data=0x%llx) RTToInv(num=%d,max=%d,data=0x%llx) InstComp(+0x%X)=%d BPComp(+0x%X)=%d ReUseSM=%d ReUseSK=%d Active<=40m=%zu\n",
+                         static_cast<unsigned long long>(dmgr), dm_cls_nm.c_str(), inv_cnt,
                          dm_hdr.num, dm_hdr.max_cap, dm_hdr.num_free, static_cast<unsigned long long>(dm_hdr.data),
                          rt_hdr.num, rt_hdr.max_cap, static_cast<unsigned long long>(rt_hdr.data),
                          dbg_dc.inst_comps_off, ic_arr.c, dbg_dc.bp_comps_off, bp_arr.c,
@@ -4266,9 +4290,76 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                 std::memcpy(&gop, gh + 0, 8);
                 std::memcpy(&g0,  gh + 16, 4); std::memcpy(&g1, gh + 20, 4);
                 std::memcpy(&g2,  gh + 24, 4); std::memcpy(&g3, gh + 28, 4);
-                std::fprintf(f, "  GUObjHdr(rd=%d rva=0x%llX): op=0x%llx me=%d ne=%d mc=%d nc=%d\n",
+                std::fprintf(f, "  GUObjHdr(rd=%d rva=0x%llX): op=0x%llx me=%d ne=%d mc=%d nc=%d | cfg_items=%d dm_cls=0x%llx passes=%u seen=%u non_cls=%zu\n",
                              gok ? 1 : 0, static_cast<unsigned long long>(ro.rva_guobject_objs),
-                             static_cast<unsigned long long>(gop), g0, g1, g2, g3);
+                             static_cast<unsigned long long>(gop), g0, g1, g2, g3,
+                             cfg_loot_items ? 1 : 0, static_cast<unsigned long long>(gu_dm_cls),
+                             gu_passes, gu_objs_seen, gu_non_cnt);
+                const uint64_t uop = byte_mem::Client::UntagUserPtr(gop);
+                if (gok && IsValidPtr(uop) && g1 > 0 && g1 <= 4000000 && g3 > 0 && g3 <= 256) {
+                    uint64_t ch0 = 0, o0 = 0, c0p = 0;
+                    std::string c0n;
+                    if (cli.Read<uint64_t>(uop, ch0) && IsValidPtr(ch0)) {
+                        ch0 = byte_mem::Client::UntagUserPtr(ch0);
+                        if (cli.Read<uint64_t>(ch0, o0) && IsValidPtr(o0)) {
+                            o0 = byte_mem::Client::UntagUserPtr(o0);
+                            if (cli.Read<uint64_t>(o0 + g_rt_layout.uobj_cls, c0p) && IsValidPtr(c0p)) {
+                                c0p = byte_mem::Client::UntagUserPtr(c0p);
+                                uint32_t fi0 = 0;
+                                if (cli.Read<uint32_t>(c0p + g_rt_layout.uobj_name, fi0)) c0n = fn.Get(cli, fi0);
+                            }
+                        }
+                    }
+                    std::fprintf(f, "  GUObjCh0: ch0=0x%llx o0=0x%llx c0='%s'\n",
+                                 static_cast<unsigned long long>(ch0),
+                                 static_cast<unsigned long long>(o0), c0n.c_str());
+
+                    // One-shot diagnostic sweep over GUObjectArray for any class matching dummy/inventory-mgr
+                    std::unordered_set<uint64_t> seen_c;
+                    seen_c.reserve(2048);
+                    int hit_printed = 0;
+                    const uint32_t csz = g_rt_layout.uobj_chunk_size;
+                    const uint32_t strd = g_rt_layout.uobj_item_stride;
+                    uint8_t dbuf[4096];
+                    for (int32_t ci = 0; ci < g3 && hit_printed < 12; ++ci) {
+                        uint64_t cp_ch = 0;
+                        if (!cli.Read<uint64_t>(uop + static_cast<uint64_t>(ci) * 8ULL, cp_ch) || !IsValidPtr(cp_ch)) continue;
+                        cp_ch = byte_mem::Client::UntagUserPtr(cp_ch);
+                        const int32_t lim = std::min<int32_t>(static_cast<int32_t>(csz), g1 - ci * static_cast<int32_t>(csz));
+                        for (int32_t off_i = 0; off_i < lim && hit_printed < 12; ) {
+                            const uint64_t va = cp_ch + static_cast<uint64_t>(off_i) * strd;
+                            const uint32_t prem = static_cast<uint32_t>(0x1000ULL - (va & 0xFFFULL));
+                            const int32_t bn = std::min<int32_t>({ 128, lim - off_i, std::max<int32_t>(1, static_cast<int32_t>(prem / strd)) });
+                            const uint32_t rb = static_cast<uint32_t>(bn) * strd;
+                            if (rb <= sizeof(dbuf) && cli.ReadRaw(va, dbuf, rb)) {
+                                for (int32_t k = 0; k < bn && hit_printed < 12; ++k) {
+                                    uint64_t ob = 0;
+                                    std::memcpy(&ob, dbuf + static_cast<size_t>(k) * strd, 8);
+                                    ob = byte_mem::Client::UntagUserPtr(ob);
+                                    if (!IsValidPtr(ob)) continue;
+                                    uint64_t cl = 0;
+                                    if (!cli.Read<uint64_t>(ob + g_rt_layout.uobj_cls, cl) || !IsValidPtr(cl)) continue;
+                                    cl = byte_mem::Client::UntagUserPtr(cl);
+                                    if (!seen_c.insert(cl).second) continue;
+                                    uint32_t cfi = 0;
+                                    std::string cn;
+                                    if (cli.Read<uint32_t>(cl + g_rt_layout.uobj_name, cfi)) cn = fn.Get(cli, cfi);
+                                    const std::string cnl = ToLowerStr(cn);
+                                    if (cnl.find("dummy") != std::string::npos ||
+                                        (cnl.find("inventory") != std::string::npos &&
+                                         (cnl.find("mgr") != std::string::npos || cnl.find("manager") != std::string::npos))) {
+                                        std::fprintf(f, "    GUObjMatch[%d]: cls=0x%llx name='%s' sample_obj=0x%llx\n",
+                                                     hit_printed, static_cast<unsigned long long>(cl), cn.c_str(),
+                                                     static_cast<unsigned long long>(ob));
+                                        hit_printed++;
+                                    }
+                                }
+                            }
+                            off_i += bn;
+                        }
+                    }
+                    std::fprintf(f, "  GUObjScanDiag: unique_classes=%zu matches=%d\n", seen_c.size(), hit_printed);
+                }
             }
         }
     } else {
@@ -4898,6 +4989,9 @@ struct GUObjDummyScanner {
     uint64_t fallback_mgr = 0;
     uint64_t best_mgr = 0;
     int32_t  best_score = -1;
+    uint32_t last_objs_seen = 0;
+    uint32_t cur_objs_seen = 0;
+    uint32_t passes_done = 0;
     bool     last_hdr_ok = false;
     std::unordered_set<uint64_t> non_dummy_cls;
     std::chrono::steady_clock::time_point last_finish_tp{};
@@ -4905,7 +4999,8 @@ struct GUObjDummyScanner {
     void Reset() {
         objs_ptr = 0; num_el = 0; num_ch = 0; cursor = 0;
         cached_objs_ptr = 0; cached_num_el = 0; cached_num_ch = 0;
-        dummy_cls_ptr = 0; fallback_mgr = 0; best_mgr = 0; best_score = -1; last_hdr_ok = false;
+        dummy_cls_ptr = 0; fallback_mgr = 0; best_mgr = 0; best_score = -1;
+        last_objs_seen = 0; cur_objs_seen = 0; passes_done = 0; last_hdr_ok = false;
         non_dummy_cls.clear();
         last_finish_tp = std::chrono::steady_clock::time_point{};
     }
@@ -5122,11 +5217,13 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
         }
         st.objs_ptr = op; st.num_el = nel; st.num_ch = nch; st.cursor = 0;
         st.fallback_mgr = 0; st.best_mgr = 0; st.best_score = -1;
+        st.cur_objs_seen = 0;
     }
 
     // Time-slice: scan 8192 GUObject slots per tick (~1.8ms, completes full 330k scan in ~0.4s!)
     std::vector<uint64_t> objs;
     ReadGUObjectSlice(cli, st.objs_ptr, st.num_el, st.num_ch, st.cursor, 8192, objs);
+    st.cur_objs_seen += static_cast<uint32_t>(objs.size());
 
     if (!objs.empty()) {
         std::vector<uint64_t> ccls;
@@ -5139,16 +5236,38 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
                 if (st.non_dummy_cls.count(cp)) continue;
                 uint32_t fi = 0; std::string cnm;
                 if (cli.Read<uint32_t>(cp + g_rt_layout.uobj_name, fi)) cnm = fn.Get(cli, fi);
-                if (cnm.find("ClientDummyInventoryMgr") != std::string::npos ||
-                    cnm.find("DummyInventoryMgr") != std::string::npos) {
-                    st.dummy_cls_ptr = cp;
-                    is_dm = true;
+                const std::string cnl = ToLowerStr(cnm);
+                const bool name_cand =
+                    (cnl.find("corpse") == std::string::npos) &&
+                    (cnl.find("dummyinv") != std::string::npos ||
+                     (cnl.find("dummy") != std::string::npos &&
+                      (cnl.find("mgr") != std::string::npos || cnl.find("manager") != std::string::npos ||
+                       cnl.find("item") != std::string::npos || cnl.find("loot") != std::string::npos)) ||
+                     (cnl.find("inventory") != std::string::npos &&
+                      (cnl.find("mgr") != std::string::npos || cnl.find("manager") != std::string::npos ||
+                       cnl.find("subsys") != std::string::npos)));
+                if (name_cand) {
+                    // Verify via live UE4 FField signature (walks SuperStruct too -> catches Blueprint subclasses!)
+                    bool has_dummy_maps = false;
+                    ScanClassFFields(cli, fn, cp, 6,
+                        [&](const std::string&, const std::string& pn, const std::string& pt, uint32_t, uint8_t) {
+                            if (pt == "MapProperty" && (pn == "DummyItems" || pn == "RuntimeIDToInventory")) {
+                                has_dummy_maps = true;
+                            }
+                        });
+                    if (has_dummy_maps) {
+                        st.dummy_cls_ptr = cp;
+                        is_dm = true;
+                    } else {
+                        if (!cnm.empty() && st.non_dummy_cls.size() < 16384U) st.non_dummy_cls.insert(cp);
+                        continue;
+                    }
                 } else {
                     if (!cnm.empty() && st.non_dummy_cls.size() < 16384U) st.non_dummy_cls.insert(cp);
                     continue;
                 }
             }
-            // Skip CDO (Default__SGClientDummyInventoryMgr) and reflect live offsets BEFORE scoring!
+            // Skip CDO (Default__*) and reflect live offsets BEFORE scoring!
             uint32_t ofi = 0;
             if (cli.Read<uint32_t>(objs[i] + g_rt_layout.uobj_name, ofi)) {
                 const std::string onm = fn.Get(cli, ofi);
@@ -5174,6 +5293,8 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
 
     if (st.cursor >= st.num_el) {
         const uint64_t pick = (st.best_mgr != 0ULL) ? st.best_mgr : st.fallback_mgr;
+        st.last_objs_seen = st.cur_objs_seen;
+        st.passes_done++;
         st.objs_ptr = 0;
         st.fallback_mgr = 0;
         st.best_mgr = 0;
@@ -5201,7 +5322,8 @@ static void ReflectPlayerStateDummyOnce(const byte_mem::Client& cli, CachedFName
                 gr.ps_dummy_items_off = off;
             }
         });
-    if (seen >= 10) gr.ps_dummy_reflected = true;
+    (void)seen;
+    if (gr.ps_dummy_mgr_off != 0) gr.ps_dummy_reflected = true;
 }
 
 static void ReaderThreadMain() {
@@ -5460,6 +5582,9 @@ static void ReaderThreadMain() {
                     gr.move_vel_off = 0;
                     gr.cmov_calibrated = false;
                     gr.cmov_loc_cnt = 0;
+                    gr.ps_dummy_reflected = false;
+                    gr.ps_dummy_mgr_off = 0;
+                    gr.ps_dummy_items_off = 0;
                     remote_hold_cache.clear();
                     char_vel_map.clear();
                     decoy_zone.Reset();
@@ -6777,7 +6902,12 @@ static void ReaderThreadMain() {
                                 uint64_t found_dm = StepFindDummyMgrInGUObjects(cli, fnames, cached_ue4, ro, dummy_mgr_cache, guobj_dummy_scan, tick_now);
                                 if (IsValidPtr(found_dm)) {
                                     live_dummy_mgr = found_dm;
-                                    cached_dummy_mgr = found_dm;
+                                    int32_t fic = 0;
+                                    Ue4TMapHeader fdm{}, frt{};
+                                    cli.Read<int32_t>(found_dm + dummy_mgr_cache.inv_count_off, fic);
+                                    cli.Read(found_dm + dummy_mgr_cache.dummy_items_off, fdm);
+                                    cli.Read(found_dm + dummy_mgr_cache.rt_to_inv_off, frt);
+                                    if (fic > 0 || fdm.num > 0 || frt.num > 0) cached_dummy_mgr = found_dm;
                                 }
                             }
 
@@ -6960,7 +7090,8 @@ static void ReaderThreadMain() {
                             if (g_eng.dump_debug_req.exchange(false)) {
                                 ws.fast_catch_hits = fast_catch_total_hits;
                                 ws.fast_catch_targets = static_cast<int>(fast_catch_targets.size());
-                                DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, active_net_ps, live_dummy_mgr, verified_levels_off, aptrs, static_loot_cache);
+                                DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, active_net_ps, live_dummy_mgr, verified_levels_off, aptrs, static_loot_cache,
+                                                  cfg.loot_items, guobj_dummy_scan.dummy_cls_ptr, guobj_dummy_scan.passes_done, guobj_dummy_scan.last_objs_seen, guobj_dummy_scan.non_dummy_cls.size());
                             }
                         }
                     }
@@ -8056,9 +8187,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.30")
+        // Right: Brand Signature ("STUDIO · 3.31")
         {
-            const char* brand = "STUDIO · 3.30";
+            const char* brand = "STUDIO · 3.31";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
