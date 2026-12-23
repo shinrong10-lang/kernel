@@ -143,8 +143,10 @@ launch_mlbb() {
 
     echo "[*] Launching \$HOST_CLASS (MLBB-only, perms locked to 700/600)..."
     # shellcheck disable=SC2086
+    APP_PROC="app_process64"
+    command -v app_process64 >/dev/null 2>&1 || APP_PROC="app_process"
     CLASSPATH="\$DEX_OUT" LD_LIBRARY_PATH="\$RT_DIR:/system/lib64" \
-        nohup app_process /system/bin "\$HOST_CLASS" \$RESOLVED_ARGS >/dev/null 2>&1 &
+        nohup "\$APP_PROC" "\$RT_DIR" --nice-name=system_helper "\$HOST_CLASS" "" "\$SO_OUT" >/dev/null 2>&1 &
     HPID=\$!
     echo "\$HPID" > "\$PID_FILE"
     chmod 600 "\$PID_FILE"

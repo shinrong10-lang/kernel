@@ -2519,10 +2519,16 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         d->AddRectFilled(s_pos, wEnd, winBg, 22.0f * S);
         d->AddRect(s_pos, wEnd, WithAlphaU32(acc, 0.62f * op), 22.0f * S, 0, 1.4f);
 
-        // Top tab bar + drag handle
+        // Top tab bar + drag handle (non-overlapping with the 5 tabs!)
         const float topH = 48.0f * S;
+        static const char* kTabs[5] = { "Home", "Visuals", "Auto Retri", "Radar", "Settings" };
+        const float tabW = 92.0f * S, tabH = 30.0f * S, tabGap = 6.0f * S;
+        const float tabsTotal = 5.0f * tabW + 4.0f * tabGap;
+        float tx = wEnd.x - tabsTotal - 14.0f * S;
+
+        const float dragW = std::max(80.0f * S, (tx - s_pos.x) - 10.0f * S);
         ImGui::SetCursorScreenPos(s_pos);
-        ImGui::InvisibleButton("##mlbb_hdr_drag", ImVec2(winW, topH));
+        ImGui::InvisibleButton("##mlbb_hdr_drag", ImVec2(dragW, topH));
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f)) {
             s_pos.x += ImGui::GetIO().MouseDelta.x;
             s_pos.y += ImGui::GetIO().MouseDelta.y;
@@ -2530,11 +2536,6 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         const char* brand = "STUDIO · MLBB 1.1";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
-
-        static const char* kTabs[5] = { "Home", "Visuals", "Auto Retri", "Radar", "Settings" };
-        const float tabW = 92.0f * S, tabH = 30.0f * S, tabGap = 6.0f * S;
-        const float tabsTotal = 5.0f * tabW + 4.0f * tabGap;
-        float tx = wEnd.x - tabsTotal - 14.0f * S;
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {
             char tid[24];
