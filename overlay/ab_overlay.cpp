@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.31 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.32 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -369,6 +369,7 @@ struct ActorSnap {
     LootCategory category = LCAT_GROUND;
     uint8_t loot_prio = 2; // 4=Weapon/Safe, 3=Container/Gold, 2=Item, 1=GunAttachment
     bool pos_verified = false; // true when pos came from live Root+0x320 or active RemotePlayerHold
+    bool occluded_hold = false; // true when velocity-tracked behind cover (Hid=1) for >2.0s
     byte_mem::Vec3 vel{}; // live cm/s for 0ms render-time micro-extrapolation
     std::string label;
     byte_mem::Vec3 pos{}; // UE4 world cm (X, Y, Z)
@@ -3135,14 +3136,18 @@ static bool UpdateRemoteHoldOnLive(std::unordered_map<uint64_t, RemotePlayerHold
         const float jy = live_pos.y - h.held_pos.y;
         const float jz = live_pos.z - h.held_pos.z;
         const float jump_cm = std::sqrt(jx*jx + jy*jy + jz*jz);
-        // Reject unconfirmed 1-frame teleport spikes (>12m within 2.5s); require 2 consecutive agreeing reads!
-        if (dt >= 0.0f && dt < 2.50f && jump_cm > 1200.0f) {
+        // Accept real unit-quaternion R320 re-acquisitions immediately up to 35m (prevents dropping mid-range sprints!);
+        // only require 2-frame confirmation for physically impossible teleports (>35m in <0.75s, or !has_q && >18m in <1.5s).
+        const bool suspect_spike = has_q
+            ? (dt >= 0.0f && dt < 0.75f && jump_cm > 3500.0f)
+            : (dt >= 0.0f && dt < 1.50f && jump_cm > 1800.0f);
+        if (suspect_spike) {
             if (h.has_pending_jump) {
                 const float pdt = std::chrono::duration<float>(now - h.pending_jump_tp).count();
                 const float px = live_pos.x - h.pending_jump_pos.x;
                 const float py = live_pos.y - h.pending_jump_pos.y;
                 const float pz = live_pos.z - h.pending_jump_pos.z;
-                if (pdt >= 0.0f && pdt <= 0.60f && (px*px + py*py + pz*pz) <= (350.0f * 350.0f)) {
+                if (pdt >= 0.0f && pdt <= 1.20f && (px*px + py*py + pz*pz) <= (450.0f * 450.0f)) {
                     h.has_pending_jump = false; // Confirmed real relocation/respawn!
                 } else {
                     h.pending_jump_pos = live_pos;
@@ -3224,14 +3229,15 @@ static bool TryHoldRemotePlayer(std::unordered_map<uint64_t, RemotePlayerHold>& 
     h.last_step_tp = now;
 
     if (has_live_vel) {
-        // Real-time velocity integration from Pawn+0x090 (clamped to <= 5.5m total drift from anchor)
-        byte_mem::Vec3 cand{ h.held_pos.x + h.vel.x * step_dt,
-                             h.held_pos.y + h.vel.y * step_dt,
-                             h.held_pos.z + h.vel.z * step_dt };
+        // Real-time velocity integration from CharMove+0xF4 / RepMove+0x0C (up to 25m drift with gentle damping >4.5s)
+        const float damp = (age_s > 4.5f) ? std::clamp(1.0f - 0.55f * ((age_s - 4.5f) / 4.5f), 0.35f, 1.0f) : 1.0f;
+        byte_mem::Vec3 cand{ h.held_pos.x + h.vel.x * step_dt * damp,
+                             h.held_pos.y + h.vel.y * step_dt * damp,
+                             h.held_pos.z + h.vel.z * step_dt * damp };
         const float ddx = cand.x - h.pos.x, ddy = cand.y - h.pos.y, ddz = cand.z - h.pos.z;
         const float dlen = std::sqrt(ddx*ddx + ddy*ddy + ddz*ddz);
-        if (dlen > 550.0f) {
-            const float sc = 550.0f / dlen;
+        if (dlen > 2500.0f) {
+            const float sc = 2500.0f / dlen;
             cand = { h.pos.x + ddx * sc, h.pos.y + ddy * sc, h.pos.z + ddz * sc };
         }
         h.held_pos = cand;
@@ -5195,7 +5201,8 @@ static uint64_t StepFindDummyMgrInGUObjects(const byte_mem::Client& cli, CachedF
                                             const std::chrono::steady_clock::time_point& now) {
     if (!ue4_base || ro.rva_guobject_objs == 0) return 0ULL;
     if (st.objs_ptr == 0) {
-        const int64_t wait_ms = st.last_hdr_ok ? 2500 : 250;
+        if (st.passes_done >= 2U) return 0ULL;
+        const int64_t wait_ms = st.last_hdr_ok ? 4000 : 250;
         if (st.last_finish_tp.time_since_epoch().count() != 0 &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_finish_tp).count() < wait_ms) {
             return 0ULL;
@@ -6336,8 +6343,9 @@ static void ReaderThreadMain() {
                                             const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                             dist_m = std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01f;
                                         }
+                                        const float hold_lim = actor_is_hidden ? (has_lv ? 9.0f : 5.0f) : 12.0f;
                                         if (!accepted_live && TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry,
-                                                                                  actor_is_hidden ? 2.50f : 12.0f)) {
+                                                                                  hold_lim)) {
                                             pos = live_mp;
                                             used_hold = true;
                                             const float dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
@@ -6348,8 +6356,35 @@ static void ReaderThreadMain() {
                                             has_live_yaw_q = true;
                                         }
                                     }
-                                    // Dormant / out-of-relevancy hidden pawn with NO live R320/P534 and NO active hold -> skip cleanly
+                                    // Keep live occluded (Hid=1) enemy PMCs queued in FastCatch so the first un-scrubbed
+                                    // Root+0x320 frame snaps them back on screen immediately!
                                     if (actor_is_hidden && !got_live_r320 && !used_hold) {
+                                        if (!cm.is_ai_char && !known_teammate && fast_catch_targets.size() < 16U &&
+                                            !IsCharacterDeadPerClass(cli, ap, cm, ro, ai_bactive_seen_one)) {
+                                            bool is_tm_hid = false;
+                                            if (eff_tf_pre && gr.pawn_player_state_off != 0) {
+                                                uint64_t dps_h = 0; int32_t ptm_h = -1;
+                                                if (cli.Read<uint64_t>(ap + gr.pawn_player_state_off, dps_h) && IsValidPtr(dps_h) &&
+                                                    cli.Read<int32_t>(byte_mem::Client::UntagUserPtr(dps_h) + ro.sgps_team_index, ptm_h) &&
+                                                    ptm_h == local_team_idx) {
+                                                    is_tm_hid = true;
+                                                }
+                                            }
+                                            if (!is_tm_hid) {
+                                                bool already_fc = false;
+                                                for (const auto& ft : fast_catch_targets) if (ft.pawn == ap) { already_fc = true; break; }
+                                                if (!already_fc) {
+                                                    uint64_t cm_ptr = 0;
+                                                    if (gr.char_move_comp_off != 0) {
+                                                        cli.Read<uint64_t>(ap + gr.char_move_comp_off, cm_ptr);
+                                                        cm_ptr = byte_mem::Client::UntagUserPtr(cm_ptr);
+                                                    }
+                                                    FastCatchTarget fct{ ap, root, cm_ptr, raw_r154 };
+                                                    if (pit_pre != pawn_ps_map.end()) fast_catch_targets.insert(fast_catch_targets.begin(), fct);
+                                                    else fast_catch_targets.push_back(fct);
+                                                }
+                                            }
+                                        }
                                         continue;
                                     }
                                     all_char_ptrs.insert(ap);
@@ -6486,10 +6521,10 @@ static void ReaderThreadMain() {
                                         }
                                     }
 
-                                    // Suppress unverified remote player sitting on the learned ~253m/335m decoy staging spot!
+                                    // Suppress unverified remote player sitting on the learned decoy staging spot!
                                     if (!cm.is_ai_char && !got_live_r320 && !used_hold) {
                                         const bool ever_r = (remote_hold_cache.count(ap) != 0);
-                                        if (!has_r154 || ever_r || decoy_zone.IsNear(raw_r154)) {
+                                        if (!has_r154 || decoy_zone.IsNear(raw_r154) || (ever_r && dist_m > 180.0f)) {
                                             continue;
                                         }
                                     }
@@ -6503,6 +6538,10 @@ static void ReaderThreadMain() {
                                     ActorSnap es{};
                                     es.actor = ap; es.kind = ACTOR_CHARACTER; es.role = role;
                                     es.pos_verified = (cm.is_ai_char || got_live_r320 || used_hold);
+                                    if (used_hold && actor_is_hidden && hold_entry != nullptr) {
+                                        const float h_age = std::chrono::duration<float>(tick_now - hold_entry->last_live_tp).count();
+                                        if (h_age > 2.0f) es.occluded_hold = true;
+                                    }
                                     es.label = std::move(label); es.pos = pos; es.dist_m = dist_m;
                                     {
                                         bool got_v = false;
@@ -6554,8 +6593,8 @@ static void ReaderThreadMain() {
                                     if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f) {
                                         const float* skel_q = has_live_yaw_q ? live_yaw_q : hold_quat;
                                         ReadCharacterSkeleton(cli, fnames, ap, root, cm, gr, ro, verified_loc_off, skel, es, skel_q);
-                                        // Prone-safe two-factor ragdoll filter: requires stationary flat <28cm for >=5 ticks!
-                                        if (IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
+                                        // Only fall back to flat-ragdoll heuristic if CorpseComp wasn't reflected (never false-kill prone/LOD mid-range players!)
+                                        if (cm.corpse_comp_off == 0 && IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
                                             remote_hold_cache.erase(ap);
                                             ws.count_dead_filtered++;
                                             continue;
@@ -6655,12 +6694,18 @@ static void ReaderThreadMain() {
                                         accepted_live = true;
                                     }
                                     if (!accepted_live) {
+                                        const float pa_hold_lim = pa_is_hidden ? (has_lv ? 9.0f : 5.0f) : 12.0f;
                                         if (TryHoldRemotePlayer(remote_hold_cache, ap, tick_now, &live_v, has_lv, live_q, has_lq, live_mp, hold_quat, hold_entry,
-                                                                pa_is_hidden ? 2.50f : 12.0f)) {
+                                                                pa_hold_lim)) {
                                             pos = live_mp;
                                             used_hold = true;
-                                        } else if (pa_is_hidden || !has_r154 || remote_hold_cache.count(ap) != 0 || decoy_zone.IsNear(raw_r154)) {
-                                            continue;
+                                        } else {
+                                            const float rdx = raw_r154.x - ws.local_pos.x, rdy = raw_r154.y - ws.local_pos.y, rdz = raw_r154.z - ws.local_pos.z;
+                                            const float r_dm = std::sqrt(rdx*rdx + rdy*rdy + rdz*rdz) * 0.01f;
+                                            const bool ever_r = (remote_hold_cache.count(ap) != 0);
+                                            if (pa_is_hidden || !has_r154 || decoy_zone.IsNear(raw_r154) || (ever_r && r_dm > 180.0f)) {
+                                                continue;
+                                            }
                                         }
                                     }
                                     if (has_lq) {
@@ -6684,6 +6729,10 @@ static void ReaderThreadMain() {
                                 es.kind = ACTOR_CHARACTER;
                                 es.role = pe.is_bot ? ROLE_AI_PMC : ROLE_PMC;
                                 es.pos_verified = (got_live_r320 || used_hold);
+                                if (used_hold && pa_is_hidden && hold_entry != nullptr) {
+                                    const float h_age = std::chrono::duration<float>(tick_now - hold_entry->last_live_tp).count();
+                                    if (h_age > 2.0f) es.occluded_hold = true;
+                                }
                                 es.label = pe.is_bot ? (cfg.esp_show_ai_names ? pe.name : "BOT PMC") : pe.name;
                                 es.pos = pos;
                                 es.dist_m = dist_m;
@@ -6696,7 +6745,7 @@ static void ReaderThreadMain() {
                                 if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f) {
                                     const float* skel_q = has_live_yaw_q ? live_yaw_q : hold_quat;
                                     ReadCharacterSkeleton(cli, fnames, ap, rt, cm, gr, ro, verified_loc_off, skel, es, skel_q);
-                                    if (IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
+                                    if (cm.corpse_comp_off == 0 && IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
                                         remote_hold_cache.erase(ap);
                                         ws.count_dead_filtered++;
                                         continue;
@@ -6855,7 +6904,7 @@ static void ReaderThreadMain() {
 
                                 if (cfg.esp_enabled && cfg.esp_skeleton && dist_m <= 160.0f && IsValidPtr(rt)) {
                                     ReadCharacterSkeleton(cli, fnames, ap, rt, cm, gr, ro, verified_loc_off, skel, es, has_lq ? live_q : nullptr);
-                                    if (IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
+                                    if (cm.corpse_comp_off == 0 && IsConfirmedFlatRagdoll(remote_hold_cache, ap, es)) {
                                         remote_hold_cache.erase(ap);
                                         ws.count_dead_filtered++;
                                         continue;
@@ -7133,10 +7182,10 @@ static void ReaderThreadMain() {
             byte_mem::Vec3 cur_lpos{};
             { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); cur_lpos = g_eng.snap.local_pos; }
             int slices = 0;
-            while (g_eng.running.load(std::memory_order_relaxed) && slices < 10) {
+            while (g_eng.running.load(std::memory_order_relaxed) && slices < 7) {
                 const auto sub_now = std::chrono::steady_clock::now();
-                if (slices >= 4 && sub_now + std::chrono::microseconds(800) >= wake_tp) break;
-                std::this_thread::sleep_for(std::chrono::microseconds(800));
+                if (slices >= 3 && sub_now + std::chrono::microseconds(1200) >= wake_tp) break;
+                std::this_thread::sleep_for(std::chrono::microseconds(1200));
                 ++slices;
                 const auto catch_now = std::chrono::steady_clock::now();
                 bool new_caught = false;
@@ -7287,7 +7336,7 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
         int placedLootCount = 0;
         for (const auto& e : ws.entities) {
             if (e.kind == ACTOR_CHARACTER) {
-                const ImU32 colChar = role_col(e.role);
+                const ImU32 colChar = e.occluded_hold ? WithAlphaU32(role_col(e.role), 0.72f) : role_col(e.role);
                 if (cfg.esp_threat_warn && ws.has_local_pos && e.dist_m <= cfg.threat_dist_m) {
                     ++threatCount;
                     if (e.dist_m < closestThreatM) {
@@ -7466,9 +7515,10 @@ static void RenderArenaBreakoutEsp(const WorldSnapshot& ws, const OverlayConfig&
                 }
                 if (cfg.esp_name || cfg.esp_distance) {
                     char buf[48];
-                    if (cfg.esp_name && cfg.esp_distance) std::snprintf(buf, sizeof(buf), "%s %.0fm", e.label.c_str(), e.dist_m);
-                    else if (cfg.esp_name) std::snprintf(buf, sizeof(buf), "%s", e.label.c_str());
-                    else std::snprintf(buf, sizeof(buf), "%.0fm", e.dist_m);
+                    const char* occ_sfx = e.occluded_hold ? "~" : "";
+                    if (cfg.esp_name && cfg.esp_distance) std::snprintf(buf, sizeof(buf), "%s%s %.0fm", e.label.c_str(), occ_sfx, e.dist_m);
+                    else if (cfg.esp_name) std::snprintf(buf, sizeof(buf), "%s%s", e.label.c_str(), occ_sfx);
+                    else std::snprintf(buf, sizeof(buf), "%.0fm%s", e.dist_m, occ_sfx);
                     const float px = 13.0f * uiScale;
                     const ImVec2 ts = CalcFontSz(buf, px, true);
                     const float pw = ts.x + 10.0f * uiScale;
@@ -8187,9 +8237,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             }
         }
 
-        // Right: Brand Signature ("STUDIO · 3.31")
+        // Right: Brand Signature ("STUDIO · 3.32")
         {
-            const char* brand = "STUDIO · 3.31";
+            const char* brand = "STUDIO · 3.32";
             const ImVec2 bsz = CalcFontSz(brand, 12.2f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 18.0f * S, topMidY - bsz.y * 0.5f), 12.2f * S, muted, brand, true);
         }
