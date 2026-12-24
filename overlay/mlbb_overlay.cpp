@@ -1458,7 +1458,7 @@ static bool ComputeSkillLead(uint64_t hero_ptr, const byte_mem::Vec3& pos,
         else { tr.vx = tr.vx * 0.60f + ivx * 0.40f; tr.vz = tr.vz * 0.60f + ivz * 0.40f; }
         tr.last_pos = pos; tr.last_ms = now_ms;
     }
-    const float dist = DistXZ(self_pos, pos);
+    const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
     if (std::hypot(tr.vx, tr.vz) < 0.55f || dist < 1.2f || dist > 26.0f) return false;
     const float sp = std::clamp(proj_speed, 6.0f, 35.0f);
     const float rx = pos.x - self_pos.x, rz = pos.z - self_pos.z;
@@ -2208,7 +2208,7 @@ static void ReaderThreadMain() {
                         char ncb[64];
                         std::snprintf(ncb, sizeof(ncb), "NAT %s +0x%X(%s)",
                                       g_ncam.go_name.empty() ? "3DCAM" : g_ncam.go_name.c_str(),
-                                      cam_state.mat_off, cam_state.row_major ? "RM" : "CM");
+                                      static_cast<unsigned int>(cam_state.mat_off), cam_state.row_major ? "RM" : "CM");
                         ws.cam_diag = ncb;
                         sbc_ok = true;
                     }
