@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.2 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.3 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -908,6 +908,9 @@ struct MlbbTypeCache {
     bool     scan_attempted  = false;
     size_t   ranges_scanned  = 0;
     size_t   ptrs_checked    = 0;
+    uint64_t split_base_ptr  = 0;
+    uint64_t slot_tables[8]  = {};
+    int      asm_count       = 0;
     std::chrono::steady_clock::time_point last_scan_tp{};
 
     void Reset() {
@@ -916,6 +919,9 @@ struct MlbbTypeCache {
         static_verified = false;
         scan_attempted = false;
         ranges_scanned = ptrs_checked = 0;
+        split_base_ptr = 0;
+        for (int i = 0; i < 8; ++i) slot_tables[i] = 0;
+        asm_count = 0;
         last_scan_tp = std::chrono::steady_clock::time_point{};
     }
 };
@@ -975,113 +981,179 @@ static bool ReadStaticSingleton(const byte_mem::Client& cli, uint64_t klass,
     return false;
 }
 
-static bool CheckIl2CppClassCandidate(const byte_mem::Client& cli, uint64_t cls, MlbbTypeCache& tc) {
-    uint64_t name_p = 0;
-    if (!cli.Read<uint64_t>(cls + mlbb::Il2Cpp::kClassNameOff, name_p) || !IsValidPtr(name_p)) return false;
+static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
+                                  const uint64_t* cls_ptrs, size_t n_cls,
+                                  MlbbTypeCache& tc) {
+    if (n_cls == 0) return;
 
-    const std::string cname = ReadCString(cli, name_p, 31);
-    if (cname.empty()) return false;
-    const char c0 = cname[0];
-    if (c0 != 'B' && c0 != 'L' && c0 != 'S' && c0 != 'U') return false;
+    struct NamePair { uint64_t name_p; uint64_t ns_p; };
+    std::vector<NamePair> pairs(n_cls, NamePair{0ULL, 0ULL});
+    std::vector<byte_batch_item> batch;
+    batch.reserve(n_cls);
+    for (size_t i = 0; i < n_cls; ++i) {
+        byte_batch_item it{};
+        it.target_addr = cls_ptrs[i] + mlbb::Il2Cpp::kClassNameOff;
+        it.user_buf    = reinterpret_cast<uint64_t>(&pairs[i]);
+        it.size        = sizeof(NamePair);
+        batch.push_back(it);
+    }
+    if (!cli.BatchRead(batch)) return;
 
-    const bool want_bm  = (tc.cls_bm == 0      && cname == "BattleManager");
-    const bool want_lbm = (tc.cls_lbm == 0     && cname == "LogicBattleManager");
-    const bool want_sbc = (tc.cls_sbc == 0     && cname == "ShowBattleCamera");
-    const bool want_ubm = (tc.cls_ubm == 0     && cname == "UIBattleMgr");
-    const bool want_sd  = (tc.cls_sysdata == 0 && cname == "SystemData");
-    if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd) return false;
+    struct NameCand { size_t idx; uint64_t cls; uint64_t ns_p; char buf[24]; uint32_t sz; };
+    std::vector<NameCand> cands;
+    cands.reserve(n_cls);
+    for (size_t i = 0; i < n_cls; ++i) {
+        if (batch[i].status != 0 || !IsValidPtr(pairs[i].name_p)) continue;
+        const uint64_t u_np = byte_mem::Client::UntagUserPtr(pairs[i].name_p);
+        const uint32_t pg_rem = static_cast<uint32_t>(0x1000ULL - (u_np & 0xFFFULL));
+        NameCand nc{};
+        nc.idx  = i;
+        nc.cls  = cls_ptrs[i];
+        nc.ns_p = pairs[i].ns_p;
+        nc.sz   = std::min<uint32_t>(23U, std::max<uint32_t>(1U, pg_rem));
+        cands.push_back(nc);
+    }
+    if (cands.empty()) return;
 
-    uint64_t ns_p = 0;
-    if (cli.Read<uint64_t>(cls + mlbb::Il2Cpp::kClassNamespaceOff, ns_p) && IsValidPtr(ns_p)) {
-        uint8_t first_ns = 0;
-        if (cli.Read<uint8_t>(byte_mem::Client::UntagUserPtr(ns_p), first_ns) && first_ns != 0U) return false;
+    batch.clear();
+    batch.reserve(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        byte_batch_item it{};
+        it.target_addr = byte_mem::Client::UntagUserPtr(pairs[cands[i].idx].name_p);
+        it.user_buf    = reinterpret_cast<uint64_t>(cands[i].buf);
+        it.size        = cands[i].sz;
+        batch.push_back(it);
+    }
+    if (!cli.BatchRead(batch)) return;
+
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (batch[i].status != 0) continue;
+        tc.ptrs_checked++;
+        cands[i].buf[cands[i].sz] = '\0';
+        const char c0 = cands[i].buf[0];
+        if (c0 != 'B' && c0 != 'L' && c0 != 'S' && c0 != 'U') continue;
+
+        std::string cname(cands[i].buf);
+        if (cands[i].sz < 23U && cname.size() == cands[i].sz) {
+            cname = ReadCString(cli, pairs[cands[i].idx].name_p, 31);
+        }
+
+        const bool want_bm  = (tc.cls_bm == 0      && cname == "BattleManager");
+        const bool want_lbm = (tc.cls_lbm == 0     && cname == "LogicBattleManager");
+        const bool want_sbc = (tc.cls_sbc == 0     && cname == "ShowBattleCamera");
+        const bool want_ubm = (tc.cls_ubm == 0     && cname == "UIBattleMgr");
+        const bool want_sd  = (tc.cls_sysdata == 0 && cname == "SystemData");
+        if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd) continue;
+
+        if (IsValidPtr(cands[i].ns_p)) {
+            uint8_t first_ns = 0;
+            if (cli.Read<uint8_t>(byte_mem::Client::UntagUserPtr(cands[i].ns_p), first_ns) && first_ns != 0U) {
+                continue;
+            }
+        }
+
+        if (want_bm)       tc.cls_bm = cands[i].cls;
+        else if (want_lbm) tc.cls_lbm = cands[i].cls;
+        else if (want_sbc) tc.cls_sbc = cands[i].cls;
+        else if (want_ubm) tc.cls_ubm = cands[i].cls;
+        else if (want_sd)  tc.cls_sysdata = cands[i].cls;
+
+        if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
+    }
+}
+
+static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_base, MlbbTypeCache& tc) {
+    if (!IsValidPtr(logic_base)) return;
+
+    uint64_t base_slot_ptr = 0;
+    if (!cli.Read<uint64_t>(logic_base + mlbb::Il2Cpp::kRvaSplitMetaTable, base_slot_ptr) ||
+        !IsValidPtr(base_slot_ptr)) {
+        return;
+    }
+    base_slot_ptr = byte_mem::Client::UntagUserPtr(base_slot_ptr);
+    tc.split_base_ptr = base_slot_ptr;
+
+    for (uint32_t s = 0; s < 8U; ++s) {
+        const uint64_t slot_addr = base_slot_ptr + static_cast<uint64_t>(s) * mlbb::Il2Cpp::kSplitSlotStride;
+        uint64_t tbl = 0;
+        if (slot_addr > mlbb::Il2Cpp::kSplitTableNegOff &&
+            cli.Read<uint64_t>(slot_addr - mlbb::Il2Cpp::kSplitTableNegOff, tbl) &&
+            IsValidPtr(tbl)) {
+            tc.slot_tables[s] = byte_mem::Client::UntagUserPtr(tbl);
+        } else {
+            tc.slot_tables[s] = 0ULL;
+        }
     }
 
-    if (want_bm)       tc.cls_bm = cls;
-    else if (want_lbm) tc.cls_lbm = cls;
-    else if (want_sbc) tc.cls_sbc = cls;
-    else if (want_ubm) tc.cls_ubm = cls;
-    else if (want_sd)  tc.cls_sysdata = cls;
-    return true;
-}
+    auto scan_range = [&](uint64_t tbl, uint32_t start_idx, uint32_t count) {
+        if (!IsValidPtr(tbl) || count == 0U) return;
+        uint64_t raw[512];
+        uint64_t valid[512];
+        int bad_pages = 0;
+        for (uint32_t off = 0; off < count; off += 512U) {
+            const uint32_t n = std::min<uint32_t>(512U, count - off);
+            if (!cli.ReadRaw(tbl + static_cast<uint64_t>(start_idx + off) * 8ULL, raw, n * 8U)) {
+                if (++bad_pages >= 2) break;
+                continue;
+            }
+            bad_pages = 0;
+            size_t vc = 0;
+            for (uint32_t k = 0; k < n; ++k) {
+                if (IsValidPtr(raw[k])) valid[vc++] = byte_mem::Client::UntagUserPtr(raw[k]);
+            }
+            if (vc > 0) {
+                MatchIl2CppClassChunk(cli, valid, vc, tc);
+                if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
+            }
+        }
+    };
 
-static bool LooksLikeClassNameStr(const std::string& nm) {
-    if (nm.size() < 2 || nm.size() > 40) return false;
-    const unsigned char c0 = static_cast<unsigned char>(nm[0]);
-    return std::isalpha(c0) || c0 == '<' || c0 == '_';
-}
-
-static void ScanLibForMlbbTypeInfos(const byte_mem::Client& cli, const ModuleMaps& mod,
-                                    MlbbTypeCache& tc) {
-    if (mod.rw_ranges.empty()) return;
-    std::unordered_set<uint64_t> checked_cls;
-    std::unordered_set<uint64_t> checked_tbl;
-    checked_cls.reserve(8192);
-    checked_tbl.reserve(4096);
-
-    uint8_t buf[4096];
-    for (const auto& rg : mod.rw_ranges) {
-        tc.ranges_scanned++;
-        for (uint64_t addr = rg.start; addr < rg.end; addr += sizeof(buf)) {
-            const uint32_t sz = static_cast<uint32_t>(std::min<uint64_t>(sizeof(buf), rg.end - addr));
-            if (!cli.ReadRaw(addr, buf, sz)) continue;
-
-            for (uint32_t off = 0; off + 8U <= sz; off += 8U) {
-                uint64_t raw_p = 0;
-                std::memcpy(&raw_p, buf + off, 8);
-                if (!IsValidPtr(raw_p)) continue;
-                const uint64_t ptr = byte_mem::Client::UntagUserPtr(raw_p);
-
-                // Pass A: Direct 1-level Il2CppClass* (8-byte aligned)
-                if (checked_cls.insert(ptr).second) {
-                    tc.ptrs_checked++;
-                    CheckIl2CppClassCandidate(cli, ptr, tc);
-                    if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
-                }
-
-                // Pass B: 2-level Il2CppClass** table (e.g. s_TypeInfoDefinitionTable in liblogic.so .bss)
-                if (!checked_tbl.insert(ptr).second) continue;
-                uint64_t probe[16] = {};
-                if (!cli.ReadRaw(ptr, probe, sizeof(probe))) continue;
-                int cls_hits = 0;
-                for (int k = 0; k < 16; ++k) {
-                    if (!IsValidPtr(probe[k])) continue;
-                    const uint64_t c = byte_mem::Client::UntagUserPtr(probe[k]);
-                    uint64_t np = 0;
-                    if (cli.Read<uint64_t>(c + mlbb::Il2Cpp::kClassNameOff, np) && IsValidPtr(np)) {
-                        if (LooksLikeClassNameStr(ReadCString(cli, np, 31))) {
-                            if (++cls_hits >= 4) break;
+    bool used_assemblies = false;
+    uint64_t vec_ptr = 0;
+    if (cli.Read<uint64_t>(logic_base + mlbb::Il2Cpp::kRvaAssembliesVec, vec_ptr) && IsValidPtr(vec_ptr)) {
+        uint64_t bounds[2] = {};
+        if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(vec_ptr), bounds, sizeof(bounds)) &&
+            IsValidPtr(bounds[0]) && IsValidPtr(bounds[1]) && bounds[1] > bounds[0]) {
+            const uint64_t cnt = (byte_mem::Client::UntagUserPtr(bounds[1]) - byte_mem::Client::UntagUserPtr(bounds[0])) / 8ULL;
+            if (cnt >= 1ULL && cnt <= 256ULL) {
+                tc.asm_count = static_cast<int>(cnt);
+                std::vector<uint64_t> asms(static_cast<size_t>(cnt), 0ULL);
+                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(bounds[0]), asms.data(), static_cast<uint32_t>(cnt * 8ULL))) {
+                    struct ImgSpan { uint32_t slot; uint32_t local_start; uint32_t count; };
+                    std::vector<ImgSpan> spans;
+                    spans.reserve(asms.size());
+                    for (uint64_t a : asms) {
+                        if (!IsValidPtr(a)) continue;
+                        uint64_t img = 0;
+                        if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(a), img) || !IsValidPtr(img)) continue;
+                        uint32_t tc_pair[2] = {};
+                        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(img) + mlbb::Il2Cpp::kImageTypeStartOff, tc_pair, sizeof(tc_pair))) continue;
+                        const uint32_t slot   = (tc_pair[0] >> 24) & 7U;
+                        const uint32_t lstart = tc_pair[0] & 0x00FFFFFFU;
+                        const uint32_t tcnt   = tc_pair[1];
+                        if (tcnt > 0U && tcnt <= 200000U && IsValidPtr(tc.slot_tables[slot])) {
+                            spans.push_back(ImgSpan{ slot, lstart, tcnt });
                         }
                     }
-                }
-                if (cls_hits < 4) continue;
-
-                // Walk this Il2CppClass** table in 4KB chunks (up to 65,536 classes)
-                uint64_t chunk[512];
-                int bad_pages = 0;
-                for (uint32_t base_i = 0; base_i < 65536U; base_i += 512U) {
-                    if (!cli.ReadRaw(ptr + static_cast<uint64_t>(base_i) * 8ULL, chunk, sizeof(chunk))) {
-                        if (++bad_pages >= 2) break;
-                        continue;
+                    std::sort(spans.begin(), spans.end(),
+                              [](const ImgSpan& a, const ImgSpan& b) { return a.count > b.count; });
+                    for (const auto& sp : spans) {
+                        tc.ranges_scanned++;
+                        scan_range(tc.slot_tables[sp.slot], sp.local_start, sp.count);
+                        used_assemblies = true;
+                        if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
                     }
-                    bad_pages = 0;
-                    int non_null_valid = 0;
-                    int non_null_invalid = 0;
-                    for (int k = 0; k < 512; ++k) {
-                        const uint64_t e = chunk[k];
-                        if (e == 0ULL) continue;
-                        if (!IsValidPtr(e)) { non_null_invalid++; continue; }
-                        non_null_valid++;
-                        const uint64_t c = byte_mem::Client::UntagUserPtr(e);
-                        if (checked_cls.insert(c).second) {
-                            tc.ptrs_checked++;
-                            CheckIl2CppClassCandidate(cli, c, tc);
-                            if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
-                        }
-                    }
-                    if (non_null_invalid > 32 && non_null_valid == 0) break;
                 }
             }
+        }
+    }
+
+    if (!used_assemblies || !(tc.cls_bm && tc.cls_lbm && tc.cls_sbc)) {
+        for (uint32_t s = 0; s < 8U; ++s) {
+            if (!IsValidPtr(tc.slot_tables[s])) continue;
+            tc.ranges_scanned++;
+            scan_range(tc.slot_tables[s], 0U, 65536U);
+            if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
         }
     }
 }
@@ -1313,12 +1385,16 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.2) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.3) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
                  static_cast<unsigned long long>(csharp_m.base), csharp_m.rw_ranges.size(),
                  static_cast<unsigned long long>(unity_m.base));
+    std::fprintf(f, "SplitMeta: base=0x%llx asms=%d slots=[0x%llx,0x%llx,0x%llx,0x%llx]\n",
+                 static_cast<unsigned long long>(tc.split_base_ptr), tc.asm_count,
+                 static_cast<unsigned long long>(tc.slot_tables[0]), static_cast<unsigned long long>(tc.slot_tables[1]),
+                 static_cast<unsigned long long>(tc.slot_tables[2]), static_cast<unsigned long long>(tc.slot_tables[3]));
     std::fprintf(f, "TypeCache: BM_cls=0x%llx LBM_cls=0x%llx SBC_cls=0x%llx UBM_cls=0x%llx SD_cls=0x%llx static_off=+0x%llX(ok=%d) checked=%zu\n",
                  static_cast<unsigned long long>(tc.cls_bm),
                  static_cast<unsigned long long>(tc.cls_lbm),
@@ -1355,7 +1431,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.2 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.3 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -1573,13 +1649,10 @@ static void ReaderThreadMain() {
         }
 
         if ((tc.cls_bm == 0 || tc.cls_lbm == 0 || tc.cls_sbc == 0) &&
-            (!tc.scan_attempted || std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - tc.last_scan_tp).count() >= 4000)) {
+            (!tc.scan_attempted || std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - tc.last_scan_tp).count() >= 2000)) {
             tc.scan_attempted = true;
             tc.last_scan_tp = loop_start;
-            if (logic_maps.base)  ScanLibForMlbbTypeInfos(cli, logic_maps, tc);
-            if ((tc.cls_bm == 0 || tc.cls_lbm == 0 || tc.cls_sbc == 0) && csharp_maps.base) {
-                ScanLibForMlbbTypeInfos(cli, csharp_maps, tc);
-            }
+            if (logic_maps.base) ScanMlbbSplitMetadata(cli, logic_maps.base, tc);
         }
 
         // Read live BattleManager / LogicBattleManager / ShowBattleCamera instances
@@ -2588,7 +2661,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.2";
+        const char* brand = "STUDIO · MLBB 1.3";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {

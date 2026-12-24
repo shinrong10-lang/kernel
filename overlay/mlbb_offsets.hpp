@@ -26,10 +26,16 @@ enum class WildType : int32_t {
 };
 
 namespace Il2Cpp {
-    // Standard Unity 2019-2022 IL2CPP (v24-v29) Il2CppClass layout
-    inline constexpr uint64_t kClassNameOff        = 0x10ULL; // const char* name
-    inline constexpr uint64_t kClassNamespaceOff   = 0x18ULL; // const char* namespaze
-    inline constexpr uint64_t kStaticFieldsDefault = 0xB8ULL; // void* static_fields (auto-calibrated)
+    // Verified by ARM64 disassembly of liblogic.so
+    inline constexpr uint64_t kClassNameOff        = 0x10ULL;      // const char* name
+    inline constexpr uint64_t kClassNamespaceOff   = 0x18ULL;      // const char* namespaze
+    inline constexpr uint64_t kStaticFieldsDefault = 0xA8ULL;      // LDR X22, [X8, #0xA8]
+    inline constexpr uint64_t kRvaSplitMetaTable   = 0x1A974C0ULL; // *(liblogic + 0x1A974C0) -> split slot array
+    inline constexpr uint64_t kRvaAssembliesVec    = 0x1784208ULL; // *(liblogic + 0x1784208) -> std::vector<Il2CppAssembly*>*
+    inline constexpr uint64_t kSplitSlotStride     = 0xC0ULL;      // 192 bytes per slot (0..7)
+    inline constexpr uint64_t kSplitTableNegOff    = 0x80ULL;      // LDUR X23, [slot_ptr, #-0x80] -> Il2CppClass**
+    inline constexpr uint64_t kImageTypeStartOff   = 0x18ULL;      // uint32_t (bits 24..26 = slot, bits 0..23 = local start)
+    inline constexpr uint64_t kImageTypeCountOff   = 0x1CULL;      // uint32_t class count in image
 }
 
 namespace UnityObj {
