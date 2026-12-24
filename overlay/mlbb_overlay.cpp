@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.6 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.7 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -509,6 +509,17 @@ public:
         const int max_x = std::max(min_x + 100, g_eng.panel.max_x.load(std::memory_order_relaxed));
         const int min_y = g_eng.panel.min_y.load(std::memory_order_relaxed);
         const int max_y = std::max(min_y + 100, g_eng.panel.max_y.load(std::memory_order_relaxed));
+        {
+            int px0 = 0, px1 = 0, py0 = 0, py1 = 0;
+            const int pfd = OpenPhysTouchWrite(px0, px1, py0, py1);
+            if (pfd >= 0) {
+                ::close(fd);
+                fd_ = pfd; is_phys_ = true;
+                min_x_ = px0; max_x_ = px1; min_y_ = py0; max_y_ = py1;
+                status_ = "PHYS-MT READY";
+                return true;
+            }
+        }
 
         auto fail = [&](const char* why) -> bool {
             ::close(fd);
@@ -564,11 +575,41 @@ public:
         return true;
     }
 
+    bool is_phys_ = false;
+    static int OpenPhysTouchWrite(int& mn_x, int& mx_x, int& mn_y, int& mx_y) {
+        DIR* dir = opendir("/dev/input");
+        if (!dir) return -1;
+        int best = -1;
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(dir)) != nullptr) {
+            if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
+            std::string path = std::string("/dev/input/") + ent->d_name;
+            int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK);
+            if (fd < 0) continue;
+            unsigned long ab[(ABS_MAX + 63) / 64] = {};
+            if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(ab)), ab) >= 0) {
+                auto has = [&](int c) { return (ab[c / 64] & (1UL << (c % 64))) != 0UL; };
+                if (has(ABS_MT_POSITION_X) && has(ABS_MT_POSITION_Y)) {
+                    struct input_absinfo ax{}, ay{};
+                    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 &&
+                        ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 &&
+                        ax.maximum > ax.minimum + 100 && ay.maximum > ay.minimum + 100) {
+                        mn_x = ax.minimum; mx_x = ax.maximum; mn_y = ay.minimum; mx_y = ay.maximum;
+                        best = fd; break;
+                    }
+                }
+            }
+            ::close(fd);
+        }
+        closedir(dir);
+        return best;
+    }
     void Close() {
         if (fd_ >= 0) {
-            ioctl(fd_, UI_DEV_DESTROY);
+            if (!is_phys_) ioctl(fd_, UI_DEV_DESTROY);
             ::close(fd_);
             fd_ = -1;
+            is_phys_ = false;
         }
     }
 
@@ -597,23 +638,30 @@ public:
         const int tid = ++track_id_;
         if (track_id_ > 60000) track_id_ = 100;
 
-        Emit(EV_ABS, ABS_MT_SLOT, 0);
+        const int slot = is_phys_ ? 9 : 0;
+        bool udown = false;
+        if (is_phys_) { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); udown = g_eng.touch_active; }
+        Emit(EV_ABS, ABS_MT_SLOT, slot);
         Emit(EV_ABS, ABS_MT_TRACKING_ID, tid);
         Emit(EV_ABS, ABS_MT_POSITION_X, rx);
         Emit(EV_ABS, ABS_MT_POSITION_Y, ry);
         Emit(EV_ABS, ABS_MT_TOUCH_MAJOR, 18);
         Emit(EV_ABS, ABS_MT_PRESSURE, 110);
-        Emit(EV_ABS, ABS_X, rx);
-        Emit(EV_ABS, ABS_Y, ry);
-        Emit(EV_KEY, BTN_TOUCH, 1);
+        if (!udown) {
+            Emit(EV_ABS, ABS_X, rx);
+            Emit(EV_ABS, ABS_Y, ry);
+            Emit(EV_KEY, BTN_TOUCH, 1);
+        }
         Emit(EV_SYN, SYN_REPORT, 0);
 
-        const int hold_us = 18000 + (std::rand() % 14000); // 18-32ms human-like press
-        ::usleep(static_cast<useconds_t>(hold_us));
+        ::usleep(static_cast<useconds_t>(18000 + (std::rand() % 14000)));
 
-        Emit(EV_ABS, ABS_MT_SLOT, 0);
+        bool sdown = false;
+        if (is_phys_) { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); sdown = g_eng.touch_active; }
+        Emit(EV_ABS, ABS_MT_SLOT, slot);
         Emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
-        Emit(EV_KEY, BTN_TOUCH, 0);
+        if (!sdown) Emit(EV_KEY, BTN_TOUCH, 0);
+        if (is_phys_) Emit(EV_ABS, ABS_MT_SLOT, 0);
         Emit(EV_SYN, SYN_REPORT, 0);
         return true;
     }
@@ -1397,7 +1445,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.6) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.7) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1443,7 +1491,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.6 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.7 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -1810,7 +1858,43 @@ static void ReaderThreadMain() {
                               cam_state.row_major ? "RM" : "CM");
                 ws.cam_diag = cb;
             } else {
-                ws.cam_diag = IsValidPtr(sbc) ? "PROBING CAM" : "NO SBC";
+                bool sbc_ok = false;
+                uint64_t sbc_sf = 0;
+                if (IsValidPtr(tc.cls_sbc) && ws.has_self &&
+                    cli.Read<uint64_t>(tc.cls_sbc + tc.static_off, sbc_sf) && IsValidPtr(sbc_sf)) {
+                    sbc_sf = byte_mem::Client::UntagUserPtr(sbc_sf);
+                    byte_mem::Vec3 coff{}; float cq[4] = {}; int32_t cfov = 30;
+                    if (cli.Read(sbc_sf + 0x10ULL, coff) && cli.ReadRaw(sbc_sf + 0x58ULL, cq, sizeof(cq))) {
+                        cli.Read<int32_t>(sbc_sf + 0x8CULL, cfov);
+                        const float qn = cq[0]*cq[0] + cq[1]*cq[1] + cq[2]*cq[2] + cq[3]*cq[3];
+                        if (std::isfinite(coff.x) && std::isfinite(coff.y) && std::isfinite(coff.z) &&
+                            std::isfinite(qn) && qn > 0.5f && qn < 1.5f) {
+                            const float iq = 1.0f / std::sqrt(qn);
+                            const float qx = cq[0]*iq, qy = cq[1]*iq, qz = cq[2]*iq, qw = cq[3]*iq;
+                            auto qr = [&](float vx, float vy, float vz) -> byte_mem::Vec3 {
+                                const float tx = 2.0f*(qy*vz - qz*vy), ty = 2.0f*(qz*vx - qx*vz), tz = 2.0f*(qx*vy - qy*vx);
+                                return byte_mem::Vec3{ vx + qw*tx + (qy*tz - qz*ty), vy + qw*ty + (qz*tx - qx*tz), vz + qw*tz + (qx*ty - qy*tx) };
+                            };
+                            const byte_mem::Vec3 rt = qr(1,0,0), up = qr(0,1,0), fw = qr(0,0,1);
+                            const byte_mem::Vec3 cp{ ws.self_pos.x - coff.x, ws.self_pos.y - coff.y, ws.self_pos.z - coff.z };
+                            const float sw_f = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
+                            const float sh_f = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
+                            const float fov_f = (cfov >= 15 && cfov <= 90) ? static_cast<float>(cfov) : 30.0f;
+                            const float fy = 1.0f / std::tan(fov_f * 0.5f * 3.1415926535f / 180.0f);
+                            const float fx = fy / std::max(0.5f, sw_f / sh_f);
+                            auto dot = [](const byte_mem::Vec3& a, const byte_mem::Vec3& b){ return a.x*b.x + a.y*b.y + a.z*b.z; };
+                            Mat4 m{};
+                            m.m[0]=rt.x*fx; m.m[1]=rt.y*fx; m.m[2]=rt.z*fx;  m.m[3]=-dot(cp,rt)*fx;
+                            m.m[4]=up.x*fy; m.m[5]=up.y*fy; m.m[6]=up.z*fy;  m.m[7]=-dot(cp,up)*fy;
+                            m.m[8]=fw.x;    m.m[9]=fw.y;    m.m[10]=fw.z;    m.m[11]=-dot(cp,fw);
+                            m.m[12]=fw.x;   m.m[13]=fw.y;   m.m[14]=fw.z;    m.m[15]=-dot(cp,fw);
+                            cam_state.vp = m; cam_state.row_major = true; cam_state.native_cam = 0ULL;
+                            cam_state.mat_off = 0x10U; cam_state.valid = true;
+                            ws.cam = cam_state; ws.cam_diag = "SBC STATIC"; sbc_ok = true;
+                        }
+                    }
+                }
+                if (!sbc_ok) ws.cam_diag = IsValidPtr(sbc) ? "PROBING CAM" : "NO SBC";
             }
         } else {
             ws.cam = cam_state;
@@ -2666,7 +2750,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.6";
+        const char* brand = "STUDIO · MLBB 1.7";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {
