@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.7 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.8 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -121,8 +121,8 @@ struct OverlayConfig {
     bool  retri_humanize     = false; // 20-55ms natural jitter
     bool  retri_show_banner  = true;  // Big top-center RETRI NOW! alert banner
     bool  retri_calib_drag   = false; // Draggable green target ring over MLBB Retri button
-    float retri_btn_x_norm   = 0.805f; // Normalized screen X [0..1] of MLBB Retri skill button
-    float retri_btn_y_norm   = 0.815f; // Normalized screen Y [0..1] of MLBB Retri skill button
+    float retri_btn_x_norm   = 0.634f; // Normalized screen X [0..1] of MLBB Retri skill button
+    float retri_btn_y_norm   = 0.896f; // Normalized screen Y [0..1] of MLBB Retri skill button
     float retri_max_range    = 6.8f;
     int   retri_dmg_adjust   = 0;
     int   retri_manual_dmg   = 0;
@@ -1035,6 +1035,24 @@ static bool ReadStaticSingleton(const byte_mem::Client& cli, uint64_t klass,
     return false;
 }
 
+struct NativeCamTracker {
+    int32_t  pid = 0;
+    uint64_t cls_uicam = 0;
+    uint64_t ui_nat = 0;
+    uint64_t cam_vt = 0;
+    uint64_t native_cam = 0;
+    uint32_t mat_off = 0xDCU;
+    bool     row_major = false;
+    std::string go_name;
+    int64_t  last_scan_ms = 0;
+    void Reset(int32_t new_pid) {
+        pid = new_pid; cls_uicam = 0; ui_nat = 0; cam_vt = 0;
+        native_cam = 0; mat_off = 0xDCU; row_major = false;
+        go_name.clear(); last_scan_ms = 0;
+    }
+};
+static NativeCamTracker g_ncam;
+
 static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
                                   const uint64_t* cls_ptrs, size_t n_cls,
                                   MlbbTypeCache& tc) {
@@ -1101,7 +1119,8 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
         const bool want_sbc = (tc.cls_sbc == 0     && cname == "ShowBattleCamera");
         const bool want_ubm = (tc.cls_ubm == 0     && cname == "UIBattleMgr");
         const bool want_sd  = (tc.cls_sysdata == 0 && cname == "SystemData");
-        if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd) continue;
+        const bool want_uic = (g_ncam.cls_uicam == 0 && cname == "UICamera");
+        if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd && !want_uic) continue;
 
         if (IsValidUserAddr(cands[i].ns_p)) {
             uint8_t first_ns = 0;
@@ -1115,13 +1134,15 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
         else if (want_sbc) tc.cls_sbc = cands[i].cls;
         else if (want_ubm) tc.cls_ubm = cands[i].cls;
         else if (want_sd)  tc.cls_sysdata = cands[i].cls;
+        else if (want_uic) { g_ncam.cls_uicam = cands[i].cls; g_ncam.pid = cli.TargetPid(); }
 
-        if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
+        if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && g_ncam.cls_uicam) return;
     }
 }
 
 static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_base, MlbbTypeCache& tc) {
     if (!IsValidPtr(logic_base)) return;
+    if (g_ncam.pid != cli.TargetPid()) g_ncam.Reset(cli.TargetPid());
 
     uint64_t base_slot_ptr = 0;
     if (!cli.Read<uint64_t>(logic_base + mlbb::Il2Cpp::kRvaSplitMetaTable, base_slot_ptr) ||
@@ -1163,7 +1184,7 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
             }
             if (vc > 0) {
                 MatchIl2CppClassChunk(cli, valid, vc, tc);
-                if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
+                if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && g_ncam.cls_uicam) return;
             }
         }
     };
@@ -1201,7 +1222,7 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
                         tc.ranges_scanned++;
                         scan_range(tc.slot_tables[sp.slot], sp.local_start, sp.count);
                         used_assemblies = true;
-                        if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
+                        if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && g_ncam.cls_uicam) return;
                     }
                 }
             }
@@ -1213,7 +1234,7 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
             if (!IsValidPtr(tc.slot_tables[s])) continue;
             tc.ranges_scanned++;
             scan_range(tc.slot_tables[s], 0U, 65536U);
-            if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc) return;
+            if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && g_ncam.cls_uicam) return;
         }
     }
 }
@@ -1268,6 +1289,196 @@ static bool ValidateCameraMatrix(const Mat4& mat, bool row_major, const byte_mem
     const float d1 = std::hypot(sx1 - sx0, sy1 - sy0);
     const float d2 = std::hypot(sx2 - sx0, sy2 - sy0);
     return (d1 > 12.0f && d1 < sw * 0.65f && d2 > 12.0f && d2 < sw * 0.65f);
+}
+
+static bool IsValidPerspectiveVp(const Mat4& m, bool row_major, const byte_mem::Vec3& self_pos,
+                                 float sw, float sh) {
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m.m[i]) || std::fabs(m.m[i]) > 1e4f) return false;
+    }
+    const float w_a = row_major ? m.m[12] : m.m[3];
+    const float w_b = row_major ? m.m[13] : m.m[7];
+    const float w_c = row_major ? m.m[14] : m.m[11];
+    if (std::fabs(w_a) + std::fabs(w_b) < 0.08f) return false;
+    if (std::sqrt(w_a*w_a + w_b*w_b + w_c*w_c) < 0.15f) return false;
+    float sx0 = 0, sy0 = 0, w0 = 0, sx1 = 0, sy1 = 0, w1 = 0, sx2 = 0, sy2 = 0, w2 = 0;
+    if (!ProjectMat4(m, row_major, self_pos, sw, sh, sx0, sy0, w0)) return false;
+    if (w0 < 5.0f || w0 > 75.0f || sx0 < sw * 0.05f || sx0 > sw * 0.95f || sy0 < sh * 0.05f || sy0 > sh * 0.95f) return false;
+    const byte_mem::Vec3 p1{ self_pos.x + 4.0f, self_pos.y, self_pos.z };
+    const byte_mem::Vec3 p2{ self_pos.x, self_pos.y, self_pos.z + 4.0f };
+    if (!ProjectMat4(m, row_major, p1, sw, sh, sx1, sy1, w1) || !ProjectMat4(m, row_major, p2, sw, sh, sx2, sy2, w2)) return false;
+    const float dx1 = sx1 - sx0, dy1 = sy1 - sy0, dx2 = sx2 - sx0, dy2 = sy2 - sy0;
+    const float d1 = std::hypot(dx1, dy1), d2 = std::hypot(dx2, dy2);
+    return d1 > 18.0f && d1 < sw * 0.65f && d2 > 18.0f && d2 < sw * 0.65f && std::fabs(dx1*dy2 - dy1*dx2) > 250.0f;
+}
+
+static bool IsLiveNativeCamMat(const Mat4& m, bool row_major) {
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m.m[i]) || std::fabs(m.m[i]) > 1e4f) return false;
+    }
+    const float w_a = row_major ? m.m[12] : m.m[3];
+    const float w_b = row_major ? m.m[13] : m.m[7];
+    const float w_c = row_major ? m.m[14] : m.m[11];
+    return (std::fabs(w_a) + std::fabs(w_b) > 0.05f) && (std::sqrt(w_a*w_a + w_b*w_b + w_c*w_c) > 0.10f);
+}
+
+static std::string ReadUnityGoName(const byte_mem::Client& cli, uint64_t cam_ptr) {
+    uint64_t go = 0;
+    if (!cli.Read<uint64_t>(cam_ptr + 0x30ULL, go) || !IsValidPtr(go)) return {};
+    go = byte_mem::Client::UntagUserPtr(go);
+    const uint64_t noffs[4] = { 0x60ULL, 0x68ULL, 0x58ULL, 0x70ULL };
+    for (uint64_t no : noffs) {
+        uint64_t np = 0;
+        if (!cli.Read<uint64_t>(go + no, np) || !IsValidUserAddr(np)) continue;
+        std::string nm = ReadCString(cli, np, 31);
+        if (nm.size() >= 2) {
+            bool ok = true;
+            for (unsigned char ch : nm) if (ch < 32 || ch >= 127) { ok = false; break; }
+            if (ok) return nm;
+        }
+    }
+    return {};
+}
+
+static void ResolveUiCameraVtable(const byte_mem::Client& cli, uint64_t static_off, uint64_t unity_base) {
+    if (IsValidPtr(g_ncam.cls_uicam)) {
+        uint64_t sf = 0;
+        if (cli.Read<uint64_t>(g_ncam.cls_uicam + static_off, sf) && IsValidPtr(sf)) {
+            sf = byte_mem::Client::UntagUserPtr(sf);
+            auto try_off = [&](uint64_t o) -> bool {
+                uint64_t obj = 0, kl = 0, np = 0, nat = 0, vt = 0;
+                if (!cli.Read<uint64_t>(sf + o, obj) || !IsValidPtr(obj)) return false;
+                obj = byte_mem::Client::UntagUserPtr(obj);
+                if (!cli.Read<uint64_t>(obj, kl) || !IsValidPtr(kl)) return false;
+                if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(kl) + 0x10ULL, np) || !IsValidUserAddr(np)) return false;
+                if (ReadCString(cli, np, 16) != "Camera") return false;
+                if (!cli.Read<uint64_t>(obj + 0x10ULL, nat) || !IsValidPtr(nat)) return false;
+                nat = byte_mem::Client::UntagUserPtr(nat);
+                if (!cli.Read<uint64_t>(nat, vt) || !IsValidPtr(vt)) return false;
+                g_ncam.ui_nat = nat;
+                g_ncam.cam_vt = byte_mem::Client::UntagUserPtr(vt);
+                return true;
+            };
+            if (try_off(0x88ULL)) return;
+            for (uint64_t o = 0; o < 0x180ULL; o += 8ULL) if (o != 0x88ULL && try_off(o)) return;
+        }
+    }
+    if (g_ncam.cam_vt == 0 && IsValidPtr(unity_base)) {
+        g_ncam.cam_vt = byte_mem::Client::UntagUserPtr(unity_base) + 0x185A698ULL;
+    }
+}
+
+static bool ScanScudoForNativeBattleCam(const byte_mem::Client& cli, const MlbbTypeCache& tc,
+                                        uint64_t unity_base, bool has_self, const byte_mem::Vec3& self_pos,
+                                        float sw, float sh, CameraState& out_cam) {
+    const int32_t pid = cli.TargetPid();
+    if (pid <= 0) return false;
+    if (g_ncam.pid != pid) g_ncam.Reset(pid);
+
+    if (IsValidPtr(g_ncam.native_cam) && IsValidPtr(g_ncam.cam_vt)) {
+        uint64_t vt = 0; Mat4 m{};
+        if (cli.Read<uint64_t>(g_ncam.native_cam, vt) &&
+            byte_mem::Client::UntagUserPtr(vt) == g_ncam.cam_vt &&
+            cli.Read(g_ncam.native_cam + g_ncam.mat_off, m) &&
+            IsLiveNativeCamMat(m, g_ncam.row_major)) {
+            out_cam.valid = true; out_cam.native_cam = g_ncam.native_cam;
+            out_cam.mat_off = g_ncam.mat_off; out_cam.row_major = g_ncam.row_major; out_cam.vp = m;
+            return true;
+        }
+        g_ncam.native_cam = 0;
+    }
+    if (!has_self) return false;
+
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now_ms - g_ncam.last_scan_ms < 1200) return false;
+    g_ncam.last_scan_ms = now_ms;
+
+    ResolveUiCameraVtable(cli, tc.static_off, unity_base);
+    if (!IsValidPtr(g_ncam.cam_vt)) return false;
+
+    char mpath[64];
+    std::snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
+    FILE* mf = std::fopen(mpath, "r");
+    if (!mf) return false;
+
+    std::vector<std::pair<uint64_t, uint64_t>> prio, other;
+    char line[512];
+    while (std::fgets(line, sizeof(line), mf)) {
+        if (!std::strstr(line, " rw-p ")) continue;
+        char* dash = std::strchr(line, '-');
+        if (!dash) continue;
+        const uint64_t a = std::strtoull(line, nullptr, 16);
+        const uint64_t b = std::strtoull(dash + 1, nullptr, 16);
+        if (b <= a || (b - a) > (64ULL * 1024ULL * 1024ULL)) continue;
+        if (g_ncam.ui_nat >= a && g_ncam.ui_nat < b) prio.emplace_back(a, b);
+        else if (std::strstr(line, "scudo:primary")) other.emplace_back(a, b);
+    }
+    std::fclose(mf);
+
+    uint64_t best_cam = 0; uint32_t best_off = 0xDCU; bool best_rm = false;
+    int best_score = -1; Mat4 best_mat{}; std::string best_name;
+
+    auto eval_cam = [&](uint64_t cand) {
+        if (cand == g_ncam.ui_nat) return;
+        const std::string gname = ReadUnityGoName(cli, cand);
+        int bonus = 0;
+        if (gname.find("3DCamera") != std::string::npos) bonus = 1000;
+        else if (gname.find("3D") != std::string::npos || gname.find("Battle") != std::string::npos) bonus = 250;
+        if (gname.find("UI") != std::string::npos || gname.find("Outline") != std::string::npos ||
+            gname.find("BgCamera") != std::string::npos || gname.find("EnterCamera") != std::string::npos) bonus -= 300;
+        Mat4 m{};
+        if (cli.Read(cand + 0xDCULL, m) && IsValidPerspectiveVp(m, false, self_pos, sw, sh)) {
+            if (500 + bonus > best_score) {
+                best_score = 500 + bonus; best_cam = cand; best_off = 0xDCU;
+                best_rm = false; best_mat = m; best_name = gname;
+            }
+            return;
+        }
+        uint8_t buf[0x260];
+        if (!cli.ReadRaw(cand + 0x40ULL, buf, sizeof(buf))) return;
+        for (uint32_t off = 0; off + 64U <= sizeof(buf); off += 4U) {
+            std::memcpy(&m, buf + off, sizeof(Mat4));
+            for (int rmi = 0; rmi < 2; ++rmi) {
+                if (IsValidPerspectiveVp(m, rmi == 1, self_pos, sw, sh)) {
+                    const int sc = (rmi == 0 ? 150 : 100) + bonus;
+                    if (sc > best_score) {
+                        best_score = sc; best_cam = cand; best_off = 0x40U + off;
+                        best_rm = (rmi == 1); best_mat = m; best_name = gname;
+                    }
+                    return;
+                }
+            }
+        }
+    };
+
+    auto scan_segs = [&](const std::vector<std::pair<uint64_t, uint64_t>>& segs, size_t max_b) {
+        uint64_t page[512]; size_t done = 0;
+        for (const auto& sg : segs) {
+            for (uint64_t cur = sg.first; cur < sg.second && done < max_b; cur += 4096ULL) {
+                const uint32_t nb = static_cast<uint32_t>(std::min<uint64_t>(4096ULL, sg.second - cur));
+                done += nb;
+                if (!cli.ReadRaw(cur, page, nb)) continue;
+                for (uint32_t k = 0; k < nb / 8U; ++k) {
+                    if (byte_mem::Client::UntagUserPtr(page[k]) == g_ncam.cam_vt) {
+                        eval_cam(cur + static_cast<uint64_t>(k) * 8ULL);
+                    }
+                }
+            }
+        }
+    };
+
+    scan_segs(prio, 16U * 1024U * 1024U);
+    if (!IsValidPtr(best_cam)) scan_segs(other, 24U * 1024U * 1024U);
+
+    if (IsValidPtr(best_cam)) {
+        g_ncam.native_cam = best_cam; g_ncam.mat_off = best_off;
+        g_ncam.row_major = best_rm; g_ncam.go_name = best_name;
+        out_cam.valid = true; out_cam.native_cam = best_cam;
+        out_cam.mat_off = best_off; out_cam.row_major = best_rm; out_cam.vp = best_mat;
+        return true;
+    }
+    return false;
 }
 
 static bool ProbeNativeCameraForMatrix(const byte_mem::Client& cli, uint64_t native_cam,
@@ -1445,7 +1656,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.7) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.8) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1491,7 +1702,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.7 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.8 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -1859,8 +2070,22 @@ static void ReaderThreadMain() {
                 ws.cam_diag = cb;
             } else {
                 bool sbc_ok = false;
+                {
+                    const float sw_n = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
+                    const float sh_n = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
+                    if (ScanScudoForNativeBattleCam(cli, tc, unity_maps.base, ws.has_self, ws.self_pos, sw_n, sh_n, cam_state)) {
+                        ws.cam = cam_state;
+                        g_eng.live_native_cam.store(cam_state.native_cam, std::memory_order_release);
+                        char ncb[64];
+                        std::snprintf(ncb, sizeof(ncb), "NAT %s +0x%X(%s)",
+                                      g_ncam.go_name.empty() ? "3DCAM" : g_ncam.go_name.c_str(),
+                                      cam_state.mat_off, cam_state.row_major ? "RM" : "CM");
+                        ws.cam_diag = ncb;
+                        sbc_ok = true;
+                    }
+                }
                 uint64_t sbc_sf = 0;
-                if (IsValidPtr(tc.cls_sbc) && ws.has_self &&
+                if (!sbc_ok && IsValidPtr(tc.cls_sbc) && ws.has_self &&
                     cli.Read<uint64_t>(tc.cls_sbc + tc.static_off, sbc_sf) && IsValidPtr(sbc_sf)) {
                     sbc_sf = byte_mem::Client::UntagUserPtr(sbc_sf);
                     byte_mem::Vec3 coff{}; float cq[4] = {}; int32_t cfov = 30;
@@ -1888,9 +2113,10 @@ static void ReaderThreadMain() {
                             m.m[4]=up.x*fy; m.m[5]=up.y*fy; m.m[6]=up.z*fy;  m.m[7]=-dot(cp,up)*fy;
                             m.m[8]=fw.x;    m.m[9]=fw.y;    m.m[10]=fw.z;    m.m[11]=-dot(cp,fw);
                             m.m[12]=fw.x;   m.m[13]=fw.y;   m.m[14]=fw.z;    m.m[15]=-dot(cp,fw);
-                            cam_state.vp = m; cam_state.row_major = true; cam_state.native_cam = 0ULL;
-                            cam_state.mat_off = 0x10U; cam_state.valid = true;
-                            ws.cam = cam_state; ws.cam_diag = "SBC STATIC"; sbc_ok = true;
+                            CameraState fb{}; fb.vp = m; fb.row_major = true; fb.native_cam = 0ULL;
+                            fb.mat_off = 0x10U; fb.valid = true;
+                            cam_state.valid = false;
+                            ws.cam = fb; ws.cam_diag = "SBC FALLBACK"; sbc_ok = true;
                         }
                     }
                 }
@@ -2750,7 +2976,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.7";
+        const char* brand = "STUDIO · MLBB 1.8";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {
