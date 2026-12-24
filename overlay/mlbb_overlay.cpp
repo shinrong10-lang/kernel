@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.8 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.9 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -108,9 +108,9 @@ struct OverlayConfig {
     bool  radar_show_names   = false;
     bool  radar_show_minions = false;
     bool  radar_flip_axis    = false;
-    int   radar_pos_x        = 34;
-    int   radar_pos_y        = 6;
-    int   radar_box_size     = 348;
+    int   radar_pos_x        = 93;
+    int   radar_pos_y        = 0;
+    int   radar_box_size     = 381;
     int   radar_icon_size    = 22;
     float radar_map_zoom     = 1.00f;
 
@@ -1656,7 +1656,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.8) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.9) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1702,7 +1702,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.8 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.9 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -1974,6 +1974,15 @@ static void ReaderThreadMain() {
                     if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(self_logic) + mlbb::LogicPlayer::kHuntDamageCache, hcache) &&
                         hcache >= 400U && hcache <= 10000U) {
                         ws.hunt_cache_dmg = static_cast<int>(hcache);
+                        retri_dmg = ws.hunt_cache_dmg + cfg.retri_dmg_adjust;
+                    }
+                }
+                if (retri_dmg == 0) {
+                    uint32_t frame_ms = 0;
+                    if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(lbm) + 0x13CULL, frame_ms) && frame_ms <= 7200000U) {
+                        const uint32_t safe_ms = (frame_ms > 500U) ? (frame_ms - 500U) : 0U;
+                        const uint32_t mins = std::min<uint32_t>(safe_ms / 60000U, 15U);
+                        ws.hunt_cache_dmg = static_cast<int>(1000U + mins * 200U);
                         retri_dmg = ws.hunt_cache_dmg + cfg.retri_dmg_adjust;
                     }
                 }
@@ -2976,7 +2985,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.8";
+        const char* brand = "STUDIO · MLBB 1.9";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {
