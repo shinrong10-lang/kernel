@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.9 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.0 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -98,6 +98,9 @@ struct OverlayConfig {
     bool  esp_snap_from_self = true;
     bool  esp_offscreen      = true;
     bool  esp_360_ring       = false;
+    bool  esp_cooldowns      = true;  // Enemy S1/S2/ULT/Spell live cooldown pills
+    bool  esp_aim_predict    = true;  // 3D skillshot velocity lead reticle
+    float aim_proj_speed     = 16.0f; // Skillshot projectile speed (m/s)
     bool  esp_jungle_callout = true;
     bool  esp_boss_only      = false;
 
@@ -118,6 +121,8 @@ struct OverlayConfig {
     bool  retri_enabled      = false;
     bool  retri_uinput_tap   = true;  // ON = external /dev/uinput auto-tap, OFF = Visual-Only RETRI!
     bool  retri_boss_only    = false; // Lord / Turtle / Orange / Purple buffs only
+    bool  retri_enemy_only   = false; // Only Auto-Retri when an enemy hero is contesting
+    float retri_enemy_radius = 14.0f; // Enemy contest radius around objective (m)
     bool  retri_humanize     = false; // 20-55ms natural jitter
     bool  retri_show_banner  = true;  // Big top-center RETRI NOW! alert banner
     bool  retri_calib_drag   = false; // Draggable green target ring over MLBB Retri button
@@ -135,7 +140,7 @@ struct OverlayConfig {
                esp_enabled == o.esp_enabled && esp_enemy_callout == o.esp_enemy_callout &&
                esp_enemy_hp == o.esp_enemy_hp && esp_enemy_dist == o.esp_enemy_dist &&
                esp_snaplines == o.esp_snaplines && esp_snap_from_self == o.esp_snap_from_self &&
-               esp_offscreen == o.esp_offscreen && esp_360_ring == o.esp_360_ring &&
+               esp_offscreen == o.esp_offscreen && esp_360_ring == o.esp_360_ring && esp_cooldowns == o.esp_cooldowns && esp_aim_predict == o.esp_aim_predict && aim_proj_speed == o.aim_proj_speed &&
                esp_jungle_callout == o.esp_jungle_callout && esp_boss_only == o.esp_boss_only &&
                radar_enabled == o.radar_enabled && radar_align_box == o.radar_align_box &&
                radar_self_dot == o.radar_self_dot && radar_show_names == o.radar_show_names &&
@@ -143,7 +148,7 @@ struct OverlayConfig {
                radar_pos_x == o.radar_pos_x && radar_pos_y == o.radar_pos_y &&
                radar_box_size == o.radar_box_size && radar_icon_size == o.radar_icon_size &&
                radar_map_zoom == o.radar_map_zoom && retri_enabled == o.retri_enabled &&
-               retri_uinput_tap == o.retri_uinput_tap && retri_boss_only == o.retri_boss_only &&
+               retri_uinput_tap == o.retri_uinput_tap && retri_boss_only == o.retri_boss_only && retri_enemy_only == o.retri_enemy_only && retri_enemy_radius == o.retri_enemy_radius &&
                retri_humanize == o.retri_humanize && retri_show_banner == o.retri_show_banner &&
                retri_calib_drag == o.retri_calib_drag && retri_btn_x_norm == o.retri_btn_x_norm &&
                retri_btn_y_norm == o.retri_btn_y_norm && retri_max_range == o.retri_max_range &&
@@ -173,6 +178,13 @@ struct EnemySnap {
     byte_mem::Vec3 world_pos{};
     float       radar_u      = 0.5f;
     float       radar_v      = 0.5f;
+    float       cd_s1        = 0.0f;
+    float       cd_s2        = 0.0f;
+    float       cd_ult       = 0.0f;
+    float       cd_spell     = 0.0f;
+    bool        has_cd       = false;
+    byte_mem::Vec3 pred_pos{};
+    bool        has_pred     = false;
 };
 
 struct JungleSnap {
@@ -396,6 +408,9 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "esp_snap_from_self=%d\n", c.esp_snap_from_self ? 1 : 0);
     std::fprintf(f, "esp_offscreen=%d\n", c.esp_offscreen ? 1 : 0);
     std::fprintf(f, "esp_360_ring=%d\n", c.esp_360_ring ? 1 : 0);
+    std::fprintf(f, "esp_cooldowns=%d\n", c.esp_cooldowns ? 1 : 0);
+    std::fprintf(f, "esp_aim_predict=%d\n", c.esp_aim_predict ? 1 : 0);
+    std::fprintf(f, "aim_proj_speed=%.2f\n", c.aim_proj_speed);
     std::fprintf(f, "esp_jungle_callout=%d\n", c.esp_jungle_callout ? 1 : 0);
     std::fprintf(f, "esp_boss_only=%d\n", c.esp_boss_only ? 1 : 0);
     std::fprintf(f, "radar_enabled=%d\n", c.radar_enabled ? 1 : 0);
@@ -412,6 +427,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "retri_enabled=%d\n", c.retri_enabled ? 1 : 0);
     std::fprintf(f, "retri_uinput_tap=%d\n", c.retri_uinput_tap ? 1 : 0);
     std::fprintf(f, "retri_boss_only=%d\n", c.retri_boss_only ? 1 : 0);
+    std::fprintf(f, "retri_enemy_only=%d\n", c.retri_enemy_only ? 1 : 0);
+    std::fprintf(f, "retri_enemy_radius=%.2f\n", c.retri_enemy_radius);
     std::fprintf(f, "retri_humanize=%d\n", c.retri_humanize ? 1 : 0);
     std::fprintf(f, "retri_show_banner=%d\n", c.retri_show_banner ? 1 : 0);
     std::fprintf(f, "retri_btn_x_norm=%.4f\n", c.retri_btn_x_norm);
@@ -456,6 +473,9 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "esp_snap_from_self") c.esp_snap_from_self = (iv != 0);
         else if (k == "esp_offscreen") c.esp_offscreen = (iv != 0);
         else if (k == "esp_360_ring") c.esp_360_ring = (iv != 0);
+        else if (k == "esp_cooldowns") c.esp_cooldowns = (iv != 0);
+        else if (k == "esp_aim_predict") c.esp_aim_predict = (iv != 0);
+        else if (k == "aim_proj_speed") c.aim_proj_speed = std::clamp(fv, 6.0f, 35.0f);
         else if (k == "esp_jungle_callout") c.esp_jungle_callout = (iv != 0);
         else if (k == "esp_boss_only") c.esp_boss_only = (iv != 0);
         else if (k == "radar_enabled") c.radar_enabled = (iv != 0);
@@ -472,6 +492,8 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "retri_enabled") c.retri_enabled = (iv != 0);
         else if (k == "retri_uinput_tap") c.retri_uinput_tap = (iv != 0);
         else if (k == "retri_boss_only") c.retri_boss_only = (iv != 0);
+        else if (k == "retri_enemy_only") c.retri_enemy_only = (iv != 0);
+        else if (k == "retri_enemy_radius") c.retri_enemy_radius = std::clamp(fv, 4.0f, 30.0f);
         else if (k == "retri_humanize") c.retri_humanize = (iv != 0);
         else if (k == "retri_show_banner") c.retri_show_banner = (iv != 0);
         else if (k == "retri_btn_x_norm") c.retri_btn_x_norm = std::clamp(fv, 0.05f, 0.98f);
@@ -1368,6 +1390,99 @@ static void ResolveUiCameraVtable(const byte_mem::Client& cli, uint64_t static_o
     }
 }
 
+struct HeroCooldowns {
+    float s1_sec = 0.0f, s2_sec = 0.0f, ult_sec = 0.0f, spell_sec = 0.0f;
+    bool  valid  = false;
+};
+
+static HeroCooldowns ReadHeroCooldowns(const byte_mem::Client& cli, uint64_t hero_ptr,
+                                       int32_t summon_spell_id, uint32_t frame_ms) {
+    HeroCooldowns out{};
+    if (!IsValidPtr(hero_ptr) || frame_ms == 0U) return out;
+    uint64_t cd_comp = 0, dic = 0, ents = 0;
+    int32_t cnt = 0;
+    if (!cli.Read<uint64_t>(hero_ptr + 0x108ULL, cd_comp) || !IsValidPtr(cd_comp)) return out;
+    cd_comp = byte_mem::Client::UntagUserPtr(cd_comp);
+    if (!cli.Read<uint64_t>(cd_comp + 0x18ULL, dic) || !IsValidPtr(dic)) return out;
+    dic = byte_mem::Client::UntagUserPtr(dic);
+    if (!cli.Read<uint64_t>(dic + 0x18ULL, ents) || !IsValidPtr(ents)) return out;
+    if (!cli.Read<int32_t>(dic + 0x20ULL, cnt) || cnt <= 0) return out;
+    ents = byte_mem::Client::UntagUserPtr(ents);
+    const int n = std::min<int>(cnt, 24);
+    struct DictEnt24 { int32_t hc; int32_t next; int32_t key; int32_t pad; uint64_t val; };
+    DictEnt24 raw_ents[24];
+    if (!cli.ReadRaw(ents + 0x20ULL, raw_ents, static_cast<uint32_t>(n * 24))) return out;
+    out.valid = true;
+    for (int i = 0; i < n; ++i) {
+        if (raw_ents[i].hc < 0 || !IsValidPtr(raw_ents[i].val)) continue;
+        const int32_t key = raw_ents[i].key;
+        const bool is_spell = (summon_spell_id > 0 && key == summon_spell_id);
+        const int32_t rem100 = (key >= 100 && key < 20000) ? (key % 100) : -1;
+        const bool is_skill = (rem100 == 10 || rem100 == 20 || rem100 == 30);
+        if (!is_spell && !is_skill) continue;
+        uint32_t cf[4] = {};
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(raw_ents[i].val) + 0x10ULL, cf, sizeof(cf))) continue;
+        float rem_s = 0.0f;
+        if (cf[1] > 0U && cf[1] <= 300000U && cf[3] > 0U && frame_ms >= cf[3]) {
+            const uint64_t end_ms = static_cast<uint64_t>(cf[3]) + static_cast<uint64_t>(cf[1]);
+            if (end_ms > static_cast<uint64_t>(frame_ms)) rem_s = static_cast<float>(end_ms - static_cast<uint64_t>(frame_ms)) * 0.001f;
+        }
+        if (is_spell)          out.spell_sec = std::max(out.spell_sec, rem_s);
+        else if (rem100 == 10) out.s1_sec    = std::max(out.s1_sec, rem_s);
+        else if (rem100 == 20) out.s2_sec    = std::max(out.s2_sec, rem_s);
+        else if (rem100 == 30) out.ult_sec   = std::max(out.ult_sec, rem_s);
+    }
+    return out;
+}
+
+struct EnemyVelTrack { byte_mem::Vec3 last_pos{}; float vx = 0.0f; float vz = 0.0f; int64_t last_ms = 0; };
+static std::unordered_map<uint64_t, EnemyVelTrack> g_vel_tracks;
+
+static bool ComputeSkillLead(uint64_t hero_ptr, const byte_mem::Vec3& pos,
+                             const byte_mem::Vec3& self_pos, int64_t now_ms,
+                             float proj_speed, byte_mem::Vec3& out_pred) {
+    auto& tr = g_vel_tracks[hero_ptr];
+    if (tr.last_ms <= 0 || now_ms <= tr.last_ms) {
+        tr.last_pos = pos; tr.vx = 0.0f; tr.vz = 0.0f; tr.last_ms = now_ms;
+        return false;
+    }
+    const float dt = static_cast<float>(now_ms - tr.last_ms) * 0.001f;
+    if (dt > 0.6f) {
+        tr.vx = 0.0f; tr.vz = 0.0f; tr.last_pos = pos; tr.last_ms = now_ms;
+        return false;
+    }
+    if (dt >= 0.012f) {
+        const float ivx = (pos.x - tr.last_pos.x) / dt;
+        const float ivz = (pos.z - tr.last_pos.z) / dt;
+        if (std::hypot(ivx, ivz) > 18.0f) { tr.vx = 0.0f; tr.vz = 0.0f; }
+        else { tr.vx = tr.vx * 0.60f + ivx * 0.40f; tr.vz = tr.vz * 0.60f + ivz * 0.40f; }
+        tr.last_pos = pos; tr.last_ms = now_ms;
+    }
+    const float dist = DistXZ(self_pos, pos);
+    if (std::hypot(tr.vx, tr.vz) < 0.55f || dist < 1.2f || dist > 26.0f) return false;
+    const float sp = std::clamp(proj_speed, 6.0f, 35.0f);
+    const float rx = pos.x - self_pos.x, rz = pos.z - self_pos.z;
+    const float a = tr.vx*tr.vx + tr.vz*tr.vz - sp*sp;
+    const float b = 2.0f * (rx*tr.vx + rz*tr.vz);
+    const float c = rx*rx + rz*rz;
+    float t = dist / sp;
+    if (std::fabs(a) > 1e-4f) {
+        const float disc = b*b - 4.0f*a*c;
+        if (disc >= 0.0f) {
+            const float sq = std::sqrt(disc);
+            const float t1 = (-b - sq) / (2.0f * a), t2 = (-b + sq) / (2.0f * a);
+            if (t1 > 0.02f && t2 > 0.02f) t = std::min(t1, t2);
+            else if (t1 > 0.02f) t = t1;
+            else if (t2 > 0.02f) t = t2;
+        }
+    } else if (std::fabs(b) > 1e-4f && (-c / b) > 0.02f) {
+        t = -c / b;
+    }
+    t = std::clamp(t + 0.06f, 0.05f, 1.15f);
+    out_pred = byte_mem::Vec3{ pos.x + tr.vx * t, pos.y, pos.z + tr.vz * t };
+    return true;
+}
+
 static bool ScanScudoForNativeBattleCam(const byte_mem::Client& cli, const MlbbTypeCache& tc,
                                         uint64_t unity_base, bool has_self, const byte_mem::Vec3& self_pos,
                                         float sw, float sh, CameraState& out_cam) {
@@ -1381,9 +1496,12 @@ static bool ScanScudoForNativeBattleCam(const byte_mem::Client& cli, const MlbbT
             byte_mem::Client::UntagUserPtr(vt) == g_ncam.cam_vt &&
             cli.Read(g_ncam.native_cam + g_ncam.mat_off, m) &&
             IsLiveNativeCamMat(m, g_ncam.row_major)) {
-            out_cam.valid = true; out_cam.native_cam = g_ncam.native_cam;
-            out_cam.mat_off = g_ncam.mat_off; out_cam.row_major = g_ncam.row_major; out_cam.vp = m;
-            return true;
+            float csx = 0.0f, csy = 0.0f, cw = 0.0f;
+            if (!has_self || (ProjectMat4(m, g_ncam.row_major, self_pos, sw, sh, csx, csy, cw) && cw > 3.0f && cw < 120.0f)) {
+                out_cam.valid = true; out_cam.native_cam = g_ncam.native_cam;
+                out_cam.mat_off = g_ncam.mat_off; out_cam.row_major = g_ncam.row_major; out_cam.vp = m;
+                return true;
+            }
         }
         g_ncam.native_cam = 0;
     }
@@ -1426,7 +1544,7 @@ static bool ScanScudoForNativeBattleCam(const byte_mem::Client& cli, const MlbbT
         if (gname.find("3DCamera") != std::string::npos) bonus = 1000;
         else if (gname.find("3D") != std::string::npos || gname.find("Battle") != std::string::npos) bonus = 250;
         if (gname.find("UI") != std::string::npos || gname.find("Outline") != std::string::npos ||
-            gname.find("BgCamera") != std::string::npos || gname.find("EnterCamera") != std::string::npos) bonus -= 300;
+            gname.find("BgCamera") != std::string::npos || gname.find("EnterCamera") != std::string::npos) return;
         Mat4 m{};
         if (cli.Read(cand + 0xDCULL, m) && IsValidPerspectiveVp(m, false, self_pos, sw, sh)) {
             if (500 + bonus > best_score) {
@@ -1656,7 +1774,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.9) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.0) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1702,7 +1820,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.9 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 2.0 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -1931,6 +2049,8 @@ static void ReaderThreadMain() {
         if (!IsValidPtr(bm)) {
             ws.status_diag = (tc.cls_bm == 0) ? "SCAN TYPEINFO" : "LOBBY / IDLE";
             cam_state.valid = false;
+            g_ncam.native_cam = 0; g_ncam.go_name.clear(); g_ncam.last_scan_ms = 0;
+            g_vel_tracks.clear();
             g_eng.live_native_cam.store(0ULL, std::memory_order_release);
             if (g_eng.dump_debug_req.exchange(false, std::memory_order_acq_rel)) {
                 DumpMlbbDiagnostics(cli, ws, tc, logic_maps, csharp_maps, unity_maps);
@@ -2136,8 +2256,15 @@ static void ReaderThreadMain() {
             ws.cam_diag = cam_state.valid ? "LOCKED" : "OFF";
         }
 
+        uint32_t live_frame_ms = 0;
+        if (IsValidPtr(lbm)) cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(lbm) + 0x13CULL, live_frame_ms);
+        const int64_t track_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start.time_since_epoch()).count();
+        const HeroCooldowns self_cds = (cfg.retri_enabled && IsValidPtr(local_player) && live_frame_ms > 0U)
+            ? ReadHeroCooldowns(cli, local_player, ws.self_spell_id, live_frame_ms) : HeroCooldowns{};
+        const bool self_retri_ready = (!self_cds.valid || self_cds.spell_sec <= 0.05f);
+
         // 5. Read Enemy Heroes
-        if (cfg.esp_enabled || cfg.radar_enabled || dump_req) {
+        if (cfg.esp_enabled || cfg.radar_enabled || (cfg.retri_enabled && cfg.retri_enemy_only) || dump_req) {
             uint64_t plist_ptr = 0;
             if (cli.Read<uint64_t>(bm + mlbb::BattleManager::kShowPlayers, plist_ptr)) {
                 ReadMonoPointerList(cli, plist_ptr, player_ptrs, 32);
@@ -2179,6 +2306,16 @@ static void ReaderThreadMain() {
                     }
                     if (k > 0) es.short_tag[k] = '\0';
 
+                    if (cfg.esp_enabled && cfg.esp_cooldowns && live_frame_ms > 0U) {
+                        int32_t espell = 0;
+                        cli.Read<int32_t>(hero + mlbb::ShowPlayer::kSummonSkillId, espell);
+                        const HeroCooldowns ecd = ReadHeroCooldowns(cli, hero, espell, live_frame_ms);
+                        es.cd_s1 = ecd.s1_sec; es.cd_s2 = ecd.s2_sec; es.cd_ult = ecd.ult_sec;
+                        es.cd_spell = ecd.spell_sec; es.has_cd = ecd.valid;
+                    }
+                    if (cfg.esp_enabled && cfg.esp_aim_predict && ws.has_self) {
+                        es.has_pred = ComputeSkillLead(hero, pos, ws.self_pos, track_now_ms, cfg.aim_proj_speed, es.pred_pos);
+                    }
                     ws.enemies.push_back(std::move(es));
                 }
             }
@@ -2264,7 +2401,17 @@ static void ReaderThreadMain() {
                         ws.jungles.push_back(std::move(js));
                     }
 
-                    if (cfg.retri_enabled && killable && (!cfg.retri_boss_only || is_major)) {
+                    bool enemy_contest = true;
+                    if (cfg.retri_enemy_only) {
+                        enemy_contest = false;
+                        for (const auto& en : ws.enemies) {
+                            if (DistXZ(en.world_pos, mpos) <= cfg.retri_enemy_radius ||
+                                (ws.has_self && DistXZ(en.world_pos, ws.self_pos) <= cfg.retri_enemy_radius)) {
+                                enemy_contest = true; break;
+                            }
+                        }
+                    }
+                    if (cfg.retri_enabled && killable && self_retri_ready && enemy_contest && (!cfg.retri_boss_only || is_major)) {
                         const int prio = (wt == 4) ? 100 : (wt == 3) ? 90 : (wt == 1 || wt == 2) ? 70 : (wt == 5) ? 50 : 20;
                         if (prio > best_prio) {
                             best_prio = prio;
@@ -2590,6 +2737,45 @@ static void RenderMlbbEspAndRadar(const WorldSnapshot& ws, const OverlayConfig& 
         if (cfg.esp_snaplines) {
             dl->AddLine(snap_origin, ImVec2(sx, sy), WithAlphaU32(accent, 0.22f), 2.8f);
             dl->AddLine(snap_origin, ImVec2(sx, sy), accent, 1.2f);
+        }
+        if (cfg.esp_aim_predict && e.has_pred) {
+            float psx = 0.0f, psy = 0.0f, pw = 0.0f;
+            if (ProjectMat4(ws.cam.vp, ws.cam.row_major, e.pred_pos, sw, sh, psx, psy, pw) &&
+                psx >= -80.0f && psx <= sw + 80.0f && psy >= -80.0f && psy <= sh + 80.0f) {
+                const ImU32 lead_c = IM_COL32(56, 232, 255, 230);
+                dl->AddLine(ImVec2(sx, sy), ImVec2(psx, psy), IM_COL32(56, 232, 255, 140), 2.0f);
+                const float r = 11.0f * S;
+                dl->AddCircle(ImVec2(psx, psy), r, lead_c, 20, 2.0f);
+                dl->AddCircleFilled(ImVec2(psx, psy), 2.8f * S, IM_COL32(255, 255, 255, 240));
+                dl->AddLine(ImVec2(psx - r - 4.0f * S, psy), ImVec2(psx - r + 3.0f * S, psy), lead_c, 1.6f);
+                dl->AddLine(ImVec2(psx + r - 3.0f * S, psy), ImVec2(psx + r + 4.0f * S, psy), lead_c, 1.6f);
+                dl->AddLine(ImVec2(psx, psy - r - 4.0f * S), ImVec2(psx, psy - r + 3.0f * S), lead_c, 1.6f);
+                dl->AddLine(ImVec2(psx, psy + r - 3.0f * S), ImVec2(psx, psy + r + 4.0f * S), lead_c, 1.6f);
+            }
+        }
+        if (cfg.esp_cooldowns && e.has_cd) {
+            const char* tags[4] = { "S1", "S2", "U", "SP" };
+            const float secs[4] = { e.cd_s1, e.cd_s2, e.cd_ult, e.cd_spell };
+            const float fpx = 11.5f * S;
+            const float pw = 36.0f * S, ph = 16.0f * S, gap = 3.0f * S;
+            const float total_w = 4.0f * pw + 3.0f * gap;
+            float bx = sx - total_w * 0.5f;
+            const float by = sy + 18.0f * S;
+            for (int ci = 0; ci < 4; ++ci) {
+                const bool rdy = (secs[ci] <= 0.1f);
+                char cbuf[16];
+                if (rdy) std::snprintf(cbuf, sizeof(cbuf), "%s", tags[ci]);
+                else if (secs[ci] < 10.0f) std::snprintf(cbuf, sizeof(cbuf), "%.0fs", secs[ci]);
+                else std::snprintf(cbuf, sizeof(cbuf), "%ds", static_cast<int>(secs[ci] + 0.5f));
+                const ImU32 bg = rdy ? IM_COL32(18, 62, 42, 210) : IM_COL32(58, 22, 28, 215);
+                const ImU32 bd = rdy ? IM_COL32(62, 232, 144, 220) : IM_COL32(246, 98, 72, 220);
+                const ImU32 tx = rdy ? IM_COL32(126, 255, 184, 255) : IM_COL32(255, 198, 120, 255);
+                dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + pw, by + ph), bg, 4.0f * S);
+                dl->AddRect(ImVec2(bx, by), ImVec2(bx + pw, by + ph), bd, 4.0f * S, 0, 1.0f);
+                const ImVec2 ts = CalcFontSz(cbuf, fpx);
+                DrawUiText(dl, ImVec2(bx + (pw - ts.x) * 0.5f, by + (ph - ts.y) * 0.5f), fpx, tx, cbuf);
+                bx += pw + gap;
+            }
         }
         if (cfg.esp_enemy_callout) {
             char lbl[64], hpbuf[32] = "";
@@ -2985,7 +3171,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.9";
+        const char* brand = "STUDIO · MLBB 2.0";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {
@@ -3058,11 +3244,14 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##v_ed",  "Distance Tag", "Meters to enemy", &cfg.esp_enemy_dist, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##v_off", "Off-Screen Arrows", "Screen edge chevrons", &cfg.esp_offscreen, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##v_360", "360 Hero Ring", "Nearby indicator ring", &cfg.esp_360_ring, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_cd",  "Enemy Cooldowns", "Live S1/S2/ULT/Spell CD", &cfg.esp_cooldowns, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_aim", "Aim Predict Lead", "3D skillshot intercept", &cfg.esp_aim_predict, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
                 DrawSectionHeader("EXTERNAL AUTO RETRIBUTION", lw, S, cfg);
                 DrawToggleRow("##r_en",  "Enable Auto Retri", "Watches Lord/Turtle/Buffs", &cfg.retri_enabled, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_ui",  "External uinput Tap", "OFF = Visual-Only RETRI!", &cfg.retri_uinput_tap, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_bo",  "Boss & Buffs Only", "Lord/Turtle/Orange/Purple", &cfg.retri_boss_only, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_eo",  "Enemy Nearby Only", "Hold Retri if uncontested", &cfg.retri_enemy_only, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_hum", "Humanized Jitter", "20-55ms natural delay", &cfg.retri_humanize, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_ban", "Top RETRI! Banner", "Big green execute alert", &cfg.retri_show_banner, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_cal", "Drag Retri Crosshair", "Align ring on Retri icon", &cfg.retri_calib_drag, lw, S, cfg, g_eng.scroll_l);
