@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.3 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.4 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -1385,7 +1385,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.3) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.4) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1431,7 +1431,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.3 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.4 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -1492,9 +1492,9 @@ static void ReaderThreadMain() {
         const std::string fb = DC_STR("/dev/diag_ipc0");
         if (!cli.Open(fb)) {
             WorldSnapshot err_ws{};
-            err_ws.status_diag = "NO DRIVER (REBOOT)";
+            err_ws.status_diag = "DRIVER NOT LOADED";
             { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(err_ws); }
-            SetToast("Driver sealed/missing — reboot phone", 5000);
+            SetToast("Driver not loaded — re-run mlbb_helper.sh", 5000);
             return;
         }
     }
@@ -2654,7 +2654,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.3";
+        const char* brand = "STUDIO · MLBB 1.4";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {

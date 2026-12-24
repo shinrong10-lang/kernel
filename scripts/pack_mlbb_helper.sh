@@ -1,218 +1,304 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packs libdc_mlbb.so + dc_host.dex into a single-file MLBB-only launcher (mlbb_helper.sh).
+# BYTE MLBB — Single-File Standalone Packer (Stage 1.4: .so + .dex + byte_mem.ko)
 # Usage:
-#   bash scripts/pack_mlbb_helper.sh <libdc_mlbb.so> <dc_host.dex> [out_helper.sh] [host/launch_args.txt]
+#   bash scripts/pack_mlbb_helper.sh <libdc_mlbb.so> <dc_host.dex> <byte_mem.ko> [out_mlbb_helper.sh]
 
-if [[ $# -lt 2 ]]; then
-    echo "Usage: $0 <libdc_mlbb.so> <dc_host.dex> [out_mlbb_helper.sh] [host/launch_args.txt]" >&2
+if [[ $# -lt 3 ]]; then
+    echo "Usage: $0 <libdc_mlbb.so> <dc_host.dex> <byte_mem.ko> [out_mlbb_helper.sh]" >&2
     exit 1
 fi
 
 SO_PATH="$1"
 DEX_PATH="$2"
-OUT_PATH="${3:-mlbb_helper.sh}"
-ARGS_FILE="${4:-host/launch_args.txt}"
+KO_PATH="$3"
+OUT_PATH="${4:-dist/mlbb_helper.sh}"
 
-[[ -f "$SO_PATH" ]] || { echo "ERROR: missing $SO_PATH" >&2; exit 1; }
-[[ -f "$DEX_PATH" ]] || { echo "ERROR: missing $DEX_PATH" >&2; exit 1; }
+for req in "$SO_PATH" "$DEX_PATH" "$KO_PATH"; do
+    [[ -s "$req" ]] || { echo "ERROR: missing or empty $req" >&2; exit 1; }
+done
 
-HOST_CLASS="DisplayCompositorHost"
-DEFAULT_ARGS="--lib __SO__ --dev __DEV__"
-if [[ -f "$ARGS_FILE" ]]; then
-    CFG_CLASS="$(grep -E '^HOST_CLASS=' "$ARGS_FILE" | head -n1 | cut -d= -f2- || true)"
-    CFG_ARGS="$(grep -E '^HOST_ARGS=' "$ARGS_FILE" | head -n1 | cut -d= -f2- || true)"
-    [[ -n "$CFG_CLASS" ]] && HOST_CLASS="$CFG_CLASS"
-    [[ -n "$CFG_ARGS" ]] && DEFAULT_ARGS="$CFG_ARGS"
-fi
+STAGE_PACK="$(mktemp -d)"
+TMP_TGZ="$(mktemp)"
+trap 'rm -rf "$STAGE_PACK" "$TMP_TGZ"' EXIT
 
-SO_B64="$(base64 < "$SO_PATH" | tr -d '\n')"
-DEX_B64="$(base64 < "$DEX_PATH" | tr -d '\n')"
+cp -f "$SO_PATH"  "$STAGE_PACK/.sys_mlbb.so"
+cp -f "$DEX_PATH" "$STAGE_PACK/.sys_mlbb.dex"
+cp -f "$KO_PATH"  "$STAGE_PACK/byte_mem.ko"
+
+(cd "$STAGE_PACK" && tar --owner=0 --group=0 --numeric-owner -czf "$TMP_TGZ" .)
 
 mkdir -p "$(dirname "$OUT_PATH")"
-cat > "$OUT_PATH" <<EOF
+
+cat > "$OUT_PATH" <<'__MLBB_RUNNER_EOF__'
 #!/system/bin/sh
 # ==============================================================================
-# BYTE MLBB — Single-File External Kernel Launcher (Stage 1.1)
-# Standalone Mobile Legends: Bang Bang launcher (ESP + Minimap + Auto-Retri)
-# Zero game hooks · Zero MLBB memory writes · Strict 700/600 runtime permissions
+# BYTE MLBB — Standalone Single-File External Kernel Launcher (Stage 1.4)
+# Self-extracting: bundles byte_mem.ko (GKI 6.1 v4.2) + .sys_mlbb.so + .sys_mlbb.dex
+# Zero game hooks · Zero MLBB memory writes · Auto-wipes staged files after load
+#
+# Usage:
+#   sh mlbb_helper.sh      -> Interactive menu
+#   sh mlbb_helper.sh 1    -> Load driver (if needed) & launch MLBB overlay
+#   sh mlbb_helper.sh 2    -> View / clean /data/local/tmp/.dc_m_diag.txt
+#   sh mlbb_helper.sh 3    -> Stop running overlay & clean temp files
 # ==============================================================================
 set -u
 
-RT_DIR="/data/local/tmp/.mlbb_rt"
-SO_OUT="\$RT_DIR/libdc_mlbb.so"
-DEX_OUT="\$RT_DIR/dc_host.dex"
-PID_FILE="\$RT_DIR/host.pid"
-DIAG_FILE="/data/local/tmp/.dc_m_diag.txt"
-PREFS_FILE="/data/local/tmp/.dc_m_prefs.dat"
-HOST_CLASS="${HOST_CLASS}"
-HOST_ARGS_TPL='${DEFAULT_ARGS}'
+TMP_ROOT="/data/local/tmp"
+SCRIPT_PATH="$0"
+STAGE_DIR=""
+PID_FILE="${TMP_ROOT}/.mlbb_host.pid"
+BOOT_STAMP="${TMP_ROOT}/.dc_b"
+DIAG_FILE="${TMP_ROOT}/.dc_m_diag.txt"
+PREFS_FILE="${TMP_ROOT}/.dc_m_prefs.dat"
+HOST_CLASS="DisplayCompositorHost"
+
+if [ ! -f "$SCRIPT_PATH" ] && [ -f "./$SCRIPT_PATH" ]; then
+    SCRIPT_PATH="./$SCRIPT_PATH"
+fi
+
+cleanup_stage() {
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR" 2>/dev/null || true
+    fi
+}
+trap cleanup_stage EXIT INT TERM
 
 require_root() {
-    if [ "\$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
-        echo "[!] Root required. Run with: su -c \"sh \$0\""
+    if [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
+        echo "[!] Root required. Run with: su -c \"sh $SCRIPT_PATH\""
         exit 1
     fi
 }
 
-detect_driver() {
-    if [ -c "/dev/diag_ipc0" ]; then
-        DRV_STATUS="READY (/dev/diag_ipc0)"
-        DRV_ARG="/dev/diag_ipc0"
-    elif [ -n "\${MLBB_DEV_ARG:-}" ]; then
-        DRV_STATUS="READY (override: \$MLBB_DEV_ARG)"
-        DRV_ARG="\$MLBB_DEV_ARG"
-    else
-        # Deviceless kernel hook (no /dev node exposed until opened by host)
-        DRV_STATUS="READY (deviceless)"
-        DRV_ARG="deviceless"
+extract_payload() {
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        return 0
+    fi
+    if [ ! -f "$SCRIPT_PATH" ]; then
+        echo "[!] Cannot locate script ($SCRIPT_PATH) to unpack embedded payload."
+        exit 1
+    fi
+    umask 077
+    RAND_TAG="$$_$(date +%s 2>/dev/null || echo 0)"
+    STAGE_DIR="${TMP_ROOT}/.mlbb_rt_${RAND_TAG}"
+    mkdir -p "$STAGE_DIR"
+    chmod 700 "$STAGE_DIR" 2>/dev/null || true
+
+    if ! sed '1,/^__MLBB_PAYLOAD__$/d' "$SCRIPT_PATH" | base64 -d | gzip -dc | tar -xof - -C "$STAGE_DIR"; then
+        echo "[!] Failed to unpack embedded payload (corrupted file or missing base64/gzip/tar)."
+        cleanup_stage
+        exit 1
+    fi
+    return 0
+}
+
+apply_sepolicy() {
+    if command -v ksud >/dev/null 2>&1; then
+        ksud sepolicy patch "allow su device chr_file { open read write ioctl getattr }" >/dev/null 2>&1 || true
+        ksud sepolicy patch "allow su uhid_device chr_file { open read write ioctl getattr }" >/dev/null 2>&1 || true
+        ksud sepolicy patch "allow su input_device chr_file { open read write ioctl getattr }" >/dev/null 2>&1 || true
+    elif command -v magiskpolicy >/dev/null 2>&1; then
+        magiskpolicy --live "allow magisk device chr_file { open read write ioctl getattr }" \
+                            "allow magisk input_device chr_file { open read write ioctl getattr }" >/dev/null 2>&1 || true
     fi
 }
 
-detect_selinux() {
+ensure_driver() {
+    BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo 0)"
+    if [ -f "$BOOT_STAMP" ] && [ "$(cat "$BOOT_STAMP" 2>/dev/null)" = "$BOOT_ID" ]; then
+        setenforce 1 >/dev/null 2>&1 || true
+        return 0
+    fi
+
+    if [ ! -f "${STAGE_DIR}/byte_mem.ko" ]; then
+        echo "[!] byte_mem.ko missing from embedded bundle."
+        exit 1
+    fi
+
+    echo "[*] Loading bundled kernel driver (v4.2 deviceless)..."
+    INS_ERR="$(insmod "${STAGE_DIR}/byte_mem.ko" 2>&1)"
+    INS_RC=$?
+
+    if [ "$INS_RC" -eq 0 ] || printf '%s' "$INS_ERR" | grep -qiE "exists|busy"; then
+        rm -f "${STAGE_DIR}/byte_mem.ko" 2>/dev/null || true
+        dmesg -c >/dev/null 2>&1 || true
+        printf '%s' "$BOOT_ID" > "$BOOT_STAMP" 2>/dev/null || true
+        chmod 600 "$BOOT_STAMP" 2>/dev/null || true
+        return 0
+    fi
+
+    WAS_ENF="$(getenforce 2>/dev/null || echo Enforcing)"
+    if [ "$WAS_ENF" = "Enforcing" ]; then
+        setenforce 0 2>/dev/null || true
+        echo "[*] Retrying insmod under permissive..."
+        INS_ERR="$(insmod "${STAGE_DIR}/byte_mem.ko" 2>&1)"
+        INS_RC=$?
+        setenforce 1 >/dev/null 2>&1 || true
+    fi
+
+    rm -f "${STAGE_DIR}/byte_mem.ko" 2>/dev/null || true
+    dmesg -c >/dev/null 2>&1 || true
+
+    if [ "$INS_RC" -eq 0 ] || printf '%s' "$INS_ERR" | grep -qiE "exists|busy"; then
+        printf '%s' "$BOOT_ID" > "$BOOT_STAMP" 2>/dev/null || true
+        chmod 600 "$BOOT_STAMP" 2>/dev/null || true
+        return 0
+    fi
+
+    echo "[!] insmod failed (rc=${INS_RC}):${INS_ERR}"
+    echo "    Kernel: $(uname -r 2>/dev/null || echo unknown)"
+    exit 1
+}
+
+detect_status() {
+    BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo 0)"
+    if [ -f "$BOOT_STAMP" ] && [ "$(cat "$BOOT_STAMP" 2>/dev/null)" = "$BOOT_ID" ]; then
+        DRV_STATUS="LOADED (deviceless, this boot)"
+    else
+        DRV_STATUS="BUNDLED (auto-loads on [1])"
+    fi
     if command -v getenforce >/dev/null 2>&1; then
-        SE_STATUS="\$(getenforce 2>/dev/null || echo Unknown)"
+        SE_STATUS="$(getenforce 2>/dev/null || echo Unknown)"
     else
         SE_STATUS="Unknown"
     fi
 }
 
-unpack_payload() {
-    umask 077
-    mkdir -p "\$RT_DIR"
-    chmod 700 "\$RT_DIR"
-
-    cat <<'__MLBB_SO_B64__' | base64 -d > "\$SO_OUT"
-${SO_B64}
-__MLBB_SO_B64__
-
-    cat <<'__MLBB_DEX_B64__' | base64 -d > "\$DEX_OUT"
-${DEX_B64}
-__MLBB_DEX_B64__
-
-    chmod 700 "\$SO_OUT"
-    chmod 600 "\$DEX_OUT"
-}
-
-is_host_running() {
-    if [ -f "\$PID_FILE" ]; then
-        P="\$(cat "\$PID_FILE" 2>/dev/null || true)"
-        if [ -n "\$P" ] && kill -0 "\$P" 2>/dev/null; then
-            return 0
-        fi
-    fi
-    return 1
-}
-
 stop_and_clean() {
-    if [ -f "\$PID_FILE" ]; then
-        P="\$(cat "\$PID_FILE" 2>/dev/null || true)"
-        if [ -n "\$P" ] && kill -0 "\$P" 2>/dev/null; then
-            kill "\$P" 2>/dev/null || true
+    if [ -f "$PID_FILE" ]; then
+        P="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
+            kill "$P" 2>/dev/null || true
             sleep 1
-            kill -9 "\$P" 2>/dev/null || true
+            kill -9 "$P" 2>/dev/null || true
         fi
+        rm -f "$PID_FILE" 2>/dev/null || true
     fi
-    for pdir in /proc/[0-9]*; do
-        [ -r "\$pdir/cmdline" ] || continue
-        cmd="\$(tr '\0' ' ' < "\$pdir/cmdline" 2>/dev/null || true)"
-        case "\$cmd" in
-            *"\$DEX_OUT"*|*"\$HOST_CLASS"*)
-                kill "\${pdir#/proc/}" 2>/dev/null || true
-                ;;
-        esac
-    done
-    rm -rf "\$RT_DIR" "\$DIAG_FILE"
-    echo "[+] Stopped overlay and wiped temp runtime + diag files."
-    echo "    (Saved toggles/alignment kept at \$PREFS_FILE — delete manually if desired.)"
+    pkill -f "$HOST_CLASS" 2>/dev/null || true
+    pkill -f "system_helper" 2>/dev/null || true
+    rm -rf "${TMP_ROOT}"/.mlbb_rt_* "${TMP_ROOT}/.mlbb_rt" "$DIAG_FILE" 2>/dev/null || true
+    dmesg -c >/dev/null 2>&1 || true
+    logcat -b all -c >/dev/null 2>&1 || true
+    setenforce 1 >/dev/null 2>&1 || true
+    echo "[+] Stopped overlay and wiped temp staging + diag files."
+    echo "    (Saved toggles/alignment kept at $PREFS_FILE)"
 }
 
 launch_mlbb() {
-    if is_host_running; then
-        echo "[!] MLBB overlay already running (PID \$(cat "\$PID_FILE")). Stop it first with [3]."
-        return 1
-    fi
-    unpack_payload
+    rm -rf "${TMP_ROOT}"/.mlbb_rt_* "${TMP_ROOT}/.mlbb_rt" 2>/dev/null || true
+    extract_payload
+    apply_sepolicy
+    ensure_driver
 
-    if [ -n "\${MLBB_HOST_ARGS:-}" ]; then
-        RESOLVED_ARGS="\$MLBB_HOST_ARGS"
-    else
-        RESOLVED_ARGS="\$(printf '%s' "\$HOST_ARGS_TPL" | sed -e "s|__SO__|\$SO_OUT|g" -e "s|__DEV__|\$DRV_ARG|g")"
+    SO_OUT="${STAGE_DIR}/.sys_mlbb.so"
+    DEX_OUT="${STAGE_DIR}/.sys_mlbb.dex"
+
+    if [ ! -f "$SO_OUT" ] || [ ! -f "$DEX_OUT" ]; then
+        echo "[!] Embedded .sys_mlbb.so or .sys_mlbb.dex missing."
+        exit 1
     fi
 
-    echo "[*] Launching \$HOST_CLASS (MLBB-only, perms locked to 700/600)..."
-    # shellcheck disable=SC2086
+    pkill -f "$HOST_CLASS" 2>/dev/null || true
+    pkill -f "system_helper" 2>/dev/null || true
+
+    chown 0:0 "$SO_OUT" "$DEX_OUT" 2>/dev/null || true
+    chmod 755 "$SO_OUT" 2>/dev/null || true
+    chmod 444 "$DEX_OUT" 2>/dev/null || true
+    chcon u:object_r:system_file:s0 "$SO_OUT" 2>/dev/null || true
+    chcon u:object_r:shell_data_file:s0 "$DEX_OUT" 2>/dev/null || true
+
     APP_PROC="app_process64"
     command -v app_process64 >/dev/null 2>&1 || APP_PROC="app_process"
-    CLASSPATH="\$DEX_OUT" LD_LIBRARY_PATH="\$RT_DIR:/system/lib64" \
-        nohup "\$APP_PROC" "\$RT_DIR" --nice-name=system_helper "\$HOST_CLASS" "" "\$SO_OUT" >/dev/null 2>&1 &
-    HPID=\$!
-    echo "\$HPID" > "\$PID_FILE"
-    chmod 600 "\$PID_FILE"
 
-    sleep 1
-    if kill -0 "\$HPID" 2>/dev/null; then
-        echo "[+] MLBB overlay running (PID \$HPID)."
-        echo "    Driver mode : \$DRV_STATUS"
-        echo "    Open MLBB Practice first -> Tap pill -> Auto Retri -> align crosshair."
-        echo "    Tip: force-close MT Manager / delete extracted mlbb_helper.sh before playing."
+    echo "[*] SELinux: $(getenforce 2>/dev/null || echo unknown)"
+    echo "[*] Launching MLBB Stage 1.4 Overlay (standalone, deviceless)..."
+
+    CLASSPATH="$DEX_OUT" "$APP_PROC" "$STAGE_DIR" --nice-name=system_helper "$HOST_CLASS" "" "$SO_OUT" >/dev/null 2>&1 &
+    HPID=$!
+    printf '%s' "$HPID" > "$PID_FILE"
+    chmod 600 "$PID_FILE" 2>/dev/null || true
+
+    _ticks=0
+    _mapped=0
+    while [ "$_ticks" -lt 30 ]; do
+        if ! kill -0 "$HPID" 2>/dev/null; then
+            break
+        fi
+        if grep -qF ".sys_mlbb.so" "/proc/${HPID}/maps" 2>/dev/null; then
+            _mapped=1
+            break
+        fi
+        _ticks=$((_ticks + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    [ "$_mapped" -eq 1 ] && (sleep 0.1 2>/dev/null || true)
+
+    if kill -0 "$HPID" 2>/dev/null; then
+        cleanup_stage
+        rm -rf "${TMP_ROOT}"/.mlbb_rt_* 2>/dev/null || true
+        dmesg -c >/dev/null 2>&1 || true
+        logcat -b all -c >/dev/null 2>&1 || true
+        setenforce 1 >/dev/null 2>&1 || true
+        echo "[+] MLBB overlay running in RAM (PID=${HPID}). Staged .ko/.so/.dex wiped."
+        echo "    Open MLBB Practice first -> Tap pill -> verify Home telemetry & Auto-Retri."
     else
-        echo "[!] Host exited early (PID \$HPID)."
-        echo "    Check DisplayCompositorHost.main() CLI flags in host/launch_args.txt"
-        echo "    or override via: MLBB_HOST_ARGS=\"...\" sh \$0 1"
-        rm -f "\$PID_FILE"
+        echo "[!] Host exited early. Re-running foreground to show stderr:"
+        CLASSPATH="$DEX_OUT" "$APP_PROC" "$STAGE_DIR" --nice-name=system_helper "$HOST_CLASS" "" "$SO_OUT"
+        rm -f "$PID_FILE" 2>/dev/null || true
         return 1
     fi
 }
 
 diag_menu() {
-    if [ -f "\$DIAG_FILE" ]; then
-        echo "---------- \$DIAG_FILE ----------"
-        cat "\$DIAG_FILE"
+    if [ -f "$DIAG_FILE" ]; then
+        echo "---------- $DIAG_FILE ----------"
+        cat "$DIAG_FILE"
         echo "---------------------------------"
         printf "Delete diag file now? [y/N]: "
-        read -r ans
-        case "\$ans" in
-            y|Y) rm -f "\$DIAG_FILE"; echo "[+] Deleted \$DIAG_FILE" ;;
-            *) echo "[*] Kept \$DIAG_FILE" ;;
+        read -r ans || true
+        case "${ans:-}" in
+            y|Y) rm -f "$DIAG_FILE"; echo "[+] Deleted $DIAG_FILE" ;;
+            *) echo "[*] Kept $DIAG_FILE" ;;
         esac
     else
-        echo "[*] No diag dump found at \$DIAG_FILE yet."
+        echo "[*] No diag dump found at $DIAG_FILE yet."
         echo "    Open overlay menu -> Settings -> Dump Practice Diag."
     fi
 }
 
 require_root
-detect_driver
-detect_selinux
+detect_status
 
-if [ "\$#" -ge 1 ]; then
-    case "\$1" in
-        1) launch_mlbb; exit \$? ;;
-        2) diag_menu; exit 0 ;;
-        3) stop_and_clean; exit 0 ;;
-        0) exit 0 ;;
-        *) echo "Usage: sh \$0 [1|2|3|0]"; exit 1 ;;
+if [ "$#" -ge 1 ]; then
+    case "$1" in
+        1|start|mlbb) launch_mlbb; exit $? ;;
+        2|diag)       diag_menu; exit 0 ;;
+        3|stop|clean) stop_and_clean; exit 0 ;;
+        0|q|exit)     exit 0 ;;
+        *) echo "Usage: sh $SCRIPT_PATH [1|2|3|0]"; exit 1 ;;
     esac
 fi
 
 while true; do
+    detect_status
     echo "================================================"
-    echo "  BYTE MLBB - Single-File Launcher (Stage 1.1)"
+    echo "  BYTE MLBB - Standalone Launcher (Stage 1.4)"
     echo "================================================"
-    echo "  Driver  : \$DRV_STATUS"
-    echo "  SELinux : \$SE_STATUS"
+    echo "  Driver  : $DRV_STATUS"
+    echo "  SELinux : $SE_STATUS"
     echo ""
     echo "  [1] Mobile Legends (Global) - Launch Overlay"
-    echo "      (ESP + 45-deg Minimap + External Auto-Retri)"
+    echo "      (Bundled GKI 6.1 Driver + ESP + Minimap + Auto-Retri)"
     echo "  [2] Mobile Legends (Global) - View / Clean Diag"
     echo "  [3] Stop Running Overlay & Clean Temp Files"
     echo "  [0] Exit"
     echo "------------------------------------------------"
     printf "Select option [0-3]: "
-    read -r opt
-    case "\$opt" in
+    read -r opt || exit 0
+    case "$opt" in
         1) launch_mlbb ;;
         2) diag_menu ;;
         3) stop_and_clean ;;
@@ -221,7 +307,13 @@ while true; do
     esac
     echo ""
 done
-EOF
 
+exit 0
+__MLBB_PAYLOAD__
+__MLBB_RUNNER_EOF__
+
+base64 "$TMP_TGZ" >> "$OUT_PATH"
 chmod 755 "$OUT_PATH"
-echo "[+] Packed single-file launcher: $OUT_PATH ($(wc -c < "$OUT_PATH") bytes)"
+
+awk '/^__MLBB_PAYLOAD__$/{exit} {print}' "$OUT_PATH" | sh -n
+echo "[+] Packed standalone launcher: $OUT_PATH ($(wc -c < "$OUT_PATH") bytes)"
