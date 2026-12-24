@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.4 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.5 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -1027,7 +1029,11 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
     if (!cli.BatchRead(batch)) return;
 
     for (size_t i = 0; i < cands.size(); ++i) {
-        if (batch[i].status != 0) continue;
+        if (batch[i].status != 0) {
+            struct iovec liv{ cands[i].buf, cands[i].sz };
+            struct iovec riv{ reinterpret_cast<void*>(static_cast<uintptr_t>(byte_mem::Client::UntagUserPtr(pairs[cands[i].idx].name_p))), cands[i].sz };
+            if (::syscall(__NR_process_vm_readv, cli.TargetPid(), &liv, 1UL, &riv, 1UL, 0UL) != static_cast<ssize_t>(cands[i].sz)) continue;
+        }
         tc.ptrs_checked++;
         cands[i].buf[cands[i].sz] = '\0';
         const char c0 = cands[i].buf[0];
@@ -1089,14 +1095,16 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
         if (!IsValidPtr(tbl) || count == 0U) return;
         uint64_t raw[512];
         uint64_t valid[512];
-        int bad_pages = 0;
-        for (uint32_t off = 0; off < count; off += 512U) {
-            const uint32_t n = std::min<uint32_t>(512U, count - off);
-            if (!cli.ReadRaw(tbl + static_cast<uint64_t>(start_idx + off) * 8ULL, raw, n * 8U)) {
-                if (++bad_pages >= 2) break;
-                continue;
-            }
-            bad_pages = 0;
+        const uint64_t begin_a = tbl + static_cast<uint64_t>(start_idx) * 8ULL;
+        const uint64_t end_a   = begin_a + static_cast<uint64_t>(count) * 8ULL;
+        for (uint64_t cur = begin_a; cur < end_a; ) {
+            const uint64_t pg_rem  = 0x1000ULL - (cur & 0xFFFULL);
+            const uint64_t chunk_b = std::min<uint64_t>(pg_rem, end_a - cur);
+            const uint32_t n       = static_cast<uint32_t>(chunk_b / 8ULL);
+            const uint64_t raddr   = cur;
+            cur += chunk_b;
+            if (n == 0U) continue;
+            if (!cli.ReadRaw(raddr, raw, n * 8U)) continue;
             size_t vc = 0;
             for (uint32_t k = 0; k < n; ++k) {
                 if (IsValidPtr(raw[k])) valid[vc++] = byte_mem::Client::UntagUserPtr(raw[k]);
@@ -1385,7 +1393,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.4) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.5) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1431,7 +1439,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.4 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.5 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -2654,7 +2662,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.4";
+        const char* brand = "STUDIO · MLBB 1.5";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {
