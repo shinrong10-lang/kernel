@@ -282,6 +282,9 @@ struct EngineState {
     // Shared fast camera refresh handle for RenderThread
     std::atomic<int32_t>  live_pid{0};
     std::atomic<uint64_t> live_native_cam{0};
+    uint64_t last_cam_session_sig = 0;
+    uint32_t cam_rescan_count = 0;
+    uint32_t fallback_reject_count = 0;
     std::atomic<uint64_t> live_mat_off{0};
     std::atomic<bool>     live_mat_row_major{false};
 
@@ -2202,6 +2205,17 @@ static void ReaderThreadMain() {
                 {
                     const float sw_n = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
                     const float sh_n = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
+                    const uint64_t session_sig =
+                        (static_cast<uint64_t>(static_cast<uint32_t>(cli.TargetPid())) << 32) ^
+                        (byte_mem::Client::UntagUserPtr(bm) * 1315423911ULL) ^
+                        (byte_mem::Client::UntagUserPtr(lbm) * 2654435761ULL) ^
+                        byte_mem::Client::UntagUserPtr(local_player);
+                    if (g_eng.last_cam_session_sig != session_sig) {
+                        g_eng.last_cam_session_sig = session_sig;
+                        g_ncam.Reset(cli.TargetPid());
+                        g_vel_tracks.clear();
+                        ++g_eng.cam_rescan_count;
+                    }
                     if (ScanScudoForNativeBattleCam(cli, tc, unity_maps.base, ws.has_self, ws.self_pos, sw_n, sh_n, cam_state)) {
                         ws.cam = cam_state;
                         g_eng.live_native_cam.store(cam_state.native_cam, std::memory_order_release);
@@ -2221,8 +2235,13 @@ static void ReaderThreadMain() {
                     if (cli.Read(sbc_sf + 0x10ULL, coff) && cli.ReadRaw(sbc_sf + 0x58ULL, cq, sizeof(cq))) {
                         cli.Read<int32_t>(sbc_sf + 0x8CULL, cfov);
                         const float qn = cq[0]*cq[0] + cq[1]*cq[1] + cq[2]*cq[2] + cq[3]*cq[3];
-                        if (std::isfinite(coff.x) && std::isfinite(coff.y) && std::isfinite(coff.z) &&
-                            std::isfinite(qn) && qn > 0.5f && qn < 1.5f) {
+                        const bool sbc_ok_vals =
+                            std::isfinite(coff.x) && std::isfinite(coff.y) && std::isfinite(coff.z) &&
+                            std::isfinite(qn) && qn > 0.5f && qn < 1.5f;
+                        if (!sbc_ok_vals) {
+                            ++g_eng.fallback_reject_count;
+                        }
+                        if (sbc_ok_vals) {
                             const float iq = 1.0f / std::sqrt(qn);
                             const float qx = cq[0]*iq, qy = cq[1]*iq, qz = cq[2]*iq, qw = cq[3]*iq;
                             auto qr = [&](float vx, float vy, float vz) -> byte_mem::Vec3 {
