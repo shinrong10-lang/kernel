@@ -1537,15 +1537,8 @@ static void ReaderThreadMain() {
         g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
         g_eng.touch_rot_override.store(cfg.touch_rot_override, std::memory_order_relaxed);
 
-        // Manual Seal (user explicitly taps Seal Hook in Settings — NO auto-seal!)
-        if (g_eng.seal_hook_req.exchange(false, std::memory_order_acq_rel)) {
-            if (cli.SealHandshake()) {
-                g_eng.hook_sealed.store(true, std::memory_order_relaxed);
-                SetToast("Kernel hook sealed");
-            } else {
-                SetToast("Seal unsupported");
-            }
-        }
+        // Seal Hook disabled while tuning MLBB (re-enable once Stage 1.x is finalized)
+        g_eng.seal_hook_req.store(false, std::memory_order_relaxed);
         if (g_eng.rescan_req.exchange(false, std::memory_order_acq_rel)) {
             rp = LoadRuntimeProfile();
             tc.Reset();
@@ -2825,13 +2818,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 if (DrawActionButtonRow("##s_save", "Save Config", "Persists toggles, radar & Retri pos", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
                     SaveConfigToFile(cfg);
                 }
-                const bool sealed = g_eng.hook_sealed.load(std::memory_order_relaxed);
-                if (DrawActionButtonRow("##s_seal", sealed ? "Kernel Hook Sealed" : "Seal Hook (Manual)",
-                                        sealed ? "One-shot kernel lock active" : "Locks handshake until reboot",
-                                        sealed ? IM_COL32(120, 130, 150, 255) : IM_COL32(242, 164, 56, 255),
-                                        rw, S, cfg, g_eng.scroll_r)) {
-                    if (!sealed) g_eng.seal_hook_req.store(true, std::memory_order_release);
-                }
+                // Seal Hook button removed until MLBB tuning is complete
                 if (DrawActionButtonRow("##s_dbg", "Dump Practice Diag", "Writes /data/local/tmp/.dc_m_diag.txt", IM_COL32(92, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
                     g_eng.dump_debug_req.store(true, std::memory_order_release);
                 }
