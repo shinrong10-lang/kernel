@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.5 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 1.6 External Display Host Module
 // ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -340,9 +340,13 @@ static inline bool TestBit(const uint8_t* bits, int bit) {
     return (bits[bit / 8] & (1u << (bit % 8))) != 0;
 }
 
-static inline bool IsValidPtr(uint64_t raw) {
+static inline bool IsValidUserAddr(uint64_t raw) {
     const uint64_t u = byte_mem::Client::UntagUserPtr(raw);
-    return u >= 0x10000000ULL && u < 0x0001000000000000ULL && (u & 0x7ULL) == 0ULL;
+    return u >= 0x10000000ULL && u < 0x0001000000000000ULL;
+}
+
+static inline bool IsValidPtr(uint64_t raw) {
+    return IsValidUserAddr(raw) && (byte_mem::Client::UntagUserPtr(raw) & 0x7ULL) == 0ULL;
 }
 
 // =========================================================================
@@ -842,7 +846,7 @@ static bool CollectModuleMaps(int32_t pid, const std::string& lib_name, ModuleMa
 }
 
 static std::string ReadCString(const byte_mem::Client& cli, uint64_t addr, size_t max_len = 48) {
-    if (!IsValidPtr(addr)) return "";
+    if (!IsValidUserAddr(addr)) return "";
     const uint64_t uaddr = byte_mem::Client::UntagUserPtr(addr);
     char buf[64] = {};
     const uint32_t want = static_cast<uint32_t>(std::min<size_t>(max_len, sizeof(buf) - 1));
@@ -1005,7 +1009,7 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
     std::vector<NameCand> cands;
     cands.reserve(n_cls);
     for (size_t i = 0; i < n_cls; ++i) {
-        if (batch[i].status != 0 || !IsValidPtr(pairs[i].name_p)) continue;
+        if (batch[i].status != 0 || !IsValidUserAddr(pairs[i].name_p)) continue;
         const uint64_t u_np = byte_mem::Client::UntagUserPtr(pairs[i].name_p);
         const uint32_t pg_rem = static_cast<uint32_t>(0x1000ULL - (u_np & 0xFFFULL));
         NameCand nc{};
@@ -1051,7 +1055,7 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
         const bool want_sd  = (tc.cls_sysdata == 0 && cname == "SystemData");
         if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd) continue;
 
-        if (IsValidPtr(cands[i].ns_p)) {
+        if (IsValidUserAddr(cands[i].ns_p)) {
             uint8_t first_ns = 0;
             if (cli.Read<uint8_t>(byte_mem::Client::UntagUserPtr(cands[i].ns_p), first_ns) && first_ns != 0U) {
                 continue;
@@ -1393,7 +1397,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.5) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 1.6) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1439,7 +1443,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                      j.killable_now ? 1 : 0, j.world_pos.x, j.world_pos.y, j.world_pos.z);
     }
 
-    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.5 tuning!
+    // Dump ShowBattleCamera pointer slots & LocalPlayer ShowCoolDownComp raw hex for Stage 1.6 tuning!
     if (IsValidPtr(ws.sbc_inst)) {
         std::fprintf(f, "\n--- ShowBattleCamera Pointer Fields (+0x10..+0x200) ---\n");
         uint64_t flds[62] = {};
@@ -2662,7 +2666,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 1.5";
+        const char* brand = "STUDIO · MLBB 1.6";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 5; ++i) {
