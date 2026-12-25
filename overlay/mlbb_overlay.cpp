@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.8 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.9 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -2195,8 +2195,10 @@ struct LingSwordTracker {
     int64_t        pending_geo_ms  = 0;
     byte_mem::Vec3 pending_dash_from{};
 
-    // Real-Memory Auto-Lock + Before-Ult Baseline for Diff Discovery
-    LingMemLock    mem_lock{};
+    // Verified Real-Memory Sword Identity Sets (LSkillComp+0x018 List<LogicSkill> -> +0x28 SkillData -> +0xF8 f64XZ)
+    LingMemLock                 mem_lock{};
+    std::unordered_set<int32_t> learned_sword_ids; // Exact LogicSkill +0x14 ID(s) proven from a 3-4 sword Ult cluster!
+    std::unordered_set<int32_t> non_sword_ids;     // Any LogicSkill +0x14 ID ever seen outside Ult (BasicAtk/S1/S2/Retri/Recall)
     std::unordered_map<uint64_t, int32_t> pre_ult_sizes;
 
     // Recently dashed memory sword cooldown
@@ -2211,6 +2213,8 @@ struct LingSwordTracker {
         pending_geo_idx = -1;
         geo_center = byte_mem::Vec3{};
         mem_lock.Reset();
+        learned_sword_ids.clear();
+        non_sword_ids.clear();
         pre_ult_sizes.clear();
         for (int i = 0; i < 4; ++i) geo[i] = GeoSword{};
     }
@@ -2333,11 +2337,21 @@ static void ReadDictPtrValues(const byte_mem::Client& cli, uint64_t dict_obj, ui
     }
 }
 
-// Detects Ling's 4 active Tempest of Blades swords:
-// - Pass 0: Locked real-memory container (auto-discovered via Before-Ult vs Peak-Ult diff!)
-// - Pass 1 REMOVED: BattleManager::kShowMonsters proven across 3 dumps to contain ONLY map fixtures & Walkie Grass!
-// - Pass 2: Fallback 0-deg World Cross pinned at Ult slam landing (only while real-memory lock is not yet active)
-static void DetectLingSwords(const byte_mem::Client& cli, const byte_mem::Vec3& self_pos,
+static bool IsKnownNonSwordSkillId(int32_t sk_id) {
+    if (sk_id <= 0) return true;
+    // Battle spells (Retri / Flicker / etc.) + Ling Basic Attack / S1 / S2
+    if (sk_id == 20020 || (sk_id >= 20000 && sk_id <= 29999)) return true;
+    if (sk_id == 8400 || sk_id == 8410 || sk_id == 8411 || sk_id == 8420 || sk_id == 8421) return true;
+    return false;
+}
+
+// Reads Ling's verified live active LogicSkill list: LBM(+0x1A0)->SelfLogic(+0x518)->LSkillComp(+0x18)
+// Strictly filters out Basic Attack / S1 / S2 / monster-targeted LogicSkills using:
+//  1) Outside-Ult automatic non-sword skill_id blacklisting (ZERO monster diamonds ever!)
+//  2) Active Tempest of Blades Ult window gate (1.15s..9.6s after Ult)
+//  3) 3-4 sword spatial-cluster skill_id auto-lock (learned on Ult #1, locked for entire match!)
+static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
+                             const byte_mem::Vec3& self_pos,
                              const std::vector<EnemySnap>& enemies,
                              const OverlayConfig& cfg, int64_t now_ms, bool s2_ready,
                              LingSwordTracker& lt, std::vector<LingSwordSnap>& out_swords,
@@ -2345,29 +2359,108 @@ static void DetectLingSwords(const byte_mem::Client& cli, const byte_mem::Vec3& 
     out_swords.clear();
     out_source = "STANDBY";
 
-    // Pass 0: Locked Real-Memory Sword Container (exact live coordinates, zero angle guessing!)
-    if (lt.mem_lock.valid && IsValidPtr(lt.mem_lock.container)) {
+    const int64_t ult_age_ms = (lt.ult_cast_ms > 0) ? (now_ms - lt.ult_cast_ms) : 999999;
+    const bool in_ult_window = (lt.ult_cast_ms > 0 && ult_age_ms >= 1150 && ult_age_ms <= 9600);
+    const bool outside_ult   = (lt.ult_cast_ms == 0 || ult_age_ms > 10500);
+
+    // Resolve live LSkillComp+0x018 List<LogicSkill> directly (verified in Stage 3.8: d=+4, 4/4 hits!)
+    uint64_t lskill_list = 0;
+    if (IsValidPtr(lbm)) {
+        uint64_t self_logic = 0, lsc = 0;
+        if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lbm) + mlbb::LogicBattleManager::kRealSelfPlayer, self_logic) &&
+            IsValidPtr(self_logic) &&
+            cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(self_logic) + mlbb::LogicFighter::kSkillComp, lsc) &&
+            IsValidPtr(lsc)) {
+            uint64_t lst = 0;
+            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lsc) + 0x18ULL, lst) && IsValidPtr(lst)) {
+                lskill_list = byte_mem::Client::UntagUserPtr(lst);
+            }
+        }
+    }
+
+    // Outside Ult: silently learn & blacklist every non-sword skill ID (BasicAtk on monsters, S1, S2, Recall, Retri)!
+    if (outside_ult) {
+        if (lskill_list != 0ULL) {
+            std::vector<uint64_t> elems;
+            ReadMonoPointerList(cli, lskill_list, elems, 16);
+            for (uint64_t el : elems) {
+                int32_t sk_id = 0;
+                if (cli.Read<int32_t>(el + 0x14ULL, sk_id) && sk_id > 0 &&
+                    lt.learned_sword_ids.find(sk_id) == lt.learned_sword_ids.end()) {
+                    lt.non_sword_ids.insert(sk_id);
+                }
+            }
+        }
+        // Outside Ult: ZERO real-memory sword diamonds and ZERO auto-dashes on monsters/base!
+        if (!lt.geo_active) return;
+    }
+
+    // Pass 0: Verified Real-Memory Swords from LSkillComp+0x018 -> SkillData(+0x28) -> +0xF8 (f64XZ)
+    if (in_ult_window && lskill_list != 0ULL) {
+        struct RawSkillCand { uint64_t ptr; int32_t sk_id; byte_mem::Vec3 pos; float dist; };
         std::vector<uint64_t> elems;
-        if (lt.mem_lock.is_dict) ReadDictPtrValues(cli, lt.mem_lock.container, lt.mem_lock.dict_stride, lt.mem_lock.dict_val_off, elems, 64);
-        else                     ReadMonoPointerList(cli, lt.mem_lock.container, elems, 64);
+        ReadMonoPointerList(cli, lskill_list, elems, 32);
+        std::vector<RawSkillCand> cands;
+        cands.reserve(elems.size());
+
         for (uint64_t el : elems) {
+            int32_t sk_id = 0;
+            if (!cli.Read<int32_t>(el + 0x14ULL, sk_id)) continue;
+            if (IsKnownNonSwordSkillId(sk_id)) continue;
+            if (lt.non_sword_ids.find(sk_id) != lt.non_sword_ids.end()) continue;
+
             byte_mem::Vec3 pos{};
-            if (!ReadEncodedSwordPos(cli, el, lt.mem_lock.sub_ptr_off, lt.mem_lock.pos_off, lt.mem_lock.pos_enc, pos)) continue;
+            if (!ReadEncodedSwordPos(cli, el, 0x28U, 0xF8U, SwordPosEnc::DOUBLE_XZ, pos)) continue;
+            if (std::fabs(pos.x) < 0.05f && std::fabs(pos.z) < 0.05f) continue;
+            if (std::fabs(pos.x) > 120.0f || std::fabs(pos.z) > 120.0f) continue;
             const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
-            if (dist < 0.75f || dist > 12.0f) continue;
+            // Ignore already-picked-up / S2-origin entries (< 1.35m) or unrelated distant entries (> 11.5m)
+            if (dist < 1.35f || dist > 11.5f) continue;
+            cands.push_back(RawSkillCand{ el, sk_id, pos, dist });
+        }
+
+        // Auto-learn exact Tempest of Blades sword skill_id(s) from the 3-4 spatially separated sword cluster!
+        if (lt.learned_sword_ids.empty() && cands.size() >= 3U) {
+            // Find largest mutually-separated (>= 2.0m apart) subset
+            std::vector<size_t> cluster;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                bool dup_pos = false;
+                for (size_t idx : cluster) {
+                    if (std::hypot(cands[i].pos.x - cands[idx].pos.x, cands[i].pos.z - cands[idx].pos.z) < 2.0f) {
+                        dup_pos = true; break;
+                    }
+                }
+                if (!dup_pos) cluster.push_back(i);
+            }
+            if (cluster.size() >= 3U && cluster.size() <= 4U) {
+                for (size_t idx : cluster) lt.learned_sword_ids.insert(cands[idx].sk_id);
+            }
+        }
+
+        // Emit ONLY confirmed sword LogicSkills!
+        for (const auto& c : cands) {
+            if (!lt.learned_sword_ids.empty()) {
+                if (lt.learned_sword_ids.find(c.sk_id) == lt.learned_sword_ids.end()) continue;
+            } else {
+                // Before sword IDs are locked, require >= 3 separated swords in the list so a single monster hit NEVER triggers!
+                if (cands.size() < 3U) break;
+            }
             LingSwordSnap sw{};
-            sw.ent_ptr = el; sw.world_pos = pos; sw.dist_m = dist;
-            sw.from_mem = true; sw.in_range = (dist <= cfg.ling_max_range);
+            sw.ent_ptr   = c.ptr;
+            sw.world_pos = c.pos;
+            sw.dist_m    = c.dist;
+            sw.from_mem  = true;
+            sw.in_range  = (c.dist <= cfg.ling_max_range);
             out_swords.push_back(sw);
             if (out_swords.size() >= 4U) break;
         }
         if (!out_swords.empty()) {
             lt.geo_active = false;
-            out_source = "MEM (" + lt.mem_lock.tag + ")";
+            out_source = lt.learned_sword_ids.empty() ? "MEM (LSkill)" : "MEM (LSkill ID-LOCK)";
         }
     }
 
-    // Pass 2: Fallback 0-deg World Cross Engine (active only when no real-memory container locked yet)
+    // Pass 2: Fallback 0-deg World Cross Engine (ONLY when real-memory LSkillComp returned 0 swords)
     if (out_swords.empty() && cfg.ling_geo_fallback && lt.geo_active) {
         const float dist_from_center = std::hypot(self_pos.x - lt.geo_center.x, self_pos.z - lt.geo_center.z);
         if (now_ms > lt.geo_expire_ms || self_pos.y > 1.35f || dist_from_center > 14.0f) {
@@ -4018,7 +4111,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.8) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.9) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -4737,6 +4830,18 @@ static void RunPeakUltSwordDiscovery(const byte_mem::Client& cli, const MlbbType
             uint32_t soff = 0, poff = 0; SwordPosEnc penc = SwordPosEnc::NONE; std::string det;
             if (ProbeElementsForSwordCoords(cli, elems, self_pos, soff, poff, penc, det)) {
                 oss << "    >>> SWORD AUTO-LOCKED: " << det << "\n";
+                for (size_t si = 0; si < elems.size() && si < 10U; ++si) {
+                    int32_t g0 = 0, id0 = 0;
+                    cli.Read<int32_t>(elems[si] + 0x10ULL, g0);
+                    cli.Read<int32_t>(elems[si] + 0x14ULL, id0);
+                    byte_mem::Vec3 sp{};
+                    const bool pok = ReadEncodedSwordPos(cli, elems[si], soff, poff, penc, sp);
+                    char sb[160];
+                    std::snprintf(sb, sizeof(sb), "      [%zu] ptr=0x%llx guid=%d id=%d pos=(%.2f,%.2f) d=%.2fm ok=%d\n",
+                                  si, static_cast<unsigned long long>(elems[si]), g0, id0,
+                                  sp.x, sp.z, pok ? std::hypot(sp.x - self_pos.x, sp.z - self_pos.z) : -1.0f, pok ? 1 : 0);
+                    oss << sb;
+                }
                 if (!lt.mem_lock.valid || delta == 4) {
                     lt.mem_lock.valid        = true;
                     lt.mem_lock.container    = c.obj_ptr;
@@ -4782,6 +4887,13 @@ static void RunPeakUltSwordDiscovery(const byte_mem::Client& cli, const MlbbType
         }
         oss << "\n";
     }
+
+    oss << "  LearnedSwordIDs:";
+    for (int32_t sid : lt.learned_sword_ids) oss << " " << sid;
+    oss << " | NonSwordBlacklist:";
+    int nbc = 0;
+    for (int32_t nid : lt.non_sword_ids) { oss << " " << nid; if (++nbc >= 16) break; }
+    oss << "\n";
 
     std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx);
     g_eng.peak_ult_diag = oss.str();
@@ -5829,33 +5941,36 @@ static void ReaderThreadMain() {
                 ling_rt.prev_ult_sec  = self_cds.ult_sec;
                 ling_rt.ult_inited    = true;
             }
-            // Pin 4-sword cross at exact slam impact (Ult + delay - 120ms = ~1500ms); unlock Dash #1 at Ult + delay (1620ms)!
-            const int64_t slam_pin_ms = std::max<int64_t>(1100, static_cast<int64_t>(cfg.ling_ult_delay_ms) - 120);
-            if (ling_rt.ult_pending_lnd && (track_now_ms - ling_rt.ult_cast_ms) >= slam_pin_ms) {
-                ling_rt.ult_pending_lnd = false;
-                if (cfg.ling_geo_fallback) {
-                    ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg,
-                                          track_now_ms, ling_rt.ult_cast_ms + cfg.ling_ult_delay_ms);
-                }
-            }
-            // Run Before-Ult vs Peak-Ult (+1580ms) Diff & Real-Memory Sword Auto-Lock right as all 4 swords land!
+            // Run Before-Ult vs Peak-Ult (+1550ms) Diff & Telemetry snapshot right as all 4 swords land!
             if (ling_rt.ult_peak_snap && (track_now_ms - ling_rt.ult_cast_ms) >= 1550) {
                 ling_rt.ult_peak_snap = false;
                 RunPeakUltSwordDiscovery(cli, tc, bm, lbm, local_player, ws.self_pos,
                                          ws.ling_s2_cd, ws.ling_ult_cd, ling_rt);
             }
 
-            // Manual 1-tap SWORD trigger: if no swords active yet & geo fallback ON, spawns a 4-sword cross around self!
+            // Manual 1-tap SWORD trigger
             const bool trig_req = g_eng.ling_trigger_req.exchange(false, std::memory_order_acq_rel);
             const bool test_s2  = g_eng.ling_test_s2_req.exchange(false, std::memory_order_acq_rel);
 
+            // Detect real-memory swords FIRST (LSkillComp+0x018); only arm GEO fallback if 0 real swords found at slam!
             if (hero_ok) {
-                DetectLingSwords(cli, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
+                DetectLingSwords(cli, lbm, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                  ling_rt, ws.ling_swords, ws.ling_source_txt);
+                const int64_t slam_pin_ms = std::max<int64_t>(1100, static_cast<int64_t>(cfg.ling_ult_delay_ms) - 60);
+                if (ling_rt.ult_pending_lnd && (track_now_ms - ling_rt.ult_cast_ms) >= slam_pin_ms) {
+                    ling_rt.ult_pending_lnd = false;
+                    ling_rt.dash_unlock_ms  = ling_rt.ult_cast_ms + cfg.ling_ult_delay_ms;
+                    if (ws.ling_swords.empty() && cfg.ling_geo_fallback) {
+                        ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg,
+                                              track_now_ms, ling_rt.ult_cast_ms + cfg.ling_ult_delay_ms);
+                        DetectLingSwords(cli, lbm, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
+                                         ling_rt, ws.ling_swords, ws.ling_source_txt);
+                    }
+                }
                 if (trig_req && ws.ling_swords.empty() && cfg.ling_geo_fallback) {
                     ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg,
                                           track_now_ms, track_now_ms);
-                    DetectLingSwords(cli, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
+                    DetectLingSwords(cli, lbm, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                      ling_rt, ws.ling_swords, ws.ling_source_txt);
                 }
             } else {
@@ -5867,7 +5982,7 @@ static void ReaderThreadMain() {
             for (const auto& sw_it : ws.ling_swords) {
                 if (!sw_it.in_range) continue;
                 if (sw_it.from_mem && sw_it.ent_ptr == ling_rt.last_dashed_ptr &&
-                    (track_now_ms - ling_rt.last_dashed_ms) < 180) continue;
+                    (track_now_ms - ling_rt.last_dashed_ms) < 240) continue;
                 if (!sw_it.from_mem && ling_rt.pending_geo_idx >= 0) continue;
                 target_sw = &sw_it;
                 break;
@@ -5879,7 +5994,10 @@ static void ReaderThreadMain() {
             if (!ws.ling_swords.empty()) ling_hot_zone = true;
 
             const int64_t since_dash = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_ling_dash_tp).count();
-            const bool dash_unlocked = (target_sw != nullptr) && (target_sw->from_mem || track_now_ms >= ling_rt.dash_unlock_ms);
+            const int64_t mem_unlock_ms = (ling_rt.ult_cast_ms > 0) ? (ling_rt.ult_cast_ms + std::max(1450, cfg.ling_ult_delay_ms - 80)) : 0;
+            const bool dash_unlocked = (target_sw != nullptr) &&
+                                       (target_sw->from_mem ? (track_now_ms >= mem_unlock_ms)
+                                                            : (track_now_ms >= ling_rt.dash_unlock_ms));
             const bool want_auto_s2 = hero_ok && cfg.ling_auto_dash && !cfg.menu_open && !cfg.ling_calib_drag &&
                                       !cfg.retri_calib_drag && ws.ling_s2_ready && dash_unlocked &&
                                       since_dash >= cfg.ling_dash_delay_ms;
@@ -7415,7 +7533,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 3.8 · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 3.9 · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
