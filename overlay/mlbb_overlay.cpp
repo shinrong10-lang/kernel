@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.2 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.3 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -35,6 +35,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <condition_variable>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -177,8 +178,8 @@ struct OverlayConfig {
     float aim_s3_y_norm      = 0.588f;
     float aim_sp_x_norm      = 0.634f;// Measured MLBB Battle Spell center
     float aim_sp_y_norm      = 0.893f;
-    float aim_fire_x_norm    = 0.650f;// Floating Quick-Aim bar anchor
-    float aim_fire_y_norm    = 0.640f;
+    float aim_fire_x_norm    = 0.560f;// Floating Quick-Aim bar anchor (clear of Retri/Skills)
+    float aim_fire_y_norm    = 0.520f;
     int   aim_drag_px        = 105;   // Directional drag radius for optional quick-cast (px)
     bool  aim_auto_hero      = true;  // Exact JNI hero ballistics (Xavier/Selena/Kimmy/Franco/Novaria/Moskov/Layla/etc.)
     float aim_proj_speed     = 18.0f; // Manual skillshot projectile speed (m/s)
@@ -460,6 +461,38 @@ struct TouchEvent {
     bool  down = false;
 };
 
+struct DragCastTrace {
+    int      rot       = 0;
+    int      raw0_x    = 0;
+    int      raw0_y    = 0;
+    int      raw1_x    = 0;
+    int      raw1_y    = 0;
+    uint32_t user_mask = 0;
+    int      hw_slot   = 0;
+    int      used_slot = 8;
+};
+
+struct AimCastLogEntry {
+    int32_t        seq       = 0;
+    int            slot      = 0;
+    char           src[8]    = "";
+    char           prof[20]  = "";
+    char           tgt[24]   = "";
+    byte_mem::Vec3 self_pos{};
+    byte_mem::Vec3 tgt_pos{};
+    byte_mem::Vec3 pred_pos{};
+    float          dist_m    = 0.0f;
+    float          vel_spd   = 0.0f;
+    float          lead_ms   = 0.0f;
+    float          joy_x     = 0.0f;
+    float          joy_y     = 0.0f;
+    float          btn_x     = 0.0f;
+    float          btn_y     = 0.0f;
+    float          drag_px   = 0.0f;
+    DragCastTrace  tr{};
+    bool           ok        = false;
+};
+
 struct TouchScrollState {
     bool   active = false;
     bool   dragging = false;
@@ -556,6 +589,15 @@ struct EngineState {
 
 
     std::atomic<bool> bot_reprobe_req{false};
+
+    // Non-blocking cast worker telemetry + Last-8-Casts Ring Buffer (for dc_m_diag.txt)
+    std::atomic<int>  aim_cast_total{0};
+    std::atomic<bool> aim_cast_busy{false};
+    std::atomic<int>  tapper_max_slot{9};
+    std::mutex        cast_log_mtx;
+    AimCastLogEntry   cast_log[8]{};
+    int               cast_log_head  = 0;
+    int               cast_log_count = 0;
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -830,6 +872,7 @@ public:
     ~UinputTapper() { Close(); }
 
     bool EnsureOpen() {
+        std::lock_guard<std::mutex> olk(open_mtx_);
         if (fd_ >= 0) return true;
         if (failed_once_) return false;
 
@@ -855,6 +898,7 @@ public:
                 fd_ = pfd; is_phys_ = true;
                 min_x_ = px0; max_x_ = px1; min_y_ = py0; max_y_ = py1;
                 max_slot_ = std::clamp(pmax_slot, 1, 15);
+                g_eng.tapper_max_slot.store(max_slot_, std::memory_order_relaxed);
                 status_ = "PHYS-MT READY";
                 return true;
             }
@@ -955,6 +999,7 @@ public:
         return best;
     }
     void Close() {
+        std::lock_guard<std::mutex> olk(open_mtx_);
         if (fd_ >= 0) {
             if (!is_phys_) ioctl(fd_, UI_DEV_DESTROY);
             ::close(fd_);
@@ -985,8 +1030,7 @@ public:
         const int rx = std::clamp(min_x_ + static_cast<int>(std::lround(nx * static_cast<float>(max_x_ - min_x_))) + jx, min_x_, max_x_);
         const int ry = std::clamp(min_y_ + static_cast<int>(std::lround(ny * static_cast<float>(max_y_ - min_y_))) + jy, min_y_, max_y_);
 
-        const int tid = ++track_id_;
-        if (track_id_ > 60000) track_id_ = 100;
+        const int tid = NextTrackId();
 
         const int out_fd = fd_;
         const bool shared_mt = is_phys_;
@@ -1041,7 +1085,8 @@ public:
 
     // Smooth atomic directional drag-cast for MLBB skillshots (Press -> 4-step drag -> Release)
     bool DragCastNormalized(float btn_x_norm, float btn_y_norm,
-                            float dir_sx, float dir_sy, float drag_px, int mt_slot = 8) {
+                            float dir_sx, float dir_sy, float drag_px, int mt_slot = 8,
+                            DragCastTrace* out_trace = nullptr) {
         if (!EnsureOpen()) return false;
         const float sw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
         const float sh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
@@ -1074,8 +1119,7 @@ public:
             return ::write(out_fd, arr, static_cast<size_t>(count) * sizeof(struct input_event)) > 0;
         };
 
-        const int tid = ++track_id_;
-        if (track_id_ > 60000) track_id_ = 100;
+        const int tid = NextTrackId();
 
         int rx0 = 0, ry0 = 0;
         scr_to_raw(btn_x_norm, btn_y_norm, rx0, ry0);
@@ -1087,8 +1131,17 @@ public:
         };
 
         // 1. Atomic DOWN on calibrated skill button
-        const bool udown0 = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const uint32_t umask0 = g_eng.user_slot_mask.load(std::memory_order_acquire);
+        const bool udown0 = shared_mt && (umask0 != 0U);
         const int hw_s0 = std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7);
+        if (out_trace) {
+            out_trace->rot = rot;
+            out_trace->raw0_x = rx0; out_trace->raw0_y = ry0;
+            out_trace->raw1_x = rx0; out_trace->raw1_y = ry0;
+            out_trace->user_mask = umask0;
+            out_trace->hw_slot = hw_s0;
+            out_trace->used_slot = slot;
+        }
         push_ev(EV_ABS, ABS_MT_SLOT, slot);
         push_ev(EV_ABS, ABS_MT_TRACKING_ID, tid);
         push_ev(EV_ABS, ABS_MT_POSITION_X, rx0);
@@ -1120,6 +1173,7 @@ public:
         for (float t : steps) {
             int rxt = 0, ryt = 0;
             scr_to_raw(btn_x_norm + dx_norm * t, btn_y_norm + dy_norm * t, rxt, ryt);
+            if (out_trace) { out_trace->raw1_x = rxt; out_trace->raw1_y = ryt; }
             n = 0; std::memset(evs, 0, sizeof(evs));
             push_ev(EV_ABS, ABS_MT_SLOT, slot);
             push_ev(EV_ABS, ABS_MT_POSITION_X, rxt);
@@ -1142,16 +1196,28 @@ public:
         return write_pkt(evs, n);
     }
 
-    const std::string& Status() const { return status_; }
+    std::string Status() const {
+        std::lock_guard<std::mutex> olk(open_mtx_);
+        return status_;
+    }
 
 private:
+    int NextTrackId() {
+        int v = track_id_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (v > 60000) {
+            track_id_.store(100, std::memory_order_relaxed);
+            v = 100;
+        }
+        return v;
+    }
 
+    mutable std::mutex open_mtx_;
     int fd_ = -1;
     bool failed_once_ = false;
     int min_x_ = 0, max_x_ = 1220;
     int min_y_ = 0, max_y_ = 2712;
     int max_slot_ = 9;
-    int track_id_ = 100;
+    std::atomic<int> track_id_{100};
     std::string status_ = "STANDBY";
 };
 
@@ -2109,6 +2175,11 @@ static SkillPredProfile ResolveJniSkillProfile(int32_t hero_id, int skill_slot, 
         m.label      = "MANUAL";
         return m;
     }
+    if (skill_slot == 3) {
+        if (self_spell == 20160) return { 22.0f, 0.16f, 160.0f, 2.20f, false, true,  false, "FLAMESHOT" };
+        if (self_spell == 20010) return { 99.0f, 0.05f,   4.6f, 0.10f, true,  false, false, "EXECUTE"   };
+        return { 20.0f, 0.12f, std::clamp(cfg.aim_max_range, 6.0f, 30.0f), 0.75f, false, false, false, "SPELL" };
+    }
     const bool isS1 = (skill_slot == 0);
     const bool isS2 = (skill_slot == 1);
     const bool isS3 = (skill_slot == 2);
@@ -2189,10 +2260,61 @@ struct EnemyVelTrack {
     byte_mem::Vec3 sample_pos{};
     float vx = 0.0f;
     float vz = 0.0f;
+    float last_fx = 0.0f;
+    float last_fz = 0.0f;
+    float last_spd = 0.0f;
     int64_t sample_ms = 0;
     bool initialized = false;
 };
 static std::unordered_map<uint64_t, EnemyVelTrack> g_vel_tracks;
+
+static void SolveJniInterceptFromVel(const byte_mem::Vec3& self_pos, const byte_mem::Vec3& cur_pos,
+                                     float fx, float fz, const SkillPredProfile& prof,
+                                     byte_mem::Vec3& out_pred, float& out_lead_sec, bool& out_in_rng) {
+    const float spd  = std::hypot(fx, fz);
+    const float dist = std::hypot(cur_pos.x - self_pos.x, cur_pos.z - self_pos.z);
+
+    if (spd < 0.20f) {
+        out_pred     = cur_pos;
+        out_lead_sec = 0.0f;
+        out_in_rng   = (dist <= prof.max_range);
+        return;
+    }
+
+    const float delay_sec = prof.windup_sec + 0.055f;
+    float total_t = 0.0f;
+    if (prof.instant) {
+        total_t = delay_sec + (dist / 140.0f);
+    } else {
+        const float s  = std::max(4.0f, prof.speed);
+        const float rx = (cur_pos.x + fx * delay_sec) - self_pos.x;
+        const float rz = (cur_pos.z + fz * delay_sec) - self_pos.z;
+        const float a  = (fx * fx + fz * fz) - (s * s);
+        const float b  = 2.0f * (rx * fx + rz * fz);
+        const float c  = rx * rx + rz * rz;
+        float t_flight = 0.0f;
+        if (std::fabs(a) < 1e-4f) {
+            if (std::fabs(b) > 1e-4f) t_flight = -c / b;
+        } else {
+            const float disc = b * b - 4.0f * a * c;
+            if (disc >= 0.0f) {
+                const float sq = std::sqrt(disc);
+                const float t1 = (-b - sq) / (2.0f * a);
+                const float t2 = (-b + sq) / (2.0f * a);
+                if (t1 > 0.0f && t2 > 0.0f) t_flight = std::min(t1, t2);
+                else if (t1 > 0.0f)         t_flight = t1;
+                else if (t2 > 0.0f)         t_flight = t2;
+            }
+        }
+        if (t_flight <= 0.0f) t_flight = std::sqrt(std::max(0.0f, c)) / s;
+        total_t = t_flight + delay_sec;
+    }
+
+    total_t      = std::clamp(total_t, 0.0f, prof.max_lead);
+    out_lead_sec = total_t;
+    out_pred     = byte_mem::Vec3{ cur_pos.x + fx * total_t, cur_pos.y, cur_pos.z + fz * total_t };
+    out_in_rng   = (std::hypot(out_pred.x - self_pos.x, out_pred.z - self_pos.z) <= prof.max_range);
+}
 
 // Exact port of jni/MLBB_AutoSkill.h::UpdateAndGetVelocity + SolveAutoIntercept!
 static bool ComputeJniSkillLead(uint64_t hero_ptr, const byte_mem::Vec3& cur_pos,
@@ -2247,50 +2369,28 @@ static bool ComputeJniSkillLead(uint64_t hero_ptr, const byte_mem::Vec3& cur_pos
         fx = 0.0f; fz = 0.0f;
     }
 
-    const float spd  = std::hypot(fx, fz);
-    out_speed_mps    = spd;
-    const float dist = std::hypot(cur_pos.x - self_pos.x, cur_pos.z - self_pos.z);
+    vt.last_fx = fx;
+    vt.last_fz = fz;
+    vt.last_spd = std::hypot(fx, fz);
+    out_speed_mps = vt.last_spd;
 
-    if (spd < 0.20f) {
-        out_pred     = cur_pos;
-        out_lead_sec = 0.0f;
-        out_in_rng   = (dist <= prof.max_range);
-        return true;
+    SolveJniInterceptFromVel(self_pos, cur_pos, fx, fz, prof, out_pred, out_lead_sec, out_in_rng);
+    return true;
+}
+
+static bool ComputePerSlotIntercept(uint64_t hero_ptr, const byte_mem::Vec3& cur_pos,
+                                    const byte_mem::Vec3& self_pos, const SkillPredProfile& prof,
+                                    byte_mem::Vec3& out_pred, float& out_lead_sec, float& out_spd) {
+    float fx = 0.0f, fz = 0.0f;
+    out_spd = 0.0f;
+    auto it = g_vel_tracks.find(hero_ptr);
+    if (it != g_vel_tracks.end() && it->second.initialized) {
+        fx = it->second.last_fx;
+        fz = it->second.last_fz;
+        out_spd = it->second.last_spd;
     }
-
-    const float delay_sec = prof.windup_sec + 0.055f;
-    float total_t = 0.0f;
-    if (prof.instant) {
-        total_t = delay_sec + (dist / 140.0f);
-    } else {
-        const float s  = std::max(4.0f, prof.speed);
-        const float rx = (cur_pos.x + fx * delay_sec) - self_pos.x;
-        const float rz = (cur_pos.z + fz * delay_sec) - self_pos.z;
-        const float a  = (fx * fx + fz * fz) - (s * s);
-        const float b  = 2.0f * (rx * fx + rz * fz);
-        const float c  = rx * rx + rz * rz;
-        float t_flight = 0.0f;
-        if (std::fabs(a) < 1e-4f) {
-            if (std::fabs(b) > 1e-4f) t_flight = -c / b;
-        } else {
-            const float disc = b * b - 4.0f * a * c;
-            if (disc >= 0.0f) {
-                const float sq = std::sqrt(disc);
-                const float t1 = (-b - sq) / (2.0f * a);
-                const float t2 = (-b + sq) / (2.0f * a);
-                if (t1 > 0.0f && t2 > 0.0f) t_flight = std::min(t1, t2);
-                else if (t1 > 0.0f)         t_flight = t1;
-                else if (t2 > 0.0f)         t_flight = t2;
-            }
-        }
-        if (t_flight <= 0.0f) t_flight = std::sqrt(std::max(0.0f, c)) / s;
-        total_t = t_flight + delay_sec;
-    }
-
-    total_t      = std::clamp(total_t, 0.0f, prof.max_lead);
-    out_lead_sec = total_t;
-    out_pred     = byte_mem::Vec3{ cur_pos.x + fx * total_t, cur_pos.y, cur_pos.z + fz * total_t };
-    out_in_rng   = (std::hypot(out_pred.x - self_pos.x, out_pred.z - self_pos.z) <= prof.max_range);
+    bool dummy_rng = false;
+    SolveJniInterceptFromVel(self_pos, cur_pos, fx, fz, prof, out_pred, out_lead_sec, dummy_rng);
     return true;
 }
 
@@ -3879,7 +3979,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.2) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.3) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -3911,10 +4011,41 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                  static_cast<unsigned long long>(ws.cam.mat_off),
                  ws.cam.row_major ? 1 : 0, ws.cam_diag.c_str(), ws.uinput_diag.c_str());
 
-    std::fprintf(f, "AimPred: hasTarget=%d tgt='%s' dist=%.1fm spd=%.2fm/s lead=%.0fms prof='%s' selfHero='%s' casts=%d\n",
+    std::fprintf(f, "Panel: rawX=[%d..%d] rawY=[%d..%d] rot=%d ov=%d maxSlot=%d sw=%d sh=%d\n",
+                 g_eng.panel.min_x.load(std::memory_order_relaxed), g_eng.panel.max_x.load(std::memory_order_relaxed),
+                 g_eng.panel.min_y.load(std::memory_order_relaxed), g_eng.panel.max_y.load(std::memory_order_relaxed),
+                 g_eng.display_rot.load(std::memory_order_relaxed), g_eng.touch_rot_override.load(std::memory_order_relaxed),
+                 g_eng.tapper_max_slot.load(std::memory_order_relaxed),
+                 g_eng.screen_w.load(std::memory_order_relaxed), g_eng.screen_h.load(std::memory_order_relaxed));
+    std::fprintf(f, "AimPred: hasTarget=%d tgt='%s' dist=%.1fm spd=%.2fm/s lead=%.0fms prof='%s' selfHero='%s' casts=%d busy=%d\n",
                  ws.aim_has_target ? 1 : 0, ws.aim_target_name.c_str(),
                  ws.aim_target_dist, ws.aim_target_spd, ws.aim_target_lead * 1000.0f,
-                 ws.aim_profile_txt.c_str(), ws.self_hero_name.c_str(), ws.aim_cast_count);
+                 ws.aim_profile_txt.c_str(), ws.self_hero_name.c_str(), ws.aim_cast_count,
+                 g_eng.aim_cast_busy.load(std::memory_order_relaxed) ? 1 : 0);
+    {
+        AimCastLogEntry ccopy[8]{};
+        int ccnt = 0, chead = 0;
+        {
+            std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx);
+            ccnt  = g_eng.cast_log_count;
+            chead = g_eng.cast_log_head;
+            for (int i = 0; i < 8; ++i) ccopy[i] = g_eng.cast_log[i];
+        }
+        static const char* kSlNm[4] = { "S1", "S2", "ULT", "SP" };
+        std::fprintf(f, "\n--- Aim Cast Log (last %d / total=%d) ---\n",
+                     ccnt, g_eng.aim_cast_total.load(std::memory_order_relaxed));
+        for (int i = 0; i < ccnt; ++i) {
+            const int idx = (chead - ccnt + i + 8) % 8;
+            const auto& c = ccopy[idx];
+            std::fprintf(f, "  #%d [%s %s %s] tgt='%s' d=%.1fm spd=%.2f lead=%.0fms | self=(%.1f,%.1f) tgt=(%.1f,%.1f) pred=(%.1f,%.1f) | joy=(%+.3f,%+.3f) btn=(%.3f,%.3f) r=%.0f | rot=%d raw=(%d,%d)->(%d,%d) sl=%d um=0x%x hw=%d ok=%d\n",
+                         c.seq, c.src, kSlNm[std::clamp(c.slot, 0, 3)], c.prof, c.tgt,
+                         c.dist_m, c.vel_spd, c.lead_ms,
+                         c.self_pos.x, c.self_pos.z, c.tgt_pos.x, c.tgt_pos.z, c.pred_pos.x, c.pred_pos.z,
+                         c.joy_x, c.joy_y, c.btn_x, c.btn_y, c.drag_px,
+                         c.tr.rot, c.tr.raw0_x, c.tr.raw0_y, c.tr.raw1_x, c.tr.raw1_y,
+                         c.tr.used_slot, c.tr.user_mask, c.tr.hw_slot, c.ok ? 1 : 0);
+        }
+    }
 
     std::fprintf(f, "\n--- Live Enemies (%zu) ---\n", ws.enemies.size());
     for (const auto& e : ws.enemies) {
@@ -4207,7 +4338,84 @@ static void ReaderThreadMain() {
     uint64_t last_tap_mob_ptr = 0;
     int      same_mob_retries = 0;
     auto     last_aim_cast_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
-    int      total_aim_casts  = 0;
+
+    struct AimCastJob {
+        int            slot      = 0;
+        bool           is_test   = false;
+        bool           has_tgt   = false;
+        char           src[8]    = "";
+        char           prof[20]  = "";
+        char           tgt[24]   = "";
+        byte_mem::Vec3 self_pos{};
+        byte_mem::Vec3 tgt_pos{};
+        byte_mem::Vec3 pred_pos{};
+        float          dist_m    = 0.0f;
+        float          vel_spd   = 0.0f;
+        float          lead_ms   = 0.0f;
+        float          btn_x     = 0.713f;
+        float          btn_y     = 0.876f;
+        float          joy_x     = 0.85f;
+        float          joy_y     = -0.52f;
+        float          drag_px   = 105.0f;
+    };
+    std::mutex              cast_q_mtx;
+    std::condition_variable cast_q_cv;
+    bool                    cast_q_stop = false;
+    bool                    cast_q_has  = false;
+    AimCastJob              cast_q_job{};
+    std::thread aim_cast_worker([&]() {
+        prctl(PR_SET_NAME, "InputCast", 0, 0, 0);
+        while (true) {
+            AimCastJob job{};
+            {
+                std::unique_lock<std::mutex> qlk(cast_q_mtx);
+                cast_q_cv.wait(qlk, [&]() { return cast_q_stop || cast_q_has; });
+                if (cast_q_stop && !cast_q_has) break;
+                job = cast_q_job;
+                cast_q_has = false;
+            }
+            g_eng.aim_cast_busy.store(true, std::memory_order_release);
+            DragCastTrace tr{};
+            const bool ok = tapper.DragCastNormalized(job.btn_x, job.btn_y, job.joy_x, job.joy_y, job.drag_px, 8, &tr);
+            const int seq = g_eng.aim_cast_total.fetch_add(ok ? 1 : 0, std::memory_order_relaxed) + (ok ? 1 : 0);
+
+            AimCastLogEntry le{};
+            le.seq = seq;
+            le.slot = job.slot;
+            std::snprintf(le.src,  sizeof(le.src),  "%s", job.src);
+            std::snprintf(le.prof, sizeof(le.prof), "%s", job.prof);
+            std::snprintf(le.tgt,  sizeof(le.tgt),  "%s", job.tgt);
+            le.self_pos = job.self_pos;
+            le.tgt_pos  = job.tgt_pos;
+            le.pred_pos = job.pred_pos;
+            le.dist_m   = job.dist_m;
+            le.vel_spd  = job.vel_spd;
+            le.lead_ms  = job.lead_ms;
+            le.joy_x    = job.joy_x;
+            le.joy_y    = job.joy_y;
+            le.btn_x    = job.btn_x;
+            le.btn_y    = job.btn_y;
+            le.drag_px  = job.drag_px;
+            le.tr       = tr;
+            le.ok       = ok;
+            {
+                std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx);
+                g_eng.cast_log[g_eng.cast_log_head] = le;
+                g_eng.cast_log_head = (g_eng.cast_log_head + 1) % 8;
+                if (g_eng.cast_log_count < 8) g_eng.cast_log_count++;
+            }
+            if (job.is_test) {
+                static const char* kSn[4] = { "S1", "S2", "ULT", "Spell" };
+                if (ok) {
+                    SetToast(job.has_tgt ? (std::string(kSn[std::clamp(job.slot, 0, 3)]) + " -> " + job.tgt)
+                                         : (std::string("Test ") + kSn[std::clamp(job.slot, 0, 3)] + " drag sent"));
+                } else {
+                    SetToast(tapper.Status());
+                }
+            }
+            g_eng.aim_cast_busy.store(false, std::memory_order_release);
+        }
+    });
     RoomInfoSnap cached_room{};
     auto     last_room_poll_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
 
@@ -4471,7 +4679,7 @@ static void ReaderThreadMain() {
                 ws.has_self = !self_dead;
             }
         }
-        ws.aim_cast_count = total_aim_casts;
+        ws.aim_cast_count = g_eng.aim_cast_total.load(std::memory_order_relaxed);
         if (cached_self_hero_id > 0) ws.self_hero_name = FormatHeroName(static_cast<uint32_t>(cached_self_hero_id));
 
         // Resolve exact JNI Skill Ballistics profile (jni/MLBB_AutoSkill.h::ClassifySkill)
@@ -4587,10 +4795,10 @@ static void ReaderThreadMain() {
         const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
         const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
         if ((cfg.esp_enabled || cfg.aim_enabled) && ws.has_self) {
+            // Do NOT hash `lbm` (conditionally read) — prevents wiping g_vel_tracks & camera rescans!
             const uint64_t session_sig =
                 (static_cast<uint64_t>(static_cast<uint32_t>(cli.TargetPid())) << 32) ^
                 (byte_mem::Client::UntagUserPtr(bm) * 1315423911ULL) ^
-                (byte_mem::Client::UntagUserPtr(lbm) * 2654435761ULL) ^
                 byte_mem::Client::UntagUserPtr(local_player);
             if (g_eng.last_cam_session_sig != session_sig) {
                 g_eng.last_cam_session_sig = session_sig;
@@ -4874,32 +5082,58 @@ static void ReaderThreadMain() {
             const int cast_slot = (req_test_slot >= 0) ? req_test_slot
                                 : (req_fire_slot >= 0) ? req_fire_slot
                                                        : auto_slot;
-            if (cast_slot >= 0 && (ws.aim_has_target || req_test_slot >= 0)) {
+            if (cast_slot >= 0 && (ws.aim_has_target || req_test_slot >= 0) &&
+                !g_eng.aim_cast_busy.load(std::memory_order_acquire)) {
                 const float bx_tbl[4] = { cfg.aim_s1_x_norm, cfg.aim_s2_x_norm, cfg.aim_s3_x_norm, cfg.aim_sp_x_norm };
                 const float by_tbl[4] = { cfg.aim_s1_y_norm, cfg.aim_s2_y_norm, cfg.aim_s3_y_norm, cfg.aim_sp_y_norm };
                 const int cs = std::clamp(cast_slot, 0, 3);
+                SkillPredProfile cast_prof = ResolveJniSkillProfile(cached_self_hero_id, cs, ws.self_spell_id, cfg);
+                if (!cast_prof.is_global) cast_prof.max_range = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
+
+                byte_mem::Vec3 cast_pred = ws.aim_pred_pos;
+                float cast_lead_s = ws.aim_target_lead;
+                float cast_spd = ws.aim_target_spd;
+                if (ws.aim_has_target && ws.aim_target_ptr != 0ULL) {
+                    ComputePerSlotIntercept(ws.aim_target_ptr, ws.aim_target_pos, ws.self_pos,
+                                            cast_prof, cast_pred, cast_lead_s, cast_spd);
+                }
+
                 float d_sx = 0.85f, d_sy = -0.52f;
                 bool dir_ok = (req_test_slot >= 0);
                 if (ws.aim_has_target && ws.cam.valid) {
                     const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh);
-                    if (WorldDirToIsotropicJoy(cb, ws.aim_pred_pos.x - ws.self_pos.x, ws.aim_pred_pos.z - ws.self_pos.z, d_sx, d_sy)) {
+                    if (WorldDirToIsotropicJoy(cb, cast_pred.x - ws.self_pos.x, cast_pred.z - ws.self_pos.z, d_sx, d_sy)) {
                         dir_ok = true;
                     }
                 }
                 if (dir_ok && std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_aim_cast_tp).count() >= 180) {
                     last_aim_cast_tp = loop_start;
-                    if (tapper.DragCastNormalized(bx_tbl[cs], by_tbl[cs], d_sx, d_sy, static_cast<float>(cfg.aim_drag_px), 8)) {
-                        total_aim_casts++;
-                        ws.aim_cast_count = total_aim_casts;
-                        if (req_test_slot >= 0) {
-                            static const char* kSn[4] = { "S1", "S2", "ULT", "Spell" };
-                            SetToast(ws.aim_has_target ? (std::string(kSn[cs]) + " -> " + ws.aim_target_name)
-                                                       : (std::string("Test ") + kSn[cs] + " drag sent"));
+                    AimCastJob job{};
+                    job.slot     = cs;
+                    job.is_test  = (req_test_slot >= 0);
+                    job.has_tgt  = ws.aim_has_target;
+                    std::snprintf(job.src,  sizeof(job.src),  "%s", (req_test_slot >= 0) ? "TEST" : (req_fire_slot >= 0 ? "QBTN" : "AUTO"));
+                    std::snprintf(job.prof, sizeof(job.prof), "%s", cast_prof.label ? cast_prof.label : "SKILL");
+                    std::snprintf(job.tgt,  sizeof(job.tgt),  "%s", ws.aim_has_target ? ws.aim_target_name.c_str() : "NONE");
+                    job.self_pos = ws.self_pos;
+                    job.tgt_pos  = ws.aim_target_pos;
+                    job.pred_pos = cast_pred;
+                    job.dist_m   = ws.aim_target_dist;
+                    job.vel_spd  = cast_spd;
+                    job.lead_ms  = cast_lead_s * 1000.0f;
+                    job.btn_x    = bx_tbl[cs];
+                    job.btn_y    = by_tbl[cs];
+                    job.joy_x    = d_sx;
+                    job.joy_y    = d_sy;
+                    job.drag_px  = static_cast<float>(cfg.aim_drag_px);
+                    {
+                        std::lock_guard<std::mutex> qlk(cast_q_mtx);
+                        if (!cast_q_has) {
+                            cast_q_job = job;
+                            cast_q_has = true;
                         }
-                    } else if (req_test_slot >= 0) {
-                        SetToast(tapper.Status());
                     }
-                    ws.uinput_diag = tapper.Status();
+                    cast_q_cv.notify_one();
                 }
             } else if (req_fire_slot >= 0 && !ws.aim_has_target) {
                 SetToast("No visible enemy in range", 1100);
@@ -5243,6 +5477,12 @@ static void ReaderThreadMain() {
             std::this_thread::sleep_until(wake_tp);
         }
     }
+    {
+        std::lock_guard<std::mutex> qlk(cast_q_mtx);
+        cast_q_stop = true;
+    }
+    cast_q_cv.notify_all();
+    if (aim_cast_worker.joinable()) aim_cast_worker.join();
     tapper.Close();
 }
 
@@ -6331,7 +6571,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 3.2";
+        const char* brand = "STUDIO · MLBB 3.3";
         DrawUiText(d, ImVec2(s_pos.x + 18.0f * S, s_pos.y + 11.0f * S), 16.5f * S, WithAlphaU32(acc, op), brand, true);
         const ImU32 stCol = ws.in_battle ? IM_COL32(64, 232, 146, 255) : IM_COL32(252, 194, 52, 255);
         d->AddCircleFilled(ImVec2(s_pos.x + 23.0f * S, s_pos.y + 42.0f * S), 4.2f * S, WithAlphaU32(stCol, op), 12);
