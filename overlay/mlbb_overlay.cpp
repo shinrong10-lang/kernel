@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.7 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.8 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -1395,9 +1395,16 @@ static std::string ReadCString(const byte_mem::Client& cli, uint64_t addr, size_
     const uint32_t want = static_cast<uint32_t>(std::min<size_t>(max_len, sizeof(buf) - 1));
     const uint32_t pg_rem = static_cast<uint32_t>(0x1000ULL - (uaddr & 0xFFFULL));
     uint32_t got = std::min(want, std::max<uint32_t>(1U, pg_rem));
-    if (!cli.ReadRaw(uaddr, buf, got)) return "";
+    auto read_safe = [&](uint64_t a, void* dst, uint32_t sz) -> bool {
+        if (cli.ReadRaw(a, dst, sz)) return true;
+        if (cli.TargetPid() <= 0) return false;
+        struct iovec liv{ dst, sz };
+        struct iovec riv{ reinterpret_cast<void*>(static_cast<uintptr_t>(a)), sz };
+        return ::syscall(__NR_process_vm_readv, cli.TargetPid(), &liv, 1UL, &riv, 1UL, 0UL) == static_cast<ssize_t>(sz);
+    };
+    if (!read_safe(uaddr, buf, got)) return "";
     if (got < want && std::memchr(buf, '\0', got) == nullptr) {
-        if (cli.ReadRaw(uaddr + got, buf + got, want - got)) got = want;
+        if (read_safe(uaddr + got, buf + got, want - got)) got = want;
     }
     buf[got] = '\0';
     size_t len = 0;
@@ -1558,7 +1565,7 @@ static NativeCamTracker g_ncam;
 
 static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
                                   const uint64_t* cls_ptrs, size_t n_cls,
-                                  MlbbTypeCache& tc) {
+                                  MlbbTypeCache& tc, bool allow_early_exit = true) {
     if (n_cls == 0) return;
 
     struct NamePair { uint64_t name_p; uint64_t ns_p; };
@@ -1610,11 +1617,20 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
         tc.ptrs_checked++;
         cands[i].buf[cands[i].sz] = '\0';
         const char c0 = cands[i].buf[0];
-        if (c0 != 'B' && c0 != 'L' && c0 != 'S' && c0 != 'U' && c0 != 'E' && c0 != 'F' && c0 != 'T') continue;
+        const bool maybe_core = (c0 == 'B' || c0 == 'L' || c0 == 'S' || c0 == 'U');
+        const bool maybe_mgr  = (tc.extra_mgrs.size() < 64U) &&
+                                (std::strstr(cands[i].buf, "Mgr") != nullptr ||
+                                 std::strstr(cands[i].buf, "Manager") != nullptr ||
+                                 std::strstr(cands[i].buf, "Bullet") != nullptr ||
+                                 std::strstr(cands[i].buf, "Effect") != nullptr ||
+                                 std::strstr(cands[i].buf, "Trap") != nullptr ||
+                                 std::strstr(cands[i].buf, "Sword") != nullptr);
+        if (!maybe_core && !maybe_mgr) continue;
 
         std::string cname(cands[i].buf);
-        if (cands[i].sz < 23U && cname.size() == cands[i].sz) {
-            cname = ReadCString(cli, pairs[cands[i].idx].name_p, 31);
+        if (cname.size() >= 22U || (cands[i].sz < 23U && cname.size() == cands[i].sz)) {
+            std::string full = ReadCString(cli, pairs[cands[i].idx].name_p, 44);
+            if (!full.empty()) cname = std::move(full);
         }
 
         const bool want_bm  = (tc.cls_bm == 0      && cname == "BattleManager");
@@ -1624,18 +1640,19 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
         const bool want_sd  = (tc.cls_sysdata == 0 && cname == "SystemData");
         const bool want_uic = (g_ncam.cls_uicam == 0 && cname == "UICamera");
         bool want_mgr = false;
-        if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd && !want_uic && tc.extra_mgrs.size() < 48U) {
+        if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd && !want_uic && tc.extra_mgrs.size() < 64U) {
             const bool is_mgr = (cname.find("Manager") != std::string::npos || cname.find("Mgr") != std::string::npos);
             if (is_mgr && (cname.find("Bullet") != std::string::npos || cname.find("Effect") != std::string::npos ||
                            cname.find("Trap")   != std::string::npos || cname.find("Skill")  != std::string::npos ||
                            cname.find("Summon") != std::string::npos || cname.find("Field")  != std::string::npos ||
-                           cname.find("Fly")    != std::string::npos || cname.find("Sword")  != std::string::npos)) {
+                           cname.find("Fly")    != std::string::npos || cname.find("Sword")  != std::string::npos ||
+                           cname.find("Trigger")!= std::string::npos || cname.find("Scene")  != std::string::npos)) {
                 want_mgr = true;
             }
         }
         if (!want_bm && !want_lbm && !want_sbc && !want_ubm && !want_sd && !want_uic && !want_mgr) continue;
 
-        if (IsValidUserAddr(cands[i].ns_p)) {
+        if (!want_mgr && IsValidUserAddr(cands[i].ns_p)) {
             uint8_t first_ns = 0;
             if (cli.Read<uint8_t>(byte_mem::Client::UntagUserPtr(cands[i].ns_p), first_ns) && first_ns != 0U) {
                 continue;
@@ -1654,7 +1671,7 @@ static void MatchIl2CppClassChunk(const byte_mem::Client& cli,
             if (!dup) tc.extra_mgrs.emplace_back(cname, cands[i].cls);
         }
 
-        if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && tc.cls_sysdata && g_ncam.cls_uicam) return;
+        if (allow_early_exit && tc.cls_bm && tc.cls_lbm && tc.cls_sbc && tc.cls_sysdata && g_ncam.cls_uicam) return;
     }
 }
 
@@ -1682,7 +1699,7 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
         }
     }
 
-    auto scan_range = [&](uint64_t tbl, uint32_t start_idx, uint32_t count) {
+    auto scan_range = [&](uint64_t tbl, uint32_t start_idx, uint32_t count, bool allow_early_exit) {
         if (!IsValidPtr(tbl) || count == 0U) return;
         uint64_t raw[512];
         uint64_t valid[512];
@@ -1701,8 +1718,8 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
                 if (IsValidPtr(raw[k])) valid[vc++] = byte_mem::Client::UntagUserPtr(raw[k]);
             }
             if (vc > 0) {
-                MatchIl2CppClassChunk(cli, valid, vc, tc);
-                if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && tc.cls_sysdata && g_ncam.cls_uicam) return;
+                MatchIl2CppClassChunk(cli, valid, vc, tc, allow_early_exit);
+                if (allow_early_exit && tc.cls_bm && tc.cls_lbm && tc.cls_sbc && tc.cls_sysdata && g_ncam.cls_uicam) return;
             }
         }
     };
@@ -1736,9 +1753,12 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
                     }
                     std::sort(spans.begin(), spans.end(),
                               [](const ImgSpan& a, const ImgSpan& b) { return a.count > b.count; });
-                    for (const auto& sp : spans) {
+                    for (size_t si = 0; si < spans.size(); ++si) {
+                        const auto& sp = spans[si];
                         tc.ranges_scanned++;
-                        scan_range(tc.slot_tables[sp.slot], sp.local_start, sp.count);
+                        // Finish scanning the main game assembly (spans[0]) completely so extra_mgrs captures Bullet/Effect/Skill managers!
+                        const bool early_ok = (si > 0U);
+                        scan_range(tc.slot_tables[sp.slot], sp.local_start, sp.count, early_ok);
                         used_assemblies = true;
                         if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && tc.cls_sysdata && g_ncam.cls_uicam) return;
                     }
@@ -1751,7 +1771,7 @@ static void ScanMlbbSplitMetadata(const byte_mem::Client& cli, uint64_t logic_ba
         for (uint32_t s = 0; s < 8U; ++s) {
             if (!IsValidPtr(tc.slot_tables[s])) continue;
             tc.ranges_scanned++;
-            scan_range(tc.slot_tables[s], 0U, 65536U);
+            scan_range(tc.slot_tables[s], 0U, 65536U, true);
             if (tc.cls_bm && tc.cls_lbm && tc.cls_sbc && tc.cls_sysdata && g_ncam.cls_uicam) return;
         }
     }
@@ -2120,13 +2140,17 @@ static bool ReadSmoothEntityPos(const byte_mem::Client& cli, uint64_t ent, byte_
 }
 
 enum class SwordPosEnc : uint8_t {
-    NONE          = 0,
-    FLOAT_XYZ     = 1, // float x, y, z (12B)
-    FLOAT_XZ      = 2, // float x, z (8B)
-    FIXED1000_XYZ = 3, // int32 x, y, z / 1000.0f
-    FIXED1000_XZ  = 4, // int32 x, z / 1000.0f
-    FIXED10000_XZ = 5, // int32 x, z / 10000.0f
-    FIX64_Q16_XZ  = 6  // int64 x, z / 65536.0
+    NONE           = 0,
+    FLOAT_XYZ      = 1,  // float x, y, z (12B)
+    FLOAT_XZ       = 2,  // float x, z (8B)
+    DOUBLE_XYZ     = 3,  // double x, y, z (24B)
+    DOUBLE_XZ      = 4,  // double x, z (16B)
+    FIXED1000_XYZ  = 5,  // int32 x, y, z / 1000.0f
+    FIXED1000_XZ   = 6,  // int32 x, z / 1000.0f
+    FIXED10000_XYZ = 7,  // int32 x, y, z / 10000.0f
+    FIXED10000_XZ  = 8,  // int32 x, z / 10000.0f
+    FIX64_Q16_XZ   = 9,  // int64 x, z / 65536.0
+    FIX64_Q32_XZ   = 10  // int64 x, z / 4294967296.0
 };
 
 struct LingMemLock {
@@ -2135,10 +2159,14 @@ struct LingMemLock {
     bool        is_dict      = false;
     uint32_t    dict_stride  = 24;
     uint32_t    dict_val_off = 16;
+    uint32_t    sub_ptr_off  = 0; // 0 = inline on element, >0 = follow ptr at elem+sub_ptr_off
     uint32_t    pos_off      = 0;
     SwordPosEnc pos_enc      = SwordPosEnc::NONE;
     std::string tag;
-    void Reset() { valid = false; container = 0; is_dict = false; pos_off = 0; pos_enc = SwordPosEnc::NONE; tag.clear(); }
+    void Reset() {
+        valid = false; container = 0; is_dict = false;
+        sub_ptr_off = 0; pos_off = 0; pos_enc = SwordPosEnc::NONE; tag.clear();
+    }
 };
 
 struct ContainerSnapEntry {
@@ -2203,44 +2231,85 @@ struct LingSwordTracker {
     }
 };
 
-static bool ReadEncodedSwordPos(const byte_mem::Client& cli, uint64_t elem, uint32_t off, SwordPosEnc enc, byte_mem::Vec3& out) {
-    if (!IsValidPtr(elem) || enc == SwordPosEnc::NONE) return false;
-    const uint64_t a = byte_mem::Client::UntagUserPtr(elem) + off;
+static bool DecodePosFromBuf(const uint8_t* buf, size_t buf_sz, uint32_t off, SwordPosEnc enc, byte_mem::Vec3& out) {
     if (enc == SwordPosEnc::FLOAT_XYZ) {
-        float v[3] = {};
-        if (!cli.ReadRaw(a, v, sizeof(v))) return false;
+        if (off + 12U > buf_sz) return false;
+        float v[3] = {}; std::memcpy(v, buf + off, 12);
         if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || std::fabs(v[1]) > 5.0f) return false;
         out = { v[0], v[1], v[2] }; return true;
     }
     if (enc == SwordPosEnc::FLOAT_XZ) {
-        float v[2] = {};
-        if (!cli.ReadRaw(a, v, sizeof(v))) return false;
+        if (off + 8U > buf_sz) return false;
+        float v[2] = {}; std::memcpy(v, buf + off, 8);
         if (!std::isfinite(v[0]) || !std::isfinite(v[1])) return false;
         out = { v[0], 0.0f, v[1] }; return true;
     }
+    if (enc == SwordPosEnc::DOUBLE_XYZ) {
+        if (off + 24U > buf_sz) return false;
+        double v[3] = {}; std::memcpy(v, buf + off, 24);
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || std::fabs(v[1]) > 5.0) return false;
+        out = { static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]) }; return true;
+    }
+    if (enc == SwordPosEnc::DOUBLE_XZ) {
+        if (off + 16U > buf_sz) return false;
+        double v[2] = {}; std::memcpy(v, buf + off, 16);
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1])) return false;
+        out = { static_cast<float>(v[0]), 0.0f, static_cast<float>(v[1]) }; return true;
+    }
     if (enc == SwordPosEnc::FIXED1000_XYZ) {
-        int32_t v[3] = {};
-        if (!cli.ReadRaw(a, v, sizeof(v))) return false;
+        if (off + 12U > buf_sz) return false;
+        int32_t v[3] = {}; std::memcpy(v, buf + off, 12);
         out = { v[0] * 0.001f, v[1] * 0.001f, v[2] * 0.001f };
         return std::fabs(out.y) <= 5.0f;
     }
     if (enc == SwordPosEnc::FIXED1000_XZ) {
-        int32_t v[2] = {};
-        if (!cli.ReadRaw(a, v, sizeof(v))) return false;
+        if (off + 8U > buf_sz) return false;
+        int32_t v[2] = {}; std::memcpy(v, buf + off, 8);
         out = { v[0] * 0.001f, 0.0f, v[1] * 0.001f }; return true;
     }
+    if (enc == SwordPosEnc::FIXED10000_XYZ) {
+        if (off + 12U > buf_sz) return false;
+        int32_t v[3] = {}; std::memcpy(v, buf + off, 12);
+        out = { v[0] * 0.0001f, v[1] * 0.0001f, v[2] * 0.0001f };
+        return std::fabs(out.y) <= 5.0f;
+    }
     if (enc == SwordPosEnc::FIXED10000_XZ) {
-        int32_t v[2] = {};
-        if (!cli.ReadRaw(a, v, sizeof(v))) return false;
+        if (off + 8U > buf_sz) return false;
+        int32_t v[2] = {}; std::memcpy(v, buf + off, 8);
         out = { v[0] * 0.0001f, 0.0f, v[1] * 0.0001f }; return true;
     }
     if (enc == SwordPosEnc::FIX64_Q16_XZ) {
-        int64_t v[2] = {};
-        if (!cli.ReadRaw(a, v, sizeof(v))) return false;
+        if (off + 16U > buf_sz) return false;
+        int64_t v[2] = {}; std::memcpy(v, buf + off, 16);
         out = { static_cast<float>(static_cast<double>(v[0]) / 65536.0), 0.0f,
                 static_cast<float>(static_cast<double>(v[1]) / 65536.0) }; return true;
     }
+    if (enc == SwordPosEnc::FIX64_Q32_XZ) {
+        if (off + 16U > buf_sz) return false;
+        int64_t v[2] = {}; std::memcpy(v, buf + off, 16);
+        out = { static_cast<float>(static_cast<double>(v[0]) / 4294967296.0), 0.0f,
+                static_cast<float>(static_cast<double>(v[1]) / 4294967296.0) }; return true;
+    }
     return false;
+}
+
+static bool ReadEncodedSwordPos(const byte_mem::Client& cli, uint64_t elem,
+                                uint32_t sub_ptr_off, uint32_t pos_off,
+                                SwordPosEnc enc, byte_mem::Vec3& out) {
+    if (!IsValidPtr(elem) || enc == SwordPosEnc::NONE) return false;
+    uint64_t base = byte_mem::Client::UntagUserPtr(elem);
+    if (sub_ptr_off > 0U) {
+        uint64_t sub = 0;
+        if (!cli.Read<uint64_t>(base + sub_ptr_off, sub) || !IsValidPtr(sub)) return false;
+        base = byte_mem::Client::UntagUserPtr(sub);
+    }
+    uint8_t raw[24] = {};
+    const uint32_t need = (enc == SwordPosEnc::DOUBLE_XYZ) ? 24U
+                        : (enc == SwordPosEnc::DOUBLE_XZ || enc == SwordPosEnc::FIX64_Q16_XZ || enc == SwordPosEnc::FIX64_Q32_XZ) ? 16U
+                        : (enc == SwordPosEnc::FLOAT_XYZ || enc == SwordPosEnc::FIXED1000_XYZ || enc == SwordPosEnc::FIXED10000_XYZ) ? 12U
+                        : 8U;
+    if (!cli.ReadRaw(base + pos_off, raw, need)) return false;
+    return DecodePosFromBuf(raw, need, 0U, enc, out);
 }
 
 static void ReadDictPtrValues(const byte_mem::Client& cli, uint64_t dict_obj, uint32_t stride, uint32_t val_off,
@@ -2266,13 +2335,11 @@ static void ReadDictPtrValues(const byte_mem::Client& cli, uint64_t dict_obj, ui
 
 // Detects Ling's 4 active Tempest of Blades swords:
 // - Pass 0: Locked real-memory container (auto-discovered via Before-Ult vs Peak-Ult diff!)
-// - Pass 1: Genuine player-owned (kOwner == local_player) ShowEntities inside Ult window (excludes map/dummy IDs!)
-// - Pass 2: Fallback 0-deg World Cross pinned at Ult slam landing
-static void DetectLingSwords(const byte_mem::Client& cli, uint64_t local_player,
-                             const byte_mem::Vec3& self_pos,
-                             const std::vector<uint64_t>& monster_ptrs,
+// - Pass 1 REMOVED: BattleManager::kShowMonsters proven across 3 dumps to contain ONLY map fixtures & Walkie Grass!
+// - Pass 2: Fallback 0-deg World Cross pinned at Ult slam landing (only while real-memory lock is not yet active)
+static void DetectLingSwords(const byte_mem::Client& cli, const byte_mem::Vec3& self_pos,
                              const std::vector<EnemySnap>& enemies,
-                             const OverlayConfig& cfg, int64_t now_ms,
+                             const OverlayConfig& cfg, int64_t now_ms, bool s2_ready,
                              LingSwordTracker& lt, std::vector<LingSwordSnap>& out_swords,
                              std::string& out_source) {
     out_swords.clear();
@@ -2285,7 +2352,7 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t local_player,
         else                     ReadMonoPointerList(cli, lt.mem_lock.container, elems, 64);
         for (uint64_t el : elems) {
             byte_mem::Vec3 pos{};
-            if (!ReadEncodedSwordPos(cli, el, lt.mem_lock.pos_off, lt.mem_lock.pos_enc, pos)) continue;
+            if (!ReadEncodedSwordPos(cli, el, lt.mem_lock.sub_ptr_off, lt.mem_lock.pos_off, lt.mem_lock.pos_enc, pos)) continue;
             const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
             if (dist < 0.75f || dist > 12.0f) continue;
             LingSwordSnap sw{};
@@ -2297,54 +2364,6 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t local_player,
         if (!out_swords.empty()) {
             lt.geo_active = false;
             out_source = "MEM (" + lt.mem_lock.tag + ")";
-        }
-    }
-
-    // Pass 1: Live player-owned ShowEntities ONLY (strictly ownMe == true inside active Ult window)
-    const bool in_ult_window = (lt.ult_cast_ms > 0 && (now_ms - lt.ult_cast_ms) >= 1200 && (now_ms - lt.ult_cast_ms) <= 9500);
-    if (out_swords.empty() && in_ult_window) {
-        for (uint64_t ent : monster_ptrs) {
-            if (!IsValidPtr(ent) || ent == local_player) continue;
-            uint64_t owner = 0;
-            if (!cli.Read<uint64_t>(ent + mlbb::ShowEntity::kOwner, owner)) continue;
-            owner = byte_mem::Client::UntagUserPtr(owner);
-            if (owner == 0ULL || owner != local_player) continue;
-
-            bool dead = false;
-            if (cli.Read<bool>(ent + mlbb::ShowEntity::kDeath, dead) && dead) continue;
-
-            bool is_sol = false, is_bld = false, is_twr = false, is_mtwr = false, is_cat = false, is_wild = false;
-            cli.Read<bool>(ent + mlbb::ShowEntity::kIsSoldier,     is_sol);
-            cli.Read<bool>(ent + mlbb::ShowEntity::kIsBuilding,    is_bld);
-            cli.Read<bool>(ent + mlbb::ShowEntity::kIsTower,       is_twr);
-            cli.Read<bool>(ent + mlbb::ShowEntity::kIsMainTower,   is_mtwr);
-            cli.Read<bool>(ent + mlbb::ShowEntity::kIsCatapult,    is_cat);
-            cli.Read<bool>(ent + mlbb::ShowEntity::kIsWildMonster, is_wild);
-            if (is_sol || is_bld || is_twr || is_mtwr || is_cat || is_wild) continue;
-
-            int32_t eid = 0;
-            cli.Read<int32_t>(ent + mlbb::ShowEntity::kID, eid);
-            // Exclude known map fixtures + Practice Mode dummy/patrol bots
-            if (eid == 2058 || eid == 2072 || eid == 2089 || eid == 2093 ||
-                eid == 2100 || eid == 2101 || eid == 2166 || eid == 2023000) continue;
-
-            byte_mem::Vec3 pos{};
-            if (!ReadSmoothEntityPos(cli, ent, pos)) continue;
-            const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
-            if (dist < 0.75f || dist > 11.5f) continue;
-
-            LingSwordSnap sw{};
-            sw.ent_ptr   = ent;
-            sw.world_pos = pos;
-            sw.dist_m    = dist;
-            sw.from_mem  = true;
-            sw.in_range  = (dist <= cfg.ling_max_range);
-            out_swords.push_back(sw);
-            if (out_swords.size() >= 4U) break;
-        }
-        if (!out_swords.empty()) {
-            lt.geo_active = false;
-            out_source = "MEM (Owned)";
         }
     }
 
@@ -2360,10 +2379,10 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t local_player,
                 const float d_now = std::hypot(lt.geo[gi].pos.x - self_pos.x, lt.geo[gi].pos.z - self_pos.z);
                 const float moved = std::hypot(self_pos.x - lt.pending_dash_from.x, self_pos.z - lt.pending_dash_from.z);
                 const int64_t dt_ms = now_ms - lt.pending_geo_ms;
-                if (d_now <= 2.10f || (moved >= 2.40f && dt_ms >= 135)) {
+                if (d_now <= 2.10f || (moved >= 2.25f && dt_ms >= 135)) {
                     lt.geo[gi].collected = true;
                     lt.pending_geo_idx = -1;
-                } else if (dt_ms >= 230) {
+                } else if (dt_ms >= 260 && s2_ready) {
                     if (moved >= 0.70f || lt.geo[gi].attempts >= 2) lt.geo[gi].collected = true;
                     lt.pending_geo_idx = -1;
                 }
@@ -3999,7 +4018,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.7) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.8) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -4386,11 +4405,14 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
 }
 
 // =========================================================================
-// External Real-Memory Ling Sword Hunter (Before-Ult vs Peak-Ult +1580ms Diff)
-// Scans BM, LBM, SelfLogic, SkillComps, and Bullet/Effect/Trap Manager singletons
+// External Real-Memory Ling Sword Hunter (Stage 3.8 Deep Diff & Auto-Lock)
+// Scans BM, LBM, their depth-1 child Managers, nested Dict->List, SelfLogic,
+// LSkillComp (LogicEffect!), SSkillComp, and SplitMeta Bullet/Effect Managers!
 // =========================================================================
 static void CollectObjContainers(const byte_mem::Client& cli, const char* prefix, uint64_t obj,
-                                 uint32_t max_off, std::vector<ContainerSnapEntry>& out) {
+                                 uint32_t max_off, std::vector<ContainerSnapEntry>& out,
+                                 bool scan_child_mgrs = false, bool unwrap_nested = false,
+                                 std::string* out_child_log = nullptr) {
     if (!IsValidPtr(obj)) return;
     obj = byte_mem::Client::UntagUserPtr(obj);
     const uint32_t count_q = std::min<uint32_t>(max_off / 8U, 192U);
@@ -4399,20 +4421,62 @@ static void CollectObjContainers(const byte_mem::Client& cli, const char* prefix
         const uint32_t chunk = std::min<uint32_t>(64U, count_q - done);
         if (!cli.ReadRaw(obj + 0x10ULL + static_cast<uint64_t>(done) * 8ULL, raw.data() + done, chunk * 8U)) break;
     }
+    int child_scanned = 0;
     for (uint32_t i = 0; i < count_q; ++i) {
         if (!IsValidPtr(raw[i])) continue;
         const uint64_t uv = byte_mem::Client::UntagUserPtr(raw[i]);
         const std::string cn = ReadObjClassName(cli, uv);
         const bool is_list = (cn.find("List") != std::string::npos);
         const bool is_dict = (cn.find("Dictionary") != std::string::npos);
-        if (!is_list && !is_dict) continue;
-        int32_t sz = -1;
-        if (is_list) cli.Read<int32_t>(uv + mlbb::MonoList::kSize, sz);
-        else         cli.Read<int32_t>(uv + 0x20ULL, sz);
-        if (sz < 0 || sz > 2048) continue;
-        char lbl[72];
-        std::snprintf(lbl, sizeof(lbl), "%s+0x%03X", prefix, 0x10U + i * 8U);
-        out.push_back(ContainerSnapEntry{ lbl, uv, is_dict, sz });
+        if (is_list || is_dict) {
+            int32_t sz = -1;
+            if (is_list) cli.Read<int32_t>(uv + mlbb::MonoList::kSize, sz);
+            else         cli.Read<int32_t>(uv + 0x20ULL, sz);
+            if (sz < 0 || sz > 2048) continue;
+            char lbl[72];
+            std::snprintf(lbl, sizeof(lbl), "%s+0x%03X", prefix, 0x10U + i * 8U);
+            out.push_back(ContainerSnapEntry{ lbl, uv, is_dict, sz });
+
+            // Unwrap 1-level nested Dict<K, List<T>> or Dict<K, Dict<K2,V2>>!
+            if (unwrap_nested && is_dict && sz > 0 && sz <= 12) {
+                std::vector<uint64_t> inner_ptrs;
+                ReadDictPtrValues(cli, uv, 24U, 16U, inner_ptrs, 12);
+                for (size_t k = 0; k < inner_ptrs.size(); ++k) {
+                    const std::string icn = ReadObjClassName(cli, inner_ptrs[k]);
+                    const bool il = (icn.find("List") != std::string::npos);
+                    const bool id = (icn.find("Dictionary") != std::string::npos);
+                    if (!il && !id) continue;
+                    int32_t isz = -1;
+                    if (il) cli.Read<int32_t>(inner_ptrs[k] + mlbb::MonoList::kSize, isz);
+                    else    cli.Read<int32_t>(inner_ptrs[k] + 0x20ULL, isz);
+                    if (isz < 0 || isz > 2048) continue;
+                    char ilbl[96];
+                    std::snprintf(ilbl, sizeof(ilbl), "%s[%zu]", lbl, k);
+                    out.push_back(ContainerSnapEntry{ ilbl, inner_ptrs[k], id, isz });
+                }
+            }
+        } else if (scan_child_mgrs && child_scanned < 24 && !cn.empty()) {
+            const bool interesting_mgr =
+                (cn.find("Mgr") != std::string::npos || cn.find("Manager") != std::string::npos ||
+                 cn.find("Bullet") != std::string::npos || cn.find("Effect") != std::string::npos ||
+                 cn.find("Fly") != std::string::npos || cn.find("Trap") != std::string::npos ||
+                 cn.find("Skill") != std::string::npos || cn.find("Field") != std::string::npos ||
+                 cn.find("Summon") != std::string::npos || cn.find("Trigger") != std::string::npos ||
+                 cn.find("Pool") != std::string::npos || cn.find("Ctrl") != std::string::npos ||
+                 cn.find("Sword") != std::string::npos);
+            if (interesting_mgr && cn.find("Music") == std::string::npos && cn.find("Audio") == std::string::npos &&
+                cn.find("UI") == std::string::npos && cn.find("Camera") == std::string::npos) {
+                child_scanned++;
+                char clbl[96];
+                std::snprintf(clbl, sizeof(clbl), "%s+0x%03X(%s)", prefix, 0x10U + i * 8U, cn.c_str());
+                if (out_child_log) {
+                    char mb[128];
+                    std::snprintf(mb, sizeof(mb), "  ChildMgr %s @0x%llx\n", clbl, static_cast<unsigned long long>(uv));
+                    *out_child_log += mb;
+                }
+                CollectObjContainers(cli, clbl, uv, 0x200U, out, false, false, nullptr);
+            }
+        }
     }
 }
 
@@ -4421,38 +4485,37 @@ static void CollectAllSwordSearchContainers(const byte_mem::Client& cli, const M
                                             std::vector<ContainerSnapEntry>& out,
                                             std::string* out_mgr_summary = nullptr) {
     out.clear();
-    CollectObjContainers(cli, "BM",  bm,  0x480U, out);
-    CollectObjContainers(cli, "LBM", lbm, 0x480U, out);
+    CollectObjContainers(cli, "BM",  bm,  0x480U, out, true, true, out_mgr_summary);
+    CollectObjContainers(cli, "LBM", lbm, 0x480U, out, true, true, out_mgr_summary);
 
     uint64_t self_logic = 0;
     if (IsValidPtr(lbm) && cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lbm) + mlbb::LogicBattleManager::kRealSelfPlayer, self_logic) && IsValidPtr(self_logic)) {
         self_logic = byte_mem::Client::UntagUserPtr(self_logic);
         uint64_t lsc = 0;
         if (cli.Read<uint64_t>(self_logic + mlbb::LogicFighter::kSkillComp, lsc) && IsValidPtr(lsc)) {
-            CollectObjContainers(cli, "LSkillComp", lsc, 0x280U, out);
+            CollectObjContainers(cli, "LSkillComp", lsc, 0x280U, out, false, true, nullptr);
         }
-        // Check LogicPlayer fields (+0x10..+0x600) for any List/Dict (e.g. owned bullets/summons/swords!)
-        CollectObjContainers(cli, "SelfLogic", self_logic, 0x5E0U, out);
+        CollectObjContainers(cli, "SelfLogic", self_logic, 0x5E0U, out, false, false, nullptr);
     }
     if (IsValidPtr(local_show)) {
         uint64_t ssc = 0, osc = 0;
         if (cli.Read<uint64_t>(local_show + mlbb::ShowEntity::kSkillComp, ssc) && IsValidPtr(ssc)) {
-            CollectObjContainers(cli, "SSkillComp", ssc, 0x200U, out);
+            CollectObjContainers(cli, "SSkillComp", ssc, 0x200U, out, false, true, nullptr);
         }
         if (cli.Read<uint64_t>(local_show + mlbb::ShowEntity::kOwnSkillComp, osc) && IsValidPtr(osc)) {
-            CollectObjContainers(cli, "SOwnSkill", osc, 0x200U, out);
+            CollectObjContainers(cli, "SOwnSkill", osc, 0x200U, out, false, true, nullptr);
         }
     }
 
-    // Also inspect live singleton instances of discovered Bullet/Effect/Trap/Skill/Summon Managers!
+    // Inspect live singleton instances of SplitMeta Bullet/Effect/Trap/Skill/Summon Managers!
     for (const auto& em : tc.extra_mgrs) {
         uint64_t sf = 0;
         if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(em.second) + tc.static_off, sf) || !IsValidPtr(sf)) continue;
         sf = byte_mem::Client::UntagUserPtr(sf);
-        uint64_t sptrs[10] = {};
+        uint64_t sptrs[12] = {};
         if (!cli.ReadRaw(sf, sptrs, sizeof(sptrs))) continue;
         uint64_t inst = 0;
-        for (int k = 0; k < 10; ++k) {
+        for (int k = 0; k < 12; ++k) {
             if (!IsValidPtr(sptrs[k])) continue;
             const uint64_t cand = byte_mem::Client::UntagUserPtr(sptrs[k]);
             uint64_t ck = 0;
@@ -4462,19 +4525,19 @@ static void CollectAllSwordSearchContainers(const byte_mem::Client& cli, const M
         }
         if (!IsValidPtr(inst)) continue;
         if (out_mgr_summary) {
-            char mb[96];
+            char mb[112];
             std::snprintf(mb, sizeof(mb), "  Mgr %s @0x%llx\n", em.first.c_str(), static_cast<unsigned long long>(inst));
             *out_mgr_summary += mb;
         }
-        CollectObjContainers(cli, em.first.c_str(), inst, 0x200U, out);
+        CollectObjContainers(cli, em.first.c_str(), inst, 0x240U, out, false, true, nullptr);
     }
 }
 
 static bool ProbeElementsForSwordCoords(const byte_mem::Client& cli, const std::vector<uint64_t>& elems,
                                         const byte_mem::Vec3& self_pos,
-                                        uint32_t& out_pos_off, SwordPosEnc& out_enc,
+                                        uint32_t& out_sub_off, uint32_t& out_pos_off, SwordPosEnc& out_enc,
                                         std::string& out_detail) {
-    out_pos_off = 0; out_enc = SwordPosEnc::NONE;
+    out_sub_off = 0; out_pos_off = 0; out_enc = SwordPosEnc::NONE;
     if (elems.size() < 2U) return false;
 
     const size_t n = std::min<size_t>(elems.size(), 16U);
@@ -4489,83 +4552,77 @@ static bool ProbeElementsForSwordCoords(const byte_mem::Client& cli, const std::
     }
     if (valid_n < 2U) return false;
 
-    auto check_offset = [&](uint32_t off, SwordPosEnc enc) -> int {
-        int hits = 0;
-        for (size_t i = 0; i < valid_n; ++i) {
-            float x = 0, y = 0, z = 0;
-            if (enc == SwordPosEnc::FLOAT_XYZ) {
-                if (off + 12U > scan_sz) return 0;
-                std::memcpy(&x, bufs[i].data() + off + 0, 4);
-                std::memcpy(&y, bufs[i].data() + off + 4, 4);
-                std::memcpy(&z, bufs[i].data() + off + 8, 4);
-                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || std::fabs(y) > 4.0f) continue;
-            } else if (enc == SwordPosEnc::FLOAT_XZ) {
-                if (off + 8U > scan_sz) return 0;
-                std::memcpy(&x, bufs[i].data() + off + 0, 4);
-                std::memcpy(&z, bufs[i].data() + off + 4, 4);
-                if (!std::isfinite(x) || !std::isfinite(z)) continue;
-            } else if (enc == SwordPosEnc::FIXED1000_XYZ) {
-                if (off + 12U > scan_sz) return 0;
-                int32_t ix = 0, iy = 0, iz = 0;
-                std::memcpy(&ix, bufs[i].data() + off + 0, 4);
-                std::memcpy(&iy, bufs[i].data() + off + 4, 4);
-                std::memcpy(&iz, bufs[i].data() + off + 8, 4);
-                x = ix * 0.001f; y = iy * 0.001f; z = iz * 0.001f;
-                if (std::fabs(y) > 4.0f) continue;
-            } else if (enc == SwordPosEnc::FIXED1000_XZ) {
-                if (off + 8U > scan_sz) return 0;
-                int32_t ix = 0, iz = 0;
-                std::memcpy(&ix, bufs[i].data() + off + 0, 4);
-                std::memcpy(&iz, bufs[i].data() + off + 4, 4);
-                x = ix * 0.001f; z = iz * 0.001f;
-            } else if (enc == SwordPosEnc::FIXED10000_XZ) {
-                if (off + 8U > scan_sz) return 0;
-                int32_t ix = 0, iz = 0;
-                std::memcpy(&ix, bufs[i].data() + off + 0, 4);
-                std::memcpy(&iz, bufs[i].data() + off + 4, 4);
-                x = ix * 0.0001f; z = iz * 0.0001f;
-            } else if (enc == SwordPosEnc::FIX64_Q16_XZ) {
-                if (off + 16U > scan_sz) return 0;
-                int64_t ix = 0, iz = 0;
-                std::memcpy(&ix, bufs[i].data() + off + 0, 8);
-                std::memcpy(&iz, bufs[i].data() + off + 8, 8);
-                x = static_cast<float>(static_cast<double>(ix) / 65536.0);
-                z = static_cast<float>(static_cast<double>(iz) / 65536.0);
-            } else return 0;
-            if (std::fabs(x) < 0.05f && std::fabs(z) < 0.05f) continue;
-            if (std::fabs(x) > 120.0f || std::fabs(z) > 120.0f) continue;
-            const float d = std::hypot(x - self_pos.x, z - self_pos.z);
-            if (d >= 1.8f && d <= 7.8f) hits++;
-        }
-        return hits;
-    };
-
     const SwordPosEnc encs[] = {
-        SwordPosEnc::FLOAT_XYZ, SwordPosEnc::FIXED1000_XYZ,
-        SwordPosEnc::FLOAT_XZ,  SwordPosEnc::FIXED1000_XZ,
-        SwordPosEnc::FIXED10000_XZ, SwordPosEnc::FIX64_Q16_XZ
+        SwordPosEnc::FLOAT_XYZ,      SwordPosEnc::DOUBLE_XYZ,
+        SwordPosEnc::FIXED1000_XYZ,  SwordPosEnc::FIXED10000_XYZ,
+        SwordPosEnc::FLOAT_XZ,       SwordPosEnc::DOUBLE_XZ,
+        SwordPosEnc::FIXED1000_XZ,   SwordPosEnc::FIXED10000_XZ,
+        SwordPosEnc::FIX64_Q16_XZ,   SwordPosEnc::FIX64_Q32_XZ
     };
-    const char* enc_names[] = { "f32XYZ", "i32XYZ/1k", "f32XZ", "i32XZ/1k", "i32XZ/10k", "fix64Q16XZ" };
-    int best_hits = 0;
-    int best_ei = -1;
-    uint32_t best_off = 0;
+    const char* enc_names[] = {
+        "f32XYZ", "f64XYZ", "i32XYZ/1k", "i32XYZ/10k",
+        "f32XZ", "f64XZ", "i32XZ/1k", "i32XZ/10k", "q16XZ", "q32XZ"
+    };
 
-    for (uint32_t off = 0x10U; off + 8U <= scan_sz; off += 4U) {
-        for (int ei = 0; ei < 6; ++ei) {
-            if (encs[ei] == SwordPosEnc::FIX64_Q16_XZ && (off & 7U) != 0U) continue;
-            const int h = check_offset(off, encs[ei]);
-            if (h >= 3 && h > best_hits) {
-                best_hits = h; best_off = off; best_ei = ei;
+    auto scan_buf_set = [&](const std::vector<std::vector<uint8_t>>& bset, size_t cnt, size_t bsz,
+                            uint32_t& best_off, int& best_ei, int& best_hits) {
+        best_hits = 0; best_ei = -1; best_off = 0;
+        for (uint32_t off = 0x10U; off + 8U <= bsz; off += 4U) {
+            for (int ei = 0; ei < 10; ++ei) {
+                const bool need8 = (encs[ei] == SwordPosEnc::DOUBLE_XYZ || encs[ei] == SwordPosEnc::DOUBLE_XZ ||
+                                    encs[ei] == SwordPosEnc::FIX64_Q16_XZ || encs[ei] == SwordPosEnc::FIX64_Q32_XZ);
+                if (need8 && (off & 7U) != 0U) continue;
+                int hits = 0;
+                for (size_t i = 0; i < cnt; ++i) {
+                    byte_mem::Vec3 p{};
+                    if (!DecodePosFromBuf(bset[i].data(), bsz, off, encs[ei], p)) continue;
+                    if (std::fabs(p.x) < 0.05f && std::fabs(p.z) < 0.05f) continue;
+                    if (std::fabs(p.x) > 120.0f || std::fabs(p.z) > 120.0f) continue;
+                    const float d = std::hypot(p.x - self_pos.x, p.z - self_pos.z);
+                    if (d >= 1.8f && d <= 7.8f) hits++;
+                }
+                if (hits >= 3 && hits > best_hits) {
+                    best_hits = hits; best_off = off; best_ei = ei;
+                }
             }
         }
-    }
+    };
+
+    // 1. Check inline coordinates directly on elements
+    uint32_t best_off = 0; int best_ei = -1, best_hits = 0;
+    scan_buf_set(bufs, valid_n, scan_sz, best_off, best_ei, best_hits);
     if (best_hits >= 3 && best_ei >= 0) {
-        out_pos_off = best_off;
-        out_enc = encs[best_ei];
+        out_sub_off = 0; out_pos_off = best_off; out_enc = encs[best_ei];
         char db[160];
-        std::snprintf(db, sizeof(db), "MATCH off=+0x%X enc=%s hits=%d/%zu", best_off, enc_names[best_ei], best_hits, valid_n);
+        std::snprintf(db, sizeof(db), "MATCH inline +0x%X enc=%s hits=%d/%zu", best_off, enc_names[best_ei], best_hits, valid_n);
         out_detail = db;
         return true;
+    }
+
+    // 2. Check 1-level sub-object pointers (e.g. LogicEffect->m_Pos / m_Target / m_ShowObj / Transform)
+    const size_t sub_sz = 0x180U;
+    for (uint32_t soff = 0x10U; soff + 8U <= 0x180U; soff += 8U) {
+        std::vector<std::vector<uint8_t>> sbufs;
+        sbufs.reserve(valid_n);
+        for (size_t i = 0; i < valid_n; ++i) {
+            uint64_t sp = 0;
+            std::memcpy(&sp, bufs[i].data() + soff, 8);
+            if (!IsValidPtr(sp)) continue;
+            std::vector<uint8_t> sb(sub_sz, 0U);
+            if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(sp), sb.data(), static_cast<uint32_t>(sub_sz))) {
+                sbufs.push_back(std::move(sb));
+            }
+        }
+        if (sbufs.size() < 3U) continue;
+        uint32_t poff = 0; int pei = -1, phits = 0;
+        scan_buf_set(sbufs, sbufs.size(), sub_sz, poff, pei, phits);
+        if (phits >= 3 && pei >= 0) {
+            out_sub_off = soff; out_pos_off = poff; out_enc = encs[pei];
+            char db[160];
+            std::snprintf(db, sizeof(db), "MATCH sub+0x%X->+0x%X enc=%s hits=%d/%zu", soff, poff, enc_names[pei], phits, sbufs.size());
+            out_detail = db;
+            return true;
+        }
     }
     return false;
 }
@@ -4580,43 +4637,66 @@ static void RunPeakUltSwordDiscovery(const byte_mem::Client& cli, const MlbbType
                   self_pos.x, self_pos.y, self_pos.z, s2_cd, ult_cd, tc.extra_mgrs.size());
     oss << hb;
 
-    // 1. Probe SelfLogic for exact Logic-layer coordinate encoding (float vs int32/1k vs int32/10k vs Fix64)!
+    // 1. Deep probe SelfLogic (+0x10..+0x800 + 1-level sub-ptrs) across ALL 10 encodings to identify MLBB Logic pos format!
+    const SwordPosEnc all_encs[] = {
+        SwordPosEnc::FLOAT_XYZ, SwordPosEnc::DOUBLE_XYZ, SwordPosEnc::FIXED1000_XYZ, SwordPosEnc::FIXED10000_XYZ,
+        SwordPosEnc::FLOAT_XZ,  SwordPosEnc::DOUBLE_XZ,  SwordPosEnc::FIXED1000_XZ,  SwordPosEnc::FIXED10000_XZ,
+        SwordPosEnc::FIX64_Q16_XZ, SwordPosEnc::FIX64_Q32_XZ
+    };
+    const char* all_names[] = {
+        "f32XYZ", "f64XYZ", "i32XYZ/1k", "i32XYZ/10k",
+        "f32XZ", "f64XZ", "i32XZ/1k", "i32XZ/10k", "q16XZ", "q32XZ"
+    };
     uint64_t self_logic = 0;
     if (IsValidPtr(lbm) && cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lbm) + mlbb::LogicBattleManager::kRealSelfPlayer, self_logic) && IsValidPtr(self_logic)) {
-        uint8_t slb[0x360] = {};
-        if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(self_logic), slb, sizeof(slb))) {
+        self_logic = byte_mem::Client::UntagUserPtr(self_logic);
+        std::vector<uint8_t> slb(0x800U, 0U);
+        bool sl_ok = true;
+        for (uint32_t off = 0; off < 0x800U; off += 0x200U) {
+            if (!cli.ReadRaw(self_logic + off, slb.data() + off, 0x200U)) { sl_ok = false; break; }
+        }
+        if (sl_ok) {
             int lhits = 0;
-            for (uint32_t off = 0x10U; off + 12U <= sizeof(slb) && lhits < 6; off += 4U) {
-                float fx = 0, fz = 0;
-                std::memcpy(&fx, slb + off, 4); std::memcpy(&fz, slb + off + 8, 4);
-                if (std::isfinite(fx) && std::isfinite(fz) && std::hypot(fx - self_pos.x, fz - self_pos.z) <= 0.6f) {
-                    char b[96]; std::snprintf(b, sizeof(b), "  SelfLogicPos +0x%03X f32XYZ=(%.2f,%.2f)\n", off, fx, fz);
-                    oss << b; lhits++; continue;
+            for (uint32_t off = 0x10U; off + 8U <= 0x800U && lhits < 8; off += 4U) {
+                for (int ei = 0; ei < 10 && lhits < 8; ++ei) {
+                    const bool need8 = (ei == 1 || ei == 5 || ei == 8 || ei == 9);
+                    if (need8 && (off & 7U) != 0U) continue;
+                    byte_mem::Vec3 p{};
+                    if (DecodePosFromBuf(slb.data(), slb.size(), off, all_encs[ei], p) &&
+                        std::hypot(p.x - self_pos.x, p.z - self_pos.z) <= 0.75f) {
+                        char b[112];
+                        std::snprintf(b, sizeof(b), "  SelfLogicPos +0x%03X %s=(%.2f,%.2f)\n", off, all_names[ei], p.x, p.z);
+                        oss << b; lhits++; break;
+                    }
                 }
-                int32_t ix = 0, iz = 0;
-                std::memcpy(&ix, slb + off, 4); std::memcpy(&iz, slb + off + 8, 4);
-                if (std::hypot(ix * 0.001f - self_pos.x, iz * 0.001f - self_pos.z) <= 0.6f) {
-                    char b[96]; std::snprintf(b, sizeof(b), "  SelfLogicPos +0x%03X i32XYZ/1k=(%.2f,%.2f)\n", off, ix * 0.001f, iz * 0.001f);
-                    oss << b; lhits++; continue;
-                }
-                if (std::hypot(ix * 0.0001f - self_pos.x, iz * 0.0001f - self_pos.z) <= 0.6f) {
-                    char b[96]; std::snprintf(b, sizeof(b), "  SelfLogicPos +0x%03X i32XYZ/10k=(%.2f,%.2f)\n", off, ix * 0.0001f, iz * 0.0001f);
-                    oss << b; lhits++; continue;
-                }
-                std::memcpy(&iz, slb + off + 4, 4);
-                if (std::hypot(ix * 0.001f - self_pos.x, iz * 0.001f - self_pos.z) <= 0.6f) {
-                    char b[96]; std::snprintf(b, sizeof(b), "  SelfLogicPos +0x%03X i32XZ/1k=(%.2f,%.2f)\n", off, ix * 0.001f, iz * 0.001f);
-                    oss << b; lhits++; continue;
-                }
-                if (std::hypot(ix * 0.0001f - self_pos.x, iz * 0.0001f - self_pos.z) <= 0.6f) {
-                    char b[96]; std::snprintf(b, sizeof(b), "  SelfLogicPos +0x%03X i32XZ/10k=(%.2f,%.2f)\n", off, ix * 0.0001f, iz * 0.0001f);
-                    oss << b; lhits++; continue;
+            }
+            if (lhits == 0) {
+                // Check 1-level sub-object pointers on SelfLogic (+0x10..+0x580)
+                for (uint32_t soff = 0x10U; soff + 8U <= 0x580U && lhits < 6; soff += 8U) {
+                    uint64_t sp = 0; std::memcpy(&sp, slb.data() + soff, 8);
+                    if (!IsValidPtr(sp)) continue;
+                    uint8_t sb[0x140] = {};
+                    if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(sp), sb, sizeof(sb))) continue;
+                    for (uint32_t off = 0x10U; off + 8U <= sizeof(sb) && lhits < 6; off += 4U) {
+                        for (int ei = 0; ei < 10; ++ei) {
+                            const bool need8 = (ei == 1 || ei == 5 || ei == 8 || ei == 9);
+                            if (need8 && (off & 7U) != 0U) continue;
+                            byte_mem::Vec3 p{};
+                            if (DecodePosFromBuf(sb, sizeof(sb), off, all_encs[ei], p) &&
+                                std::hypot(p.x - self_pos.x, p.z - self_pos.z) <= 0.75f) {
+                                char b[144];
+                                std::snprintf(b, sizeof(b), "  SelfLogicSub +0x%03X('%s')->+0x%02X %s=(%.2f,%.2f)\n",
+                                              soff, ReadObjClassName(cli, sp).c_str(), off, all_names[ei], p.x, p.z);
+                                oss << b; lhits++; break;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 2. Collect ALL containers across BM, LBM, SelfLogic, SkillComps, and Extra Managers + diff vs Ult+0ms!
+    // 2. Collect ALL containers (BM, LBM, child managers, nested Dict->List, SkillComps, Extra Managers) + diff vs Ult+0ms!
     std::string mgr_sum;
     std::vector<ContainerSnapEntry> peak;
     CollectAllSwordSearchContainers(cli, tc, bm, lbm, local_show, peak, &mgr_sum);
@@ -4626,7 +4706,8 @@ static void RunPeakUltSwordDiscovery(const byte_mem::Client& cli, const MlbbType
         auto it = lt.pre_ult_sizes.find(c.obj_ptr);
         const int32_t old_sz = (it != lt.pre_ult_sizes.end()) ? it->second : -1;
         const int32_t delta  = (old_sz >= 0) ? (c.size - old_sz) : c.size;
-        const bool interesting = (delta >= 1 && delta <= 24) || (c.size > 0 && c.label.find("BM+0x0") == std::string::npos);
+        const bool is_grown  = (delta >= 1 && delta <= 24);
+        const bool interesting = is_grown || (c.size > 0 && c.label.find("BM+0x0") == std::string::npos);
         if (!interesting) continue;
 
         std::vector<uint64_t> elems;
@@ -4646,15 +4727,15 @@ static void RunPeakUltSwordDiscovery(const byte_mem::Client& cli, const MlbbType
         }
 
         std::string el_cls = (!elems.empty()) ? ReadObjClassName(cli, elems[0]) : "";
-        char lb[180];
+        char lb[192];
         std::snprintf(lb, sizeof(lb), "  %s %s sz=%d (was=%d, d=%+d) ptrs=%zu elem0='%s'\n",
                       c.label.c_str(), c.is_dict ? "Dict" : "List", c.size, old_sz, delta, elems.size(), el_cls.c_str());
         oss << lb;
 
-        // If this container grew by +2..+8 (or holds 3..8 elements), auto-probe elements for live 4-sword coords!
-        if (!elems.empty() && ((delta >= 2 && delta <= 12) || (c.size >= 3 && c.size <= 8 && old_sz == 0))) {
-            uint32_t poff = 0; SwordPosEnc penc = SwordPosEnc::NONE; std::string det;
-            if (ProbeElementsForSwordCoords(cli, elems, self_pos, poff, penc, det)) {
+        // Probe grown containers (including LSkillComp+0x110!) inline + 1-level sub-ptr across ALL 10 encodings!
+        if (!elems.empty() && ((delta >= 2 && delta <= 16) || (c.size >= 3 && c.size <= 12 && old_sz == 0))) {
+            uint32_t soff = 0, poff = 0; SwordPosEnc penc = SwordPosEnc::NONE; std::string det;
+            if (ProbeElementsForSwordCoords(cli, elems, self_pos, soff, poff, penc, det)) {
                 oss << "    >>> SWORD AUTO-LOCKED: " << det << "\n";
                 if (!lt.mem_lock.valid || delta == 4) {
                     lt.mem_lock.valid        = true;
@@ -4662,18 +4743,41 @@ static void RunPeakUltSwordDiscovery(const byte_mem::Client& cli, const MlbbType
                     lt.mem_lock.is_dict      = c.is_dict;
                     lt.mem_lock.dict_stride  = d_stride;
                     lt.mem_lock.dict_val_off = d_voff;
+                    lt.mem_lock.sub_ptr_off  = soff;
                     lt.mem_lock.pos_off      = poff;
                     lt.mem_lock.pos_enc      = penc;
                     lt.mem_lock.tag          = c.label;
+                }
+            } else if (delta >= 2 && delta <= 12) {
+                // Dump compact element summary (class + first non-zero ptr fields) so we can read exact layout in 1 shot!
+                const size_t dump_k = std::min<size_t>(elems.size(), 6U);
+                for (size_t ei = 0; ei < dump_k; ++ei) {
+                    uint64_t ef[14] = {};
+                    cli.ReadRaw(elems[ei] + 0x10ULL, ef, sizeof(ef));
+                    char eb[192];
+                    std::snprintf(eb, sizeof(eb), "    [%zu] 0x%llx '%s' i32=(%d,%d,%d,%d)",
+                                  ei, static_cast<unsigned long long>(elems[ei]), ReadObjClassName(cli, elems[ei]).c_str(),
+                                  static_cast<int32_t>(ef[0] & 0xFFFFFFFFULL), static_cast<int32_t>(ef[0] >> 32),
+                                  static_cast<int32_t>(ef[1] & 0xFFFFFFFFULL), static_cast<int32_t>(ef[1] >> 32));
+                    oss << eb;
+                    int pcnt = 0;
+                    for (int fi = 0; fi < 14 && pcnt < 4; ++fi) {
+                        if (!IsValidPtr(ef[fi])) continue;
+                        const std::string pcn = ReadObjClassName(cli, ef[fi]);
+                        if (pcn.empty()) continue;
+                        char pb[64];
+                        std::snprintf(pb, sizeof(pb), " +0x%02X='%s'", 0x10 + fi * 8, pcn.c_str());
+                        oss << pb; pcnt++;
+                    }
+                    oss << "\n";
                 }
             }
         }
     }
 
-    // List all discovered extra manager class names for visibility
     if (!tc.extra_mgrs.empty()) {
-        oss << "  DiscoveredMgrClasses:";
-        for (size_t i = 0; i < tc.extra_mgrs.size() && i < 24U; ++i) {
+        oss << "  DiscoveredMgrClasses(" << tc.extra_mgrs.size() << "):";
+        for (size_t i = 0; i < tc.extra_mgrs.size() && i < 32U; ++i) {
             oss << " " << tc.extra_mgrs[i].first;
         }
         oss << "\n";
@@ -5735,7 +5839,7 @@ static void ReaderThreadMain() {
                 }
             }
             // Run Before-Ult vs Peak-Ult (+1580ms) Diff & Real-Memory Sword Auto-Lock right as all 4 swords land!
-            if (ling_rt.ult_peak_snap && (track_now_ms - ling_rt.ult_cast_ms) >= 1580) {
+            if (ling_rt.ult_peak_snap && (track_now_ms - ling_rt.ult_cast_ms) >= 1550) {
                 ling_rt.ult_peak_snap = false;
                 RunPeakUltSwordDiscovery(cli, tc, bm, lbm, local_player, ws.self_pos,
                                          ws.ling_s2_cd, ws.ling_ult_cd, ling_rt);
@@ -5746,14 +5850,12 @@ static void ReaderThreadMain() {
             const bool test_s2  = g_eng.ling_test_s2_req.exchange(false, std::memory_order_acq_rel);
 
             if (hero_ok) {
-                DetectLingSwords(cli, local_player, ws.self_pos,
-                                 monster_ptrs, ws.enemies, cfg, track_now_ms,
+                DetectLingSwords(cli, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                  ling_rt, ws.ling_swords, ws.ling_source_txt);
                 if (trig_req && ws.ling_swords.empty() && cfg.ling_geo_fallback) {
                     ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg,
                                           track_now_ms, track_now_ms);
-                    DetectLingSwords(cli, local_player, ws.self_pos,
-                                     monster_ptrs, ws.enemies, cfg, track_now_ms,
+                    DetectLingSwords(cli, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                      ling_rt, ws.ling_swords, ws.ling_source_txt);
                 }
             } else {
@@ -7313,7 +7415,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 3.7 · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 3.8 · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
