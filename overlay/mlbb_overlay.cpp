@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.2 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.3 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -94,7 +94,7 @@ namespace mlbb_ext {
     }
 }
 
-static constexpr int kConfigVersion = 215;
+static constexpr int kConfigVersion = 216;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -161,7 +161,7 @@ struct OverlayConfig {
     float ling_s2_y_norm     = 0.694f;
     float ling_btn_x_norm    = 0.560f;// Floating 1-tap SWORD button anchor
     float ling_btn_y_norm    = 0.520f;
-    int   ling_drag_px       = 110;   // S2 directional drag radius (px)
+    int   ling_drag_px       = 130;   // S2 directional drag radius (px)
     int   ling_dash_delay_ms = 60;    // Minimum delay between S2 dashes (ms)
     float ling_max_range     = 10.0f; // Max S2 reach to a sword (m)
     int   ling_ult_delay_ms  = 1520;  // Ult slam recovery gate (ms)
@@ -740,15 +740,15 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "ling_auto_dash") c.ling_auto_dash = (iv != 0);
         else if (k == "ling_show_esp") c.ling_show_esp = (iv != 0);
         else if (k == "ling_only_ling") c.ling_only_ling = (iv != 0);
-        else if (k == "ling_geo_fallback" && ver >= 213) c.ling_geo_fallback = (iv != 0);
+        else if (k == "ling_geo_fallback" && ver >= 216) c.ling_geo_fallback = (iv != 0);
         else if (k == "ling_trigger_btn") c.ling_trigger_btn = (iv != 0);
         else if (k == "ling_s2_x_norm" && ver >= 212) c.ling_s2_x_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "ling_s2_y_norm" && ver >= 212) c.ling_s2_y_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "ling_btn_x_norm") c.ling_btn_x_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "ling_btn_y_norm") c.ling_btn_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "ling_drag_px") c.ling_drag_px = std::clamp(iv, 60, 180);
+        else if (k == "ling_drag_px" && ver >= 216) c.ling_drag_px = std::clamp(iv, 90, 180);
         else if (k == "ling_dash_delay_ms" && ver >= 214) c.ling_dash_delay_ms = std::clamp(iv, 40, 300);
-        else if (k == "ling_max_range" && ver >= 213) c.ling_max_range = std::clamp(fv, 4.0f, 11.5f);
+        else if (k == "ling_max_range" && ver >= 216) c.ling_max_range = std::clamp(fv, 5.5f, 11.5f);
         else if (k == "ling_ult_delay_ms" && ver >= 211) c.ling_ult_delay_ms = std::clamp(iv, 1000, 2200);
         else if (k == "ling_geo_radius" && ver >= 211) c.ling_geo_radius = std::clamp(fv, 2.8f, 5.5f);
         else if (k == "ling_geo_angle_deg" && ver >= 211) c.ling_geo_angle_deg = std::clamp(fv, 0.0f, 90.0f);
@@ -1086,22 +1086,23 @@ public:
         push_ev(EV_SYN, SYN_REPORT, 0);
         if (!write_pkt(evs, n)) return false;
 
-        ::usleep(fast_ling ? 10000 : 16000);
+        ::usleep(fast_ling ? 16000 : 18000);
 
-        // Clamp drag radius so DragCast NEVER enters MLBB's top-right X Cancel circle (y < 0.32)!
-        float eff_drag = std::clamp(drag_px, 55.0f, 180.0f);
+        // Enforce >= 95px drag radius to cleanly exit MLBB's ~50px skill-joystick deadzone on high-DPI screens,
+        // while clamping upward drags so DragCast NEVER enters MLBB's top-right X Cancel circle (y < 0.33)!
+        float eff_drag = std::clamp(drag_px, 95.0f, 180.0f);
         if (uy_dir < -0.15f) {
-            const float max_up = std::max(55.0f, (btn_y_norm * sh) - (0.33f * sh));
+            const float max_up = std::max(85.0f, (btn_y_norm * sh) - (0.33f * sh));
             eff_drag = std::min(eff_drag, max_up / (-uy_dir));
         }
 
-        // 2. Smooth directional drag outward along exact isotropic aim vector
+        // 2. Smooth directional drag outward along exact isotropic aim vector (55ms fast_ling = 3+ Unity frames @60Hz!)
         const float dx_norm = (ux_dir * eff_drag) / sw;
         const float dy_norm = (uy_dir * eff_drag) / sh;
-        const float steps_fast[2] = { 0.52f, 1.00f };
+        const float steps_fast[3] = { 0.45f, 0.80f, 1.00f };
         const float steps_norm[4] = { 0.30f, 0.62f, 0.88f, 1.00f };
         const float* sp = fast_ling ? steps_fast : steps_norm;
-        const int    sc = fast_ling ? 2 : 4;
+        const int    sc = fast_ling ? 3 : 4;
         for (int si = 0; si < sc; ++si) {
             const float t = sp[si];
             int rxt = 0, ryt = 0;
@@ -1114,9 +1115,9 @@ public:
             if (is_phys_) push_ev(EV_ABS, ABS_MT_SLOT, std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7));
             push_ev(EV_SYN, SYN_REPORT, 0);
             write_pkt(evs, n);
-            ::usleep(fast_ling ? 5000 : 10000);
+            ::usleep(fast_ling ? 9000 : 10000);
         }
-        ::usleep(fast_ling ? 6000 : 12000);
+        ::usleep(fast_ling ? 12000 : 14000);
 
         // 3. Atomic UP (fires skillshot!)
         const bool sdown = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
@@ -1817,14 +1818,18 @@ static CamGroundBasis ComputeCameraGroundBasis(const Mat4& vp, bool rm,
                                                const byte_mem::Vec3& self_pos,
                                                float sw, float sh) {
     CamGroundBasis out{};
-    float sx0 = 0, sy0 = 0, w0 = 0, sxx = 0, syx = 0, wx = 0, sxz = 0, syz = 0, wz = 0;
-    const byte_mem::Vec3 px{ self_pos.x + 2.0f, self_pos.y, self_pos.z };
-    const byte_mem::Vec3 pz{ self_pos.x, self_pos.y, self_pos.z + 2.0f };
-    if (!ProjectMat4(vp, rm, self_pos, sw, sh, sx0, sy0, w0) ||
-        !ProjectMat4(vp, rm, px,       sw, sh, sxx, syx, wx) ||
-        !ProjectMat4(vp, rm, pz,       sw, sh, sxz, syz, wz)) return out;
-    const float a = (sxx - sx0) * 0.5f, b = (sxz - sx0) * 0.5f;
-    const float c = (syx - sy0) * 0.5f, d = (syz - sy0) * 0.5f;
+    float sx_xp = 0, sy_xp = 0, w_xp = 0, sx_xm = 0, sy_xm = 0, w_xm = 0;
+    float sx_zp = 0, sy_zp = 0, w_zp = 0, sx_zm = 0, sy_zm = 0, w_zm = 0;
+    const byte_mem::Vec3 pxp{ self_pos.x + 0.5f, self_pos.y, self_pos.z };
+    const byte_mem::Vec3 pxm{ self_pos.x - 0.5f, self_pos.y, self_pos.z };
+    const byte_mem::Vec3 pzp{ self_pos.x, self_pos.y, self_pos.z + 0.5f };
+    const byte_mem::Vec3 pzm{ self_pos.x, self_pos.y, self_pos.z - 0.5f };
+    if (!ProjectMat4(vp, rm, pxp, sw, sh, sx_xp, sy_xp, w_xp) ||
+        !ProjectMat4(vp, rm, pxm, sw, sh, sx_xm, sy_xm, w_xm) ||
+        !ProjectMat4(vp, rm, pzp, sw, sh, sx_zp, sy_zp, w_zp) ||
+        !ProjectMat4(vp, rm, pzm, sw, sh, sx_zm, sy_zm, w_zm)) return out;
+    const float a = (sx_xp - sx_xm), b = (sx_zp - sx_zm);
+    const float c = (sy_xp - sy_xm), d = (sy_zp - sy_zm);
     const float det = a * d - b * c;
     if (!std::isfinite(det) || std::fabs(det) < 1e-4f) return out;
     // Screen RIGHT (1, 0) -> ground (d, -c)/det ; Screen UP (0, -1) -> ground (b, -a)/det
@@ -2576,37 +2581,42 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
             lt.ClearLatched();
             lt.first_sword_ms = 0;
         } else {
-            // Check pass-through pickup on EVERY uncollected blade (catches fast S2 dashes + walking pickups!)
+            // Check real-hitbox pickup on uncollected blades (MLBB sword pickup radius is ~1.15m; never delete on miss!)
             for (int i = 0; i < lt.latched_count; ++i) {
                 if (lt.latched[i].collected) continue;
                 const float d_now = std::hypot(lt.latched[i].pos.x - self_pos.x, lt.latched[i].pos.z - self_pos.z);
                 const float d_seg = lt.has_prev_self ? DistPointToSegXZ(prev_pos, self_pos, lt.latched[i].pos) : d_now;
-                if (d_now <= 1.75f || d_seg <= 1.65f) {
+                const bool direct_walk_hit = (d_now <= 1.05f);
+                const bool dash_reset_hit  = s2_ready && (d_now <= 1.35f || d_seg <= 1.25f);
+                if (direct_walk_hit || dash_reset_hit) {
                     lt.latched[i].collected = true;
                     if (lt.pending_latch_idx == i) {
                         lt.pending_latch_idx   = -1;
-                        // Brief 55ms settle so Ling finishes Dash #N's slide before computing Dash #N+1's vector!
-                        lt.pickup_settle_until = now_ms + 55;
+                        // 75ms slide-settle so Ling finishes Dash #N before aiming Dash #N+1 from true landing spot!
+                        lt.pickup_settle_until = now_ms + 75;
                     }
                 }
             }
 
-            // Timeout / retry handling for in-flight dash to pending_latch_idx
+            // S2-CD-verified dash completion (NEVER delete a missed sword when S2 went on cooldown!)
             if (lt.pending_latch_idx >= 0 && lt.pending_latch_idx < lt.latched_count) {
                 const int li = lt.pending_latch_idx;
                 if (lt.latched[li].collected) {
                     lt.pending_latch_idx = -1;
                 } else {
                     const float moved = std::hypot(self_pos.x - lt.pending_latch_from.x, self_pos.z - lt.pending_latch_from.z);
+                    const float d_dash_seg = DistPointToSegXZ(lt.pending_latch_from, self_pos, lt.latched[li].pos);
                     const int64_t dt_ms = now_ms - lt.pending_latch_ms;
-                    if (dt_ms >= 185 && moved >= 2.15f) {
-                        // Ling completed a full S2 dash toward this sword (even if server pos jumped past 1.75m) -> advance!
+                    if (dt_ms >= 130 && !s2_ready) {
+                        // S2 went on cooldown -> confirmed MISS! Keep diamond alive on screen so we can re-dash when S2 returns!
+                        lt.pending_latch_idx = -1;
+                    } else if (dt_ms >= 150 && moved >= 2.0f && s2_ready && d_dash_seg <= 1.45f) {
+                        // Full S2 dash passed within 1.45m AND S2 stayed ready (reset!) -> confirmed pickup!
                         lt.latched[li].collected = true;
                         lt.pending_latch_idx     = -1;
-                        lt.pickup_settle_until   = now_ms + 30;
-                    } else if (dt_ms >= 230 && s2_ready) {
-                        // Dash didn't move Ling (e.g. slight slam lock / CC) -> allow 1 retry, then advance!
-                        if (lt.latched[li].attempts >= 2) lt.latched[li].collected = true;
+                        lt.pickup_settle_until   = now_ms + 55;
+                    } else if (dt_ms >= 260) {
+                        // Dash timed out or got eaten by slam recovery -> release flight lock WITHOUT deleting the sword!
                         lt.pending_latch_idx = -1;
                     }
                 }
@@ -4286,7 +4296,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.2) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.3) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -6157,8 +6167,8 @@ static void ReaderThreadMain() {
             if (hero_ok) {
                 DetectLingSwords(cli, lbm, prev_self_p, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                  ling_rt, ws.ling_swords, ws.ling_source_txt);
-                // Only arm optional GEO fallback if 0 real id==8452 blades appeared by Ult + delay + 140ms!
-                const int64_t geo_arm_ms = static_cast<int64_t>(cfg.ling_ult_delay_ms) + 140;
+                // Only arm optional GEO fallback if 0 real id==8452 blades appeared by Ult + delay + 550ms!
+                const int64_t geo_arm_ms = static_cast<int64_t>(cfg.ling_ult_delay_ms) + 550;
                 if (ling_rt.ult_pending_lnd && (track_now_ms - ling_rt.ult_cast_ms) >= geo_arm_ms) {
                     ling_rt.ult_pending_lnd = false;
                     ling_rt.dash_unlock_ms  = ling_rt.ult_cast_ms + cfg.ling_ult_delay_ms;
@@ -6205,9 +6215,9 @@ static void ReaderThreadMain() {
             const int64_t sw_age_ms  = (ling_rt.latched_at_ms > 0) ? (track_now_ms - ling_rt.latched_at_ms) : 0;
             const bool ring_dragging = g_eng.calib_ring_dragging.load(std::memory_order_relaxed);
             const bool cast_busy     = g_eng.ling_cast_busy.load(std::memory_order_acquire);
-            // Fire Dash #1 right after all 4 blades latch (>= 25ms, or immediately at 15ms once 4/4 latched!)
+            // Wait 90ms after latching so Ling finishes Ult slam recovery (prevents Dash #1 being eaten!)
             const bool mem_landed    = ling_rt.latched_active &&
-                                       ((ling_rt.latched_count >= 4 && sw_age_ms >= 15) || sw_age_ms >= 35) &&
+                                       (sw_age_ms >= 90) &&
                                        (ws.self_pos.y <= 2.2f);
             const bool dash_unlocked = (target_sw != nullptr) &&
                                        (target_sw->from_mem ? mem_landed : (track_now_ms >= ling_rt.dash_unlock_ms));
@@ -6249,9 +6259,10 @@ static void ReaderThreadMain() {
                 float d_sx = 0.85f, d_sy = -0.52f;
                 bool dir_ok = test_s2;
                 if (target_sw != nullptr && ws.cam.valid) {
-                    // Compensate for 35ms walking momentum (when user holds left movement stick) so S2 goes dead-center!
-                    const float px = ws.self_pos.x + ling_rt.self_vx * 0.035f;
-                    const float pz = ws.self_pos.z + ling_rt.self_vz * 0.035f;
+                    // Compensate for walking momentum ONLY when walking (never contaminate right after an S2 dash!)
+                    const float lead_t = (since_dash >= 220) ? 0.035f : 0.0f;
+                    const float px = ws.self_pos.x + ling_rt.self_vx * lead_t;
+                    const float pz = ws.self_pos.z + ling_rt.self_vz * lead_t;
                     const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh);
                     if (WorldDirToIsotropicJoy(cb, target_sw->world_pos.x - px, target_sw->world_pos.z - pz, d_sx, d_sy)) {
                         dir_ok = true;
@@ -7596,8 +7607,8 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
                 DrawSectionHeader("LING S2 DASH & SWORD TUNING", cw, S, cfg);
                 DrawSliderIntRow("##l_dly",  "Dash Interval (ms)", &cfg.ling_dash_delay_ms, 40, 300, "%d ms", cw, S, cfg, g_eng.scroll_l);
-                DrawSliderFloatRow("##l_rng","Max Sword Reach",    &cfg.ling_max_range, 4.0f, 11.5f, "%.1f m", cw, S, cfg, g_eng.scroll_l);
-                DrawSliderIntRow("##l_px",   "S2 Drag Radius (px)",&cfg.ling_drag_px, 60, 180, "%d px", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderFloatRow("##l_rng","Max Sword Reach",    &cfg.ling_max_range, 5.5f, 11.5f, "%.1f m", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##l_px",   "S2 Drag Radius (px)",&cfg.ling_drag_px, 90, 180, "%d px", cw, S, cfg, g_eng.scroll_l);
                 if (cfg.ling_geo_fallback) {
                     DrawSliderIntRow("##l_udly", "Ult Land Delay (ms)", &cfg.ling_ult_delay_ms, 1200, 2100, "%d ms", cw, S, cfg, g_eng.scroll_l);
                     DrawSliderFloatRow("##l_grad","Sword Radius (3.6m)", &cfg.ling_geo_radius, 2.8f, 5.2f, "%.2f m", cw, S, cfg, g_eng.scroll_l);
@@ -7789,7 +7800,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.2 · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.3 · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
