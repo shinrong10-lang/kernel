@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.4 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.5 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -94,21 +94,21 @@ namespace mlbb_ext {
     }
 }
 
-static constexpr int kConfigVersion = 210;
+static constexpr int kConfigVersion = 211;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
 
 enum StudioThemeId {
-    THEME_FRIEREN_DAWN = 0,
-    THEME_FRIEREN_SKY = 1,
-    THEME_FRIEREN_NIGHT = 2,
-    THEME_CHRONICLE_AMBER = 3,
-    THEME_WINTER_SNOW = 4,
-    THEME_EMERALD_GLADE = 5,
-    THEME_WHITE_SKY = 6,
-    THEME_SAKURA = 7,
-    THEME_COUNT = 8
+    THEME_STRAWBERRY_SODA = 0,
+    THEME_FRIEREN_NIGHT   = 1,
+    THEME_FRIEREN_DAWN    = 2,
+    THEME_FRIEREN_SKY     = 3,
+    THEME_CHRONICLE_AMBER = 4,
+    THEME_WINTER_SNOW     = 5,
+    THEME_EMERALD_GLADE   = 6,
+    THEME_WHITE_SKY       = 7,
+    THEME_COUNT           = 8
 };
 
 struct RuntimeProfile {
@@ -128,8 +128,9 @@ struct RuntimeProfile {
 struct OverlayConfig {
     bool  menu_open          = false;
     int   active_page        = 0; // 0=Home, 1=Visuals, 2=Ling, 3=Retri, 4=Room, 5=Bots, 6=Radar, 7=Settings
-    int   theme_id           = THEME_FRIEREN_NIGHT;
-    float ui_alpha           = 0.96f;
+    int   theme_id           = THEME_STRAWBERRY_SODA;
+    float ui_alpha           = 0.97f;
+    bool  ui_compact         = true; // Compact retro rows (matches Strawberry Soda style)
     bool  streamproof        = true; // Protected Layer ON by default
     int   pill_mode          = 0;    // 0=Full, 1=Stealth Dot, 2=Ghost Zone
     int   touch_rot_override = -1;   // -1=Auto, 0..3
@@ -163,9 +164,9 @@ struct OverlayConfig {
     int   ling_drag_px       = 110;   // S2 directional drag radius (px)
     int   ling_dash_delay_ms = 110;   // Minimum delay between S2 dashes (ms)
     float ling_max_range     = 6.8f;  // Max S2 reach to a sword (m)
-    int   ling_ult_delay_ms  = 1450;  // Geo fallback: airborne time after Ult before swords land (ms)
-    float ling_geo_radius    = 4.15f; // Geo fallback: 4-sword spawn radius around landing point (m)
-    float ling_geo_angle_deg = 45.0f; // Geo fallback: world XZ cross orientation offset (0..90 deg)
+    int   ling_ult_delay_ms  = 1620;  // Geo fallback: airborne + slam recovery after Ult (ms)
+    float ling_geo_radius    = 3.60f; // Geo fallback: verified MLBB 4-sword radius around landing (m)
+    float ling_geo_angle_deg = 0.0f;  // Geo fallback: exact MLBB world 0-deg (+X,+Z,-X,-Z = screen X!)
 
     // External Room Info (Ported from jni/MLBB_RoomInfo.h — Draft/Loading + Live Battle)
     bool  room_show_badge    = false; // Floating compact top lobby verdict badge (Bots / Humans / WarmRank)
@@ -211,7 +212,7 @@ struct OverlayConfig {
 
     bool SameAs(const OverlayConfig& o) const {
         return menu_open == o.menu_open && active_page == o.active_page &&
-               theme_id == o.theme_id && ui_alpha == o.ui_alpha &&
+               theme_id == o.theme_id && ui_alpha == o.ui_alpha && ui_compact == o.ui_compact &&
                streamproof == o.streamproof && pill_mode == o.pill_mode &&
                touch_rot_override == o.touch_rot_override && show_touch_dot == o.show_touch_dot &&
                esp_enabled == o.esp_enabled && esp_enemy_callout == o.esp_enemy_callout &&
@@ -556,6 +557,7 @@ struct EngineState {
     LingDashLogEntry  cast_log[8]{};
     int               cast_log_head  = 0;
     int               cast_log_count = 0;
+    std::string       peak_ult_diag; // Auto-captured at Ult+2.1s while 4 swords are on the ground
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -632,6 +634,7 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "cfg_ver=%d\n", kConfigVersion);
     std::fprintf(f, "theme_id=%d\n", c.theme_id);
     std::fprintf(f, "ui_alpha=%.3f\n", c.ui_alpha);
+    std::fprintf(f, "ui_compact=%d\n", c.ui_compact ? 1 : 0);
     std::fprintf(f, "protected_layer=%d\n", c.streamproof ? 1 : 0);
     std::fprintf(f, "pill_mode=%d\n", c.pill_mode);
     std::fprintf(f, "touch_rot=%d\n", c.touch_rot_override);
@@ -715,8 +718,9 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         const std::string& k = kv.first;
         const int iv = std::atoi(kv.second.c_str());
         const float fv = static_cast<float>(std::atof(kv.second.c_str()));
-        if (k == "theme_id") c.theme_id = std::clamp(iv, 0, THEME_COUNT - 1);
+        if (k == "theme_id" && ver >= 211) c.theme_id = std::clamp(iv, 0, THEME_COUNT - 1);
         else if (k == "ui_alpha") c.ui_alpha = std::clamp(fv, 0.55f, 1.0f);
+        else if (k == "ui_compact") c.ui_compact = (iv != 0);
         else if (k == "protected_layer") c.streamproof = (iv != 0);
         else if (k == "pill_mode") c.pill_mode = std::clamp(iv, 0, 2);
         else if (k == "touch_rot") c.touch_rot_override = std::clamp(iv, -1, 3);
@@ -742,9 +746,9 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "ling_drag_px") c.ling_drag_px = std::clamp(iv, 60, 180);
         else if (k == "ling_dash_delay_ms") c.ling_dash_delay_ms = std::clamp(iv, 40, 300);
         else if (k == "ling_max_range") c.ling_max_range = std::clamp(fv, 4.0f, 9.5f);
-        else if (k == "ling_ult_delay_ms") c.ling_ult_delay_ms = std::clamp(iv, 1000, 2000);
-        else if (k == "ling_geo_radius") c.ling_geo_radius = std::clamp(fv, 3.2f, 5.5f);
-        else if (k == "ling_geo_angle_deg") c.ling_geo_angle_deg = std::clamp(fv, 0.0f, 90.0f);
+        else if (k == "ling_ult_delay_ms" && ver >= 211) c.ling_ult_delay_ms = std::clamp(iv, 1000, 2200);
+        else if (k == "ling_geo_radius" && ver >= 211) c.ling_geo_radius = std::clamp(fv, 2.8f, 5.5f);
+        else if (k == "ling_geo_angle_deg" && ver >= 211) c.ling_geo_angle_deg = std::clamp(fv, 0.0f, 90.0f);
         else if (k == "room_show_badge") c.room_show_badge = (iv != 0);
         else if (k == "esp_jungle_callout") c.esp_jungle_callout = (iv != 0);
         else if (k == "esp_boss_only") c.esp_boss_only = (iv != 0);
@@ -1991,7 +1995,10 @@ static HeroCooldowns ReadHeroCooldowns(const byte_mem::Client& cli, uint64_t her
         const bool is_retri_sum = (summon_spell_id == 20020 || (summon_spell_id >= 23850 && summon_spell_id <= 23853));
         const bool is_spell = (is_retri_sum && is_retri_key) || (summon_spell_id > 0 && key == summon_spell_id);
         const int32_t rem100 = (key >= 100 && key < 20000) ? (key % 100) : -1;
-        const bool is_skill = (rem100 == 10 || rem100 == 20 || rem100 == 30);
+        const bool is_s1  = (rem100 >= 10 && rem100 <= 19);
+        const bool is_s2  = (rem100 >= 20 && rem100 <= 29);
+        const bool is_ult = (rem100 >= 30 && rem100 <= 39);
+        const bool is_skill = (is_s1 || is_s2 || is_ult);
         if (!is_spell && !is_skill) continue;
         uint32_t cf[4] = {};
         if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(raw_ents[i].val) + 0x10ULL, cf, sizeof(cf))) continue;
@@ -2000,10 +2007,10 @@ static HeroCooldowns ReadHeroCooldowns(const byte_mem::Client& cli, uint64_t her
             const uint64_t end_ms = static_cast<uint64_t>(cf[3]) + static_cast<uint64_t>(cf[1]);
             if (end_ms > static_cast<uint64_t>(frame_ms)) rem_s = static_cast<float>(end_ms - static_cast<uint64_t>(frame_ms)) * 0.001f;
         }
-        if (is_spell)          out.spell_sec = std::max(out.spell_sec, rem_s);
-        else if (rem100 == 10) out.s1_sec    = std::max(out.s1_sec, rem_s);
-        else if (rem100 == 20) out.s2_sec    = std::max(out.s2_sec, rem_s);
-        else if (rem100 == 30) out.ult_sec   = std::max(out.ult_sec, rem_s);
+        if (is_spell)   out.spell_sec = std::max(out.spell_sec, rem_s);
+        else if (is_s1) out.s1_sec    = std::max(out.s1_sec, rem_s);
+        else if (is_s2) out.s2_sec    = std::max(out.s2_sec, rem_s);
+        else if (is_ult)out.ult_sec   = std::max(out.ult_sec, rem_s);
     }
     return out;
 }
@@ -2099,11 +2106,17 @@ struct LingSwordTracker {
     bool    ult_was_ready   = false;
     bool    ult_inited      = false;
     bool    ult_pending_lnd = false;
+    bool    ult_peak_snap   = false;
     int64_t ult_cast_ms     = 0;
     int64_t geo_expire_ms   = 0;
-    struct GeoSword { byte_mem::Vec3 pos{}; bool collected = false; };
+    struct GeoSword { byte_mem::Vec3 pos{}; bool collected = false; int attempts = 0; };
     GeoSword geo[4]{};
     bool    geo_active      = false;
+
+    // Smart Geo-Dash Confirmation (retries if Ult slam recovery ate Dash #1!)
+    int            pending_geo_idx = -1;
+    int64_t        pending_geo_ms  = 0;
+    byte_mem::Vec3 pending_dash_from{};
 
     // Auto-discovered BattleManager extra list cache (if swords live outside kShowMonsters)
     uint64_t discovered_bm_list_off = 0;
@@ -2115,9 +2128,10 @@ struct LingSwordTracker {
     int64_t  last_dashed_ms  = 0;
 
     void Reset() {
-        ult_was_ready = ult_inited = ult_pending_lnd = geo_active = false;
-        ult_cast_ms = geo_expire_ms = last_extra_probe_ms = last_dashed_ms = 0;
+        ult_was_ready = ult_inited = ult_pending_lnd = ult_peak_snap = geo_active = false;
+        ult_cast_ms = geo_expire_ms = last_extra_probe_ms = last_dashed_ms = pending_geo_ms = 0;
         discovered_bm_list_off = discovered_pos_off = last_dashed_ptr = 0;
+        pending_geo_idx = -1;
         for (int i = 0; i < 4; ++i) geo[i] = GeoSword{};
     }
 
@@ -2127,9 +2141,11 @@ struct LingSwordTracker {
             const float a = base_rad + static_cast<float>(i) * 1.5707963268f;
             geo[i].pos = byte_mem::Vec3{ center.x + std::cos(a) * radius, center.y, center.z + std::sin(a) * radius };
             geo[i].collected = false;
+            geo[i].attempts = 0;
         }
+        pending_geo_idx = -1;
         geo_active = true;
-        geo_expire_ms = now_ms + 8200; // Tempest of Blades swords last 8s
+        geo_expire_ms = now_ms + 8000; // Tempest of Blades swords last 8s
     }
 };
 
@@ -2270,15 +2286,31 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t bm, uint64_t 
         }
     }
 
-    // Pass 3: Ult-triggered 4-sword geometric fallback (when enabled & no live memory swords yet)
+    // Pass 3: Ult-triggered 4-sword geometric fallback (world 0-deg cross = exact MLBB 1:30/10:30/7:30/4:30!)
     if (out_swords.empty() && cfg.ling_geo_fallback && lt.geo_active) {
         if (now_ms > lt.geo_expire_ms) {
             lt.geo_active = false;
+            lt.pending_geo_idx = -1;
         } else {
+            // Confirm whether the last S2 dash actually moved Ling to the targeted geo sword!
+            if (lt.pending_geo_idx >= 0 && lt.pending_geo_idx < 4) {
+                const int gi = lt.pending_geo_idx;
+                const float d_now = std::hypot(lt.geo[gi].pos.x - self_pos.x, lt.geo[gi].pos.z - self_pos.z);
+                const float moved = std::hypot(self_pos.x - lt.pending_dash_from.x, self_pos.z - lt.pending_dash_from.z);
+                const int64_t dt_ms = now_ms - lt.pending_geo_ms;
+                if (d_now <= 1.85f || (moved >= 2.0f && dt_ms >= 90)) {
+                    lt.geo[gi].collected = true;
+                    lt.pending_geo_idx = -1;
+                } else if (dt_ms >= 200) {
+                    // If slam recovery ate Dash #1 (moved < 0.7m), retry once; otherwise mark done to avoid looping
+                    if (moved >= 0.70f || lt.geo[gi].attempts >= 2) lt.geo[gi].collected = true;
+                    lt.pending_geo_idx = -1;
+                }
+            }
             for (int i = 0; i < 4; ++i) {
                 if (lt.geo[i].collected) continue;
                 const float d = std::hypot(lt.geo[i].pos.x - self_pos.x, lt.geo[i].pos.z - self_pos.z);
-                if (d <= 1.55f) {
+                if (d <= 1.85f) {
                     lt.geo[i].collected = true;
                     continue;
                 }
@@ -2291,7 +2323,7 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t bm, uint64_t 
                 out_swords.push_back(sw);
             }
             if (out_swords.empty()) lt.geo_active = false;
-            else out_source = "GEO (Ult Cross)";
+            else out_source = "GEO (0° Cross)";
         }
     }
 
@@ -3906,7 +3938,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.4) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.5) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -4041,6 +4073,14 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                 std::fprintf(f, "  BM+0x%03X: 0x%llx Class='%s' sz=%d elem0='%s'\n",
                              0x10 + i * 8, static_cast<unsigned long long>(uv), cn.c_str(), sz, el_cn.c_str());
             }
+        }
+    }
+
+    {
+        std::string peak_copy;
+        { std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx); peak_copy = g_eng.peak_ult_diag; }
+        if (!peak_copy.empty()) {
+            std::fprintf(f, "\n--- Peak-Ult Auto Memory Snapshot (Captured @ Ult+2.1s) ---\n%s", peak_copy.c_str());
         }
     }
 
@@ -5305,13 +5345,15 @@ static void ReaderThreadMain() {
         if (cfg.ling_enabled && ws.has_self) {
             const bool hero_ok = (!cfg.ling_only_ling) || ws.is_ling_hero || (cached_self_hero_id == 0);
 
-            // Detect Ling Ult (S3) cast transition via ShowCoolDownComp (ready -> >= 8s CD) for geometric fallback
+            // Detect Ling Ult (S3) cast transition via ShowCoolDownComp (ready -> >= 6s CD) for geometric fallback
             if (hero_ok && self_cds.valid) {
                 const bool ult_rdy = (self_cds.ult_sec <= 0.25f);
-                if (ling_rt.ult_inited && ling_rt.ult_was_ready && !ult_rdy && self_cds.ult_sec >= 8.0f) {
+                if (ling_rt.ult_inited && ling_rt.ult_was_ready && !ult_rdy && self_cds.ult_sec >= 6.0f) {
                     ling_rt.ult_cast_ms = track_now_ms;
                     ling_rt.ult_pending_lnd = true;
+                    ling_rt.ult_peak_snap = true;
                     ling_rt.geo_active = false;
+                    ling_rt.pending_geo_idx = -1;
                 }
                 ling_rt.ult_was_ready = ult_rdy;
                 ling_rt.ult_inited = true;
@@ -5321,6 +5363,62 @@ static void ReaderThreadMain() {
                 if (cfg.ling_geo_fallback) {
                     ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg, track_now_ms);
                 }
+            }
+            // Auto-capture live BattleManager Lists/Dicts + nearby entities in RAM @ Ult+2.1s while 4 swords are alive!
+            if (ling_rt.ult_peak_snap && (track_now_ms - ling_rt.ult_cast_ms) >= 2100) {
+                ling_rt.ult_peak_snap = false;
+                std::ostringstream oss;
+                char hb[128];
+                std::snprintf(hb, sizeof(hb), "Self=(%.2f,%.2f) S2_CD=%.2fs ULT_CD=%.2fs\n",
+                              ws.self_pos.x, ws.self_pos.z, ws.ling_s2_cd, ws.ling_ult_cd);
+                oss << hb;
+                uint64_t bmf[62] = {};
+                if (IsValidPtr(bm) && cli.ReadRaw(bm + 0x10ULL, bmf, sizeof(bmf))) {
+                    for (int i = 0; i < 62; ++i) {
+                        if (!IsValidPtr(bmf[i])) continue;
+                        const uint64_t uv = byte_mem::Client::UntagUserPtr(bmf[i]);
+                        const std::string cn = ReadObjClassName(cli, uv);
+                        if (cn.find("List") == std::string::npos && cn.find("Dictionary") == std::string::npos) continue;
+                        int32_t sz = 0; std::string el_cn;
+                        if (cn.find("List") != std::string::npos) {
+                            cli.Read<int32_t>(uv + mlbb::MonoList::kSize, sz);
+                            uint64_t items = 0, first = 0;
+                            if (sz > 0 && cli.Read<uint64_t>(uv + mlbb::MonoList::kItems, items) && IsValidPtr(items) &&
+                                cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(items) + mlbb::MonoList::kArrayFirstElement, first) && IsValidPtr(first)) {
+                                el_cn = ReadObjClassName(cli, first);
+                            }
+                        } else {
+                            cli.Read<int32_t>(uv + 0x20ULL, sz);
+                        }
+                        if (sz > 0) {
+                            char lb[160];
+                            std::snprintf(lb, sizeof(lb), "  BM+0x%03X %s sz=%d elem0='%s'\n", 0x10 + i * 8, cn.c_str(), sz, el_cn.c_str());
+                            oss << lb;
+                        }
+                    }
+                }
+                int nd = 0;
+                for (uint64_t m : monster_ptrs) {
+                    bool sol = false, bld = false, twr = false, mtwr = false, cat = false, wild = false;
+                    cli.Read<bool>(m + mlbb::ShowEntity::kIsSoldier, sol);
+                    cli.Read<bool>(m + mlbb::ShowEntity::kIsBuilding, bld);
+                    cli.Read<bool>(m + mlbb::ShowEntity::kIsTower, twr);
+                    cli.Read<bool>(m + mlbb::ShowEntity::kIsMainTower, mtwr);
+                    cli.Read<bool>(m + mlbb::ShowEntity::kIsCatapult, cat);
+                    cli.Read<bool>(m + mlbb::ShowEntity::kIsWildMonster, wild);
+                    if (sol || bld || twr || mtwr || cat || wild) continue;
+                    byte_mem::Vec3 mp{};
+                    if (!ReadSmoothEntityPos(cli, m, mp)) continue;
+                    const float d = DistXZ(ws.self_pos, mp);
+                    if (d > 16.0f) continue;
+                    char mb[160];
+                    std::snprintf(mb, sizeof(mb), "  Ent 0x%llx '%s' d=%.2fm Pos=(%.2f,%.2f)\n",
+                                  static_cast<unsigned long long>(m), ReadObjClassName(cli, m).c_str(), d, mp.x, mp.z);
+                    oss << mb;
+                    if (++nd >= 16) break;
+                }
+                std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx);
+                g_eng.peak_ult_diag = oss.str();
             }
 
             // Manual 1-tap SWORD trigger: if no swords active yet & geo fallback ON, spawns a 4-sword cross around self!
@@ -5341,12 +5439,13 @@ static void ReaderThreadMain() {
                 ws.ling_source_txt = "NOT LING";
             }
 
-            // Find best reachable sword (#1 in ordered chain, skipping a sword we literally just dashed at < 180ms ago)
+            // Find best reachable sword (#1 in ordered chain, skipping swords still mid-dash)
             const LingSwordSnap* target_sw = nullptr;
             for (const auto& sw_it : ws.ling_swords) {
                 if (!sw_it.in_range) continue;
                 if (sw_it.from_mem && sw_it.ent_ptr == ling_rt.last_dashed_ptr &&
                     (track_now_ms - ling_rt.last_dashed_ms) < 180) continue;
+                if (!sw_it.from_mem && ling_rt.pending_geo_idx >= 0) continue;
                 target_sw = &sw_it;
                 break;
             }
@@ -5374,7 +5473,11 @@ static void ReaderThreadMain() {
                             ling_rt.last_dashed_ptr = target_sw->ent_ptr;
                             ling_rt.last_dashed_ms  = track_now_ms;
                         } else if (target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
-                            ling_rt.geo[target_sw->ent_ptr - 1ULL].collected = true;
+                            const int gi = static_cast<int>(target_sw->ent_ptr - 1ULL);
+                            ling_rt.pending_geo_idx   = gi;
+                            ling_rt.pending_geo_ms    = track_now_ms;
+                            ling_rt.pending_dash_from = ws.self_pos;
+                            ling_rt.geo[gi].attempts++;
                         }
                     }
                     LingDashJob job{};
@@ -5437,7 +5540,7 @@ static void ReaderThreadMain() {
 }
 
 // =========================================================================
-// StudioUI Helpers & Theme Palettes (Zero Blur, Crisp Rounded Cards)
+// Strawberry Soda / Aurora-Style Retro Pixel Theme Engine (Zero External PNGs)
 // =========================================================================
 static inline ImFont* SafeBodyFont() { return g_eng.body_font ? g_eng.body_font : ImGui::GetFont(); }
 static inline ImFont* SafeTitleFont() { return g_eng.title_font ? g_eng.title_font : SafeBodyFont(); }
@@ -5457,25 +5560,120 @@ static inline ImU32 WithAlphaU32(ImU32 col, float a) {
     return (col & 0x00FFFFFFu) | (ua << 24);
 }
 
-static inline bool IsDarkStudioTheme(int id) { return id != THEME_WHITE_SKY; }
+struct RetroPalette {
+    ImU32 body_bg;
+    ImU32 chrome_bg;    // Header, sidebar, footer
+    ImU32 row_bg;
+    ImU32 row_hi;       // Active/hovered row tint
+    ImU32 border;       // Main pastel outer border
+    ImU32 border_dark;  // Pixel outline shadow
+    ImU32 accent;       // Primary accent (chips, active tab bar, sliders)
+    ImU32 accent_soft;  // Secondary label highlight
+    ImU32 toggle_on;    // Mint-green active toggle track
+    ImU32 toggle_off;   // Off toggle track
+    ImU32 close_bg;     // Coral-pink [x] button
+    ImU32 ink;
+    ImU32 muted;
+};
 
-static inline ImU32 ThemeAccentCol(int id) {
+static inline RetroPalette GetRetroPalette(int id) {
     switch (id) {
-        case THEME_FRIEREN_DAWN:    return IM_COL32(92, 168, 255, 255);
-        case THEME_FRIEREN_SKY:     return IM_COL32(229, 32, 48, 255);
-        case THEME_FRIEREN_NIGHT:   return IM_COL32(158, 122, 255, 255);
-        case THEME_CHRONICLE_AMBER: return IM_COL32(242, 164, 56, 255);
-        case THEME_WINTER_SNOW:     return IM_COL32(72, 204, 238, 255);
-        case THEME_EMERALD_GLADE:   return IM_COL32(64, 214, 146, 255);
-        case THEME_WHITE_SKY:       return IM_COL32(59, 130, 246, 255);
-        case THEME_SAKURA:          return IM_COL32(244, 102, 164, 255);
-        default:                    return IM_COL32(158, 122, 255, 255);
+        case THEME_STRAWBERRY_SODA:
+            return {
+                IM_COL32(36, 22, 30, 255),   // body_bg (#24161E)
+                IM_COL32(28, 17, 23, 255),   // chrome_bg (#1C1117)
+                IM_COL32(52, 33, 43, 255),   // row_bg (#34212B)
+                IM_COL32(70, 42, 56, 255),   // row_hi
+                IM_COL32(246, 166, 198, 255),// border (pastel strawberry pink)
+                IM_COL32(16, 8, 13, 255),    // border_dark
+                IM_COL32(236, 94, 144, 255), // accent (strawberry soda pink)
+                IM_COL32(248, 174, 202, 255),// accent_soft
+                IM_COL32(118, 242, 184, 255),// toggle_on (signature mint green!)
+                IM_COL32(66, 45, 56, 255),   // toggle_off
+                IM_COL32(234, 106, 134, 255),// close_bg
+                IM_COL32(252, 242, 246, 255),// ink
+                IM_COL32(196, 158, 174, 255) // muted
+            };
+        case THEME_FRIEREN_NIGHT:
+            return {
+                IM_COL32(20, 19, 32, 255),   IM_COL32(15, 14, 25, 255),
+                IM_COL32(32, 30, 50, 255),   IM_COL32(46, 42, 72, 255),
+                IM_COL32(174, 148, 255, 255),IM_COL32(10, 9, 18, 255),
+                IM_COL32(152, 118, 255, 255),IM_COL32(198, 178, 255, 255),
+                IM_COL32(116, 240, 184, 255),IM_COL32(48, 45, 70, 255),
+                IM_COL32(232, 98, 128, 255), IM_COL32(246, 246, 255, 255),
+                IM_COL32(162, 160, 196, 255)
+            };
+        case THEME_FRIEREN_DAWN:
+            return {
+                IM_COL32(17, 24, 36, 255),   IM_COL32(12, 18, 28, 255),
+                IM_COL32(28, 38, 56, 255),   IM_COL32(38, 54, 78, 255),
+                IM_COL32(128, 196, 255, 255),IM_COL32(8, 12, 20, 255),
+                IM_COL32(86, 168, 255, 255), IM_COL32(164, 214, 255, 255),
+                IM_COL32(108, 238, 180, 255),IM_COL32(42, 54, 74, 255),
+                IM_COL32(232, 96, 122, 255), IM_COL32(242, 248, 255, 255),
+                IM_COL32(152, 174, 202, 255)
+            };
+        case THEME_FRIEREN_SKY:
+            return {
+                IM_COL32(20, 18, 22, 255),   IM_COL32(14, 12, 16, 255),
+                IM_COL32(34, 28, 34, 255),   IM_COL32(52, 36, 44, 255),
+                IM_COL32(242, 96, 118, 255), IM_COL32(8, 6, 10, 255),
+                IM_COL32(229, 52, 78, 255),  IM_COL32(252, 148, 164, 255),
+                IM_COL32(114, 240, 180, 255),IM_COL32(52, 42, 50, 255),
+                IM_COL32(229, 52, 78, 255),  IM_COL32(250, 244, 246, 255),
+                IM_COL32(180, 152, 162, 255)
+            };
+        case THEME_CHRONICLE_AMBER:
+            return {
+                IM_COL32(28, 22, 18, 255),   IM_COL32(21, 16, 13, 255),
+                IM_COL32(44, 34, 26, 255),   IM_COL32(62, 46, 34, 255),
+                IM_COL32(248, 190, 96, 255), IM_COL32(12, 8, 6, 255),
+                IM_COL32(242, 164, 56, 255), IM_COL32(255, 210, 134, 255),
+                IM_COL32(118, 238, 176, 255),IM_COL32(60, 48, 38, 255),
+                IM_COL32(232, 104, 112, 255),IM_COL32(255, 248, 238, 255),
+                IM_COL32(198, 174, 146, 255)
+            };
+        case THEME_WINTER_SNOW:
+            return {
+                IM_COL32(16, 26, 34, 255),   IM_COL32(12, 20, 27, 255),
+                IM_COL32(26, 40, 52, 255),   IM_COL32(36, 56, 72, 255),
+                IM_COL32(118, 224, 248, 255),IM_COL32(8, 14, 20, 255),
+                IM_COL32(72, 204, 238, 255), IM_COL32(158, 236, 255, 255),
+                IM_COL32(116, 242, 186, 255),IM_COL32(40, 58, 70, 255),
+                IM_COL32(236, 104, 128, 255),IM_COL32(242, 252, 255, 255),
+                IM_COL32(154, 190, 206, 255)
+            };
+        case THEME_EMERALD_GLADE:
+            return {
+                IM_COL32(16, 28, 24, 255),   IM_COL32(11, 21, 18, 255),
+                IM_COL32(26, 44, 37, 255),   IM_COL32(36, 62, 52, 255),
+                IM_COL32(110, 236, 174, 255),IM_COL32(8, 14, 12, 255),
+                IM_COL32(64, 214, 146, 255), IM_COL32(154, 246, 202, 255),
+                IM_COL32(118, 244, 186, 255),IM_COL32(40, 60, 52, 255),
+                IM_COL32(236, 104, 126, 255),IM_COL32(242, 255, 248, 255),
+                IM_COL32(154, 198, 178, 255)
+            };
+        case THEME_WHITE_SKY:
+            return {
+                IM_COL32(248, 242, 246, 255),IM_COL32(240, 230, 236, 255),
+                IM_COL32(255, 250, 252, 255),IM_COL32(248, 228, 238, 255),
+                IM_COL32(232, 120, 162, 255),IM_COL32(180, 140, 158, 255),
+                IM_COL32(232, 92, 144, 255), IM_COL32(204, 72, 122, 255),
+                IM_COL32(72, 214, 148, 255), IM_COL32(214, 198, 208, 255),
+                IM_COL32(236, 98, 128, 255), IM_COL32(42, 26, 36, 255),
+                IM_COL32(128, 96, 114, 255)
+            };
+        default:
+            return GetRetroPalette(THEME_STRAWBERRY_SODA);
     }
 }
 
+static inline ImU32 ThemeAccentCol(int id) { return GetRetroPalette(id).accent; }
+
 static inline const char* ThemeName(int id) {
     static const char* kNames[THEME_COUNT] = {
-        "Ocean", "Obsidian", "Violet", "Amber", "Frost", "Emerald", "Light", "Sakura"
+        "Strawberry Soda", "Violet", "Ocean", "Obsidian", "Amber", "Frost", "Emerald", "Milk Pink"
     };
     return kNames[std::clamp(id, 0, THEME_COUNT - 1)];
 }
@@ -5484,6 +5682,99 @@ static inline ImU32 HpColorFromPct(float pct) {
     if (pct > 0.55f) return IM_COL32(62, 232, 132, 255);
     if (pct > 0.28f) return IM_COL32(252, 194, 52, 255);
     return IM_COL32(246, 56, 86, 255);
+}
+
+// Procedural Retro Pixel-Art Chibi Cats (drawn crisp with zero external images!)
+static void DrawPixelSprite(ImDrawList* d, ImVec2 origin, float px, const char* const* rows, int h,
+                            const ImU32* cmap, float alpha) {
+    for (int r = 0; r < h; ++r) {
+        const char* row = rows[r];
+        for (int c = 0; row[c] != '\0'; ++c) {
+            const char ch = row[c];
+            if (ch == '.' || ch == ' ') continue;
+            int idx = -1;
+            if (ch >= '0' && ch <= '9') idx = ch - '0';
+            if (idx < 0) continue;
+            const ImU32 col = WithAlphaU32(cmap[idx], alpha);
+            d->AddRectFilled(ImVec2(origin.x + c * px, origin.y + r * px),
+                             ImVec2(origin.x + (c + 1) * px, origin.y + (r + 1) * px), col);
+        }
+    }
+}
+
+static void DrawPopCatMascot(ImDrawList* d, ImVec2 origin, float px, float alpha) {
+    static const char* kCat[11] = {
+        ".00.....00.",
+        "0140...0410",
+        "01100000110",
+        "01111111110",
+        "01011111010",
+        "01311311310",
+        "01113331110",
+        "02111311120",
+        ".021111120.",
+        ".011111110.",
+        "..0000000.."
+    };
+    const ImU32 pal[5] = {
+        IM_COL32(34, 18, 24, 255),
+        IM_COL32(252, 232, 206, 255),
+        IM_COL32(226, 188, 154, 255),
+        IM_COL32(246, 124, 158, 255),
+        IM_COL32(244, 178, 196, 255)
+    };
+    DrawPixelSprite(d, origin, px, kCat, 11, pal, alpha);
+}
+
+static void DrawTabbyCatRoof(ImDrawList* d, ImVec2 origin, float px, float alpha) {
+    static const char* kLoaf[9] = {
+        ".00......00.",
+        "0120....0210",
+        "011000000110",
+        "011111111110",
+        "010111111010",
+        "013112211310",
+        "021111111120",
+        "022111111220",
+        ".0000000000."
+    };
+    const ImU32 pal[5] = {
+        IM_COL32(30, 24, 38, 255),
+        IM_COL32(246, 250, 255, 255),
+        IM_COL32(158, 196, 238, 255),
+        IM_COL32(248, 156, 186, 255),
+        IM_COL32(255, 255, 255, 255)
+    };
+    DrawPixelSprite(d, origin, px, kLoaf, 9, pal, alpha);
+}
+
+static void DrawGoldCatRoof(ImDrawList* d, ImVec2 origin, float px, float alpha) {
+    static const char* kMini[10] = {
+        "..00..00..",
+        ".01100110.",
+        "0111111110",
+        "0101111010",
+        "0111331110",
+        "0211111120",
+        "0442222440",
+        "0444224440",
+        ".04400440.",
+        "..00..00.."
+    };
+    const ImU32 pal[5] = {
+        IM_COL32(28, 22, 30, 255),
+        IM_COL32(255, 222, 108, 255),
+        IM_COL32(236, 178, 68, 255),
+        IM_COL32(246, 126, 156, 255),
+        IM_COL32(96, 166, 244, 255)
+    };
+    DrawPixelSprite(d, origin, px, kMini, 10, pal, alpha);
+}
+
+static void DrawDashedHLine(ImDrawList* d, float x0, float x1, float y, ImU32 col, float dash, float gap, float thick = 1.2f) {
+    for (float x = x0; x < x1; x += (dash + gap)) {
+        d->AddLine(ImVec2(x, y), ImVec2(std::min(x1, x + dash), y), col, thick);
+    }
 }
 
 // =========================================================================
@@ -5941,7 +6232,7 @@ static void DrawRetriAndLingControls(const WorldSnapshot& ws, OverlayConfig& cfg
 }
 
 // =========================================================================
-// StudioUI Widgets + Dual-Pane Control Center + Dynamic Island
+// Strawberry Soda / Aurora-Style Retro Widgets + Sidebar Control Center
 // =========================================================================
 static inline bool IsScrollSafeTap(const TouchScrollState& st) {
     return !st.dragging && !st.suppress_clicks && ImGui::IsItemHovered() && ImGui::IsMouseReleased(0);
@@ -5995,85 +6286,128 @@ static void UpdateSmoothTouchScroll(TouchScrollState& st, ImVec2 pane_pos, ImVec
 
 static void DrawSectionHeader(const char* title, float w, float S, const OverlayConfig& cfg) {
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 ink = WithAlphaU32(IsDarkStudioTheme(cfg.theme_id) ? IM_COL32(244, 247, 255, 255) : IM_COL32(24, 30, 44, 255), op);
+    const RetroPalette pal = GetRetroPalette(cfg.theme_id);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* d = ImGui::GetWindowDrawList();
-    const float h = 30.0f * S, cy = p.y + h * 0.5f;
-    d->AddRectFilled(ImVec2(p.x, cy - 8.0f * S), ImVec2(p.x + 4.5f * S, cy + 8.0f * S), WithAlphaU32(acc, op), 2.5f);
-    const ImVec2 ts = CalcFontSz(title, 13.8f * S, true);
-    DrawUiText(d, ImVec2(p.x + 12.0f * S, cy - ts.y * 0.5f), 13.8f * S, ink, title, true);
-    d->AddLine(ImVec2(p.x + 20.0f * S + ts.x, cy), ImVec2(p.x + w, cy), WithAlphaU32(acc, 0.34f * op), 1.2f);
-    ImGui::Dummy(ImVec2(w, h + 6.0f * S));
+    const float h = 24.0f * S, cy = p.y + h * 0.5f;
+    char hdr[96];
+    std::snprintf(hdr, sizeof(hdr), "+ %s", title);
+    const ImVec2 ts = CalcFontSz(hdr, 12.6f * S, true);
+    DrawUiText(d, ImVec2(p.x + 2.0f * S, cy - ts.y * 0.5f), 12.6f * S, WithAlphaU32(pal.accent_soft, op), hdr, true);
+    DrawDashedHLine(d, p.x + ts.x + 12.0f * S, p.x + w, cy, WithAlphaU32(pal.border, 0.42f * op), 5.0f * S, 4.0f * S, 1.1f);
+    ImGui::Dummy(ImVec2(w, h + 4.0f * S));
 }
 
 static bool DrawToggleRow(const char* id, const char* title, const char* desc, bool* val,
                           float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
-    const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(246, 248, 255, 255) : IM_COL32(22, 28, 42, 255), 0.98f * op);
-    const ImU32 mut = WithAlphaU32(dark ? IM_COL32(158, 168, 192, 255) : IM_COL32(114, 124, 144, 255), 0.94f * op);
-    const ImU32 cardBg = WithAlphaU32(dark ? IM_COL32(22, 26, 40, 255) : IM_COL32(248, 250, 255, 255), 0.92f * op);
+    const RetroPalette pal = GetRetroPalette(cfg.theme_id);
+    const bool compact = cfg.ui_compact;
 
-    const float h = 56.0f * S;
+    const float h = (compact ? 42.0f : 52.0f) * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
     ImGui::InvisibleButton(id, ImVec2(w, h));
     const bool tap = IsScrollSafeTap(sc);
     if (tap) *val = !(*val);
 
-    d->AddRectFilled(p, q, cardBg, 13.0f * S);
-    d->AddRect(p, q, WithAlphaU32(*val ? acc : mut, (*val ? 0.45f : 0.14f) * op), 13.0f * S, 0, 1.1f);
+    const ImU32 bg = WithAlphaU32(ImGui::IsItemHovered() ? pal.row_hi : pal.row_bg, 0.94f * op);
+    d->AddRectFilled(p, q, bg, 6.0f * S);
+    d->AddRect(p, q, WithAlphaU32(*val ? pal.border : pal.border_dark, (*val ? 0.36f : 0.50f) * op), 6.0f * S, 0, 1.0f);
 
     const float cy = p.y + h * 0.5f;
-    const float tpx = 15.5f * S, dpx = 12.2f * S;
-    if (desc && desc[0]) {
-        DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 9.0f * S), tpx, ink, title, true);
-        DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 32.0f * S), dpx, mut, desc, false);
+    const float dotS = 4.2f * S;
+    d->AddRectFilled(ImVec2(p.x + 11.0f * S, cy - dotS * 0.5f),
+                     ImVec2(p.x + 11.0f * S + dotS, cy + dotS * 0.5f),
+                     WithAlphaU32(*val ? pal.toggle_on : pal.accent_soft, op), 1.0f);
+
+    const float tpx = (compact ? 14.2f : 14.8f) * S;
+    if (!compact && desc && desc[0]) {
+        DrawUiText(d, ImVec2(p.x + 22.0f * S, p.y + 7.5f * S), tpx, WithAlphaU32(pal.ink, op), title, true);
+        DrawUiText(d, ImVec2(p.x + 22.0f * S, p.y + 28.5f * S), 11.4f * S, WithAlphaU32(pal.muted, op), desc, false);
     } else {
         const ImVec2 tsz = CalcFontSz(title, tpx, true);
-        DrawUiText(d, ImVec2(p.x + 13.0f * S, cy - tsz.y * 0.5f), tpx, ink, title, true);
+        DrawUiText(d, ImVec2(p.x + 22.0f * S, cy - tsz.y * 0.5f), tpx, WithAlphaU32(pal.ink, op), title, true);
     }
 
-    const float swW = 52.0f * S, swH = 28.0f * S;
-    const ImVec2 s0(q.x - swW - 12.0f * S, cy - swH * 0.5f), s1(s0.x + swW, s0.y + swH);
-    const ImU32 trackOff = WithAlphaU32(dark ? IM_COL32(52, 58, 78, 255) : IM_COL32(214, 220, 234, 255), op);
-    d->AddRectFilled(s0, s1, *val ? WithAlphaU32(acc, op) : trackOff, swH * 0.5f);
-    const float knR = swH * 0.5f - 3.5f * S;
-    const float knX = *val ? (s1.x - swH * 0.5f) : (s0.x + swH * 0.5f);
-    d->AddCircleFilled(ImVec2(knX, cy), knR, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 18);
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
+    // Mint-Green Retro Pill Switch (square-rounded thumb matching 196420.jpg!)
+    const float swW = 46.0f * S, swH = 22.0f * S;
+    const ImVec2 s0(q.x - swW - 10.0f * S, cy - swH * 0.5f), s1(s0.x + swW, s0.y + swH);
+    const ImU32 trackCol = WithAlphaU32(*val ? pal.toggle_on : pal.toggle_off, op);
+    d->AddRectFilled(s0, s1, trackCol, 5.5f * S);
+    d->AddRect(s0, s1, WithAlphaU32(pal.border_dark, 0.72f * op), 5.5f * S, 0, 1.1f);
+    const float kPad = 2.6f * S;
+    const float kW = 19.0f * S, kH = swH - kPad * 2.0f;
+    const float kX = *val ? (s1.x - kPad - kW) : (s0.x + kPad);
+    d->AddRectFilled(ImVec2(kX, s0.y + kPad), ImVec2(kX + kW, s0.y + kPad + kH),
+                     WithAlphaU32(*val ? IM_COL32(255, 255, 255, 255) : IM_COL32(210, 186, 198, 255), op), 3.8f * S);
+
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 5.0f * S));
     return tap;
+}
+
+static bool DrawChipPairRow(const char* id_prefix, const char* label, bool* is_first_active,
+                            const char* lbl0, const char* lbl1,
+                            float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
+    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
+    const RetroPalette pal = GetRetroPalette(cfg.theme_id);
+    const float h = 54.0f * S;
+    const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(p, q, WithAlphaU32(pal.row_bg, 0.85f * op), 6.0f * S);
+    char lb[80];
+    std::snprintf(lb, sizeof(lb), "+ %s", label);
+    DrawUiText(d, ImVec2(p.x + 10.0f * S, p.y + 5.0f * S), 12.2f * S, WithAlphaU32(pal.accent_soft, op), lb, true);
+
+    const float ch = 24.0f * S, cy0 = p.y + 24.0f * S;
+    const float cw = 104.0f * S, gap = 8.0f * S;
+    bool changed = false;
+    const char* lbls[2] = { lbl0, lbl1 };
+    for (int i = 0; i < 2; ++i) {
+        const float cx0 = p.x + 10.0f * S + i * (cw + gap);
+        char bid[48];
+        std::snprintf(bid, sizeof(bid), "%s_%d", id_prefix, i);
+        ImGui::SetCursorScreenPos(ImVec2(cx0, cy0));
+        ImGui::InvisibleButton(bid, ImVec2(cw, ch));
+        const bool want = (i == 0);
+        if (IsScrollSafeTap(sc) && *is_first_active != want) { *is_first_active = want; changed = true; }
+        const bool act = (*is_first_active == want);
+        d->AddRectFilled(ImVec2(cx0, cy0), ImVec2(cx0 + cw, cy0 + ch),
+                         WithAlphaU32(act ? pal.accent : pal.chrome_bg, op), 4.0f * S);
+        d->AddRect(ImVec2(cx0, cy0), ImVec2(cx0 + cw, cy0 + ch),
+                   WithAlphaU32(act ? pal.border : pal.border_dark, op), 4.0f * S, 0, 1.0f);
+        const ImVec2 ts = CalcFontSz(lbls[i], 12.5f * S, true);
+        DrawUiText(d, ImVec2(cx0 + (cw - ts.x) * 0.5f, cy0 + (ch - ts.y) * 0.5f),
+                   12.5f * S, act ? IM_COL32(255, 255, 255, 255) : WithAlphaU32(pal.muted, op), lbls[i], true);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 5.0f * S));
+    return changed;
 }
 
 static bool DrawSliderFloatRow(const char* id, const char* label, float* val, float lo, float hi,
                                const char* fmt, float w, float S, const OverlayConfig& cfg, TouchScrollState& sc) {
-    const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 246, 255, 255) : IM_COL32(24, 30, 44, 255), op);
-    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(24, 28, 44, 255) : IM_COL32(246, 248, 255, 255), op);
+    const RetroPalette pal = GetRetroPalette(cfg.theme_id);
 
-    const float h = 64.0f * S;
+    const float h = 54.0f * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
-    d->AddRectFilled(p, q, bg, 13.0f * S);
-    d->AddRect(p, q, WithAlphaU32(acc, 0.30f * op), 13.0f * S, 0, 1.15f);
+    d->AddRectFilled(p, q, WithAlphaU32(pal.row_bg, 0.94f * op), 6.0f * S);
+    d->AddRect(p, q, WithAlphaU32(pal.border, 0.28f * op), 6.0f * S, 0, 1.0f);
 
     char vb[48];
     std::snprintf(vb, sizeof(vb), fmt, *val);
-    const float lpx = 14.5f * S, vpx = 13.8f * S;
+    const float lpx = 13.4f * S, vpx = 12.6f * S;
     const ImVec2 vsz = CalcFontSz(vb, vpx, true);
-    DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 9.0f * S), lpx, ink, label, true);
-    const ImVec2 bp0(q.x - vsz.x - 24.0f * S, p.y + 6.0f * S);
-    const ImVec2 bp1(q.x - 10.0f * S, p.y + 6.0f * S + vsz.y + 6.0f * S);
-    d->AddRectFilled(bp0, bp1, WithAlphaU32(acc, 0.20f * op), 7.0f * S);
-    DrawUiText(d, ImVec2(bp0.x + 7.0f * S, bp0.y + 3.0f * S), vpx, WithAlphaU32(acc, op), vb, true);
+    DrawUiText(d, ImVec2(p.x + 12.0f * S, p.y + 7.0f * S), lpx, WithAlphaU32(pal.ink, op), label, true);
+    const ImVec2 bp0(q.x - vsz.x - 18.0f * S, p.y + 4.5f * S);
+    const ImVec2 bp1(q.x - 8.0f * S, p.y + 4.5f * S + vsz.y + 4.0f * S);
+    d->AddRectFilled(bp0, bp1, WithAlphaU32(pal.accent, 0.28f * op), 4.0f * S);
+    DrawUiText(d, ImVec2(bp0.x + 5.0f * S, bp0.y + 2.0f * S), vpx, WithAlphaU32(pal.accent_soft, op), vb, true);
 
-    const float tL = p.x + 16.0f * S, tR = q.x - 16.0f * S, rY = p.y + 44.0f * S;
-    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 24.0f * S));
-    ImGui::InvisibleButton(id, ImVec2(w, 36.0f * S));
+    const float tL = p.x + 14.0f * S, tR = q.x - 14.0f * S, rY = p.y + 37.5f * S;
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 20.0f * S));
+    ImGui::InvisibleButton(id, ImVec2(w, 32.0f * S));
     bool changed = false;
     if (ImGui::IsItemActive()) {
         sc.slider_locked = true;
@@ -6084,12 +6418,14 @@ static bool DrawSliderFloatRow(const char* id, const char* label, float* val, fl
     *val = std::clamp(*val, lo, hi);
     const float frac = std::clamp((*val - lo) / std::max(1e-5f, hi - lo), 0.0f, 1.0f);
     const float kx = tL + (tR - tL) * frac;
-    d->AddRectFilled(ImVec2(tL, rY - 3.2f * S), ImVec2(tR, rY + 3.2f * S), WithAlphaU32(ink, 0.20f), 3.2f * S);
-    d->AddRectFilled(ImVec2(tL, rY - 3.2f * S), ImVec2(kx, rY + 3.2f * S), WithAlphaU32(acc, op), 3.2f * S);
-    d->AddCircleFilled(ImVec2(kx, rY), 9.5f * S, WithAlphaU32(acc, 0.35f * op), 18);
-    d->AddCircleFilled(ImVec2(kx, rY), 7.2f * S, IM_COL32(255, 255, 255, 255), 18);
+    d->AddRectFilled(ImVec2(tL, rY - 3.0f * S), ImVec2(tR, rY + 3.0f * S), WithAlphaU32(pal.chrome_bg, op), 3.0f * S);
+    d->AddRectFilled(ImVec2(tL, rY - 3.0f * S), ImVec2(kx, rY + 3.0f * S), WithAlphaU32(pal.accent, op), 3.0f * S);
+    d->AddRectFilled(ImVec2(kx - 7.0f * S, rY - 7.0f * S), ImVec2(kx + 7.0f * S, rY + 7.0f * S),
+                     WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 3.5f * S);
+    d->AddRect(ImVec2(kx - 7.0f * S, rY - 7.0f * S), ImVec2(kx + 7.0f * S, rY + 7.0f * S),
+               WithAlphaU32(pal.border_dark, 0.8f * op), 3.5f * S, 0, 1.1f);
 
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 5.0f * S));
     return changed;
 }
 
@@ -6107,48 +6443,48 @@ static bool DrawSliderIntRow(const char* id, const char* label, int* val, int lo
 static bool DrawActionButtonRow(const char* id, const char* title, const char* sub, ImU32 tint,
                                 float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-    const bool dark = IsDarkStudioTheme(cfg.theme_id);
-    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(24, 28, 44, 255) : IM_COL32(246, 248, 254, 255), op);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(248, 250, 255, 255) : IM_COL32(22, 28, 42, 255), op);
+    const RetroPalette pal = GetRetroPalette(cfg.theme_id);
 
-    const float h = 56.0f * S;
+    const float h = 48.0f * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
     ImGui::InvisibleButton(id, ImVec2(w, h));
     const bool tap = IsScrollSafeTap(sc);
 
-    d->AddRectFilled(p, q, bg, 13.0f * S);
-    d->AddRectFilled(p, q, WithAlphaU32(tint, (ImGui::IsItemHovered() ? 0.28f : 0.16f) * op), 13.0f * S);
-    d->AddRect(p, q, WithAlphaU32(tint, 0.78f * op), 13.0f * S, 0, 1.35f);
-    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 9.0f * S), 14.8f * S, ink, title, true);
-    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 31.0f * S), 12.2f * S, WithAlphaU32(tint, op), sub, false);
+    d->AddRectFilled(p, q, WithAlphaU32(pal.row_bg, 0.96f * op), 6.0f * S);
+    d->AddRectFilled(p, q, WithAlphaU32(tint, (ImGui::IsItemHovered() ? 0.24f : 0.12f) * op), 6.0f * S);
+    d->AddRectFilled(p, ImVec2(p.x + 4.5f * S, q.y), WithAlphaU32(tint, op), 3.0f * S);
+    d->AddRect(p, q, WithAlphaU32(tint, 0.62f * op), 6.0f * S, 0, 1.1f);
+    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 6.5f * S), 14.0f * S, WithAlphaU32(pal.ink, op), title, true);
+    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 26.0f * S), 11.4f * S, WithAlphaU32(tint, op), sub, false);
 
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 5.0f * S));
     return tap;
 }
 
 static void DrawDynamicIsland(const WorldSnapshot& ws, OverlayConfig& cfg, float sw, float sh, float S) {
     (void)S;
-    // Ergonomic iPhone Dynamic Island (sleek pure-black capsule, comfortably readable & tappable!)
     const float P = std::clamp(std::min(sw, sh) / 1080.0f, 0.88f, 1.18f);
     const bool stealth = (!cfg.menu_open && cfg.pill_mode == 1);
     const bool ghost   = (!cfg.menu_open && cfg.pill_mode == 2);
     const bool bot_alert = (!cfg.menu_open && cfg.room_show_badge && ws.room.has_room && (ws.room.bot_count > 0 || ws.room.is_warm_rank));
+    const bool ling_act  = (!cfg.menu_open && cfg.ling_enabled && !ws.ling_swords.empty());
 
-    const float tgtW = cfg.menu_open       ? (232.0f * P)
-                     : ws.retri_alert_now  ? (226.0f * P)
-                     : bot_alert           ? (216.0f * P)
-                                           : (192.0f * P);
-    const float tgtH = cfg.menu_open ? (42.0f * P) : (40.0f * P);
-    static float curW = 192.0f, curH = 40.0f;
+    const float tgtW = cfg.menu_open       ? (216.0f * P)
+                     : ws.retri_alert_now  ? (224.0f * P)
+                     : ling_act            ? (204.0f * P)
+                     : bot_alert           ? (210.0f * P)
+                                           : (184.0f * P);
+    const float tgtH = 38.0f * P;
+    static float curW = 184.0f, curH = 38.0f;
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.0f / 240.0f, 0.05f);
     const float k  = 1.0f - std::exp(-16.0f * dt);
     curW += (tgtW - curW) * k;
     curH += (tgtH - curH) * k;
 
-    const float padX = 12.0f * P, padTop = 6.0f * P, padBot = 10.0f * P;
-    const ImVec2 winSz = stealth ? ImVec2(104.0f * P, 48.0f * P)
-                       : ghost   ? ImVec2(150.0f * P, 48.0f * P)
+    const float padX = 10.0f * P, padTop = 5.0f * P, padBot = 9.0f * P;
+    const ImVec2 winSz = stealth ? ImVec2(96.0f * P, 44.0f * P)
+                       : ghost   ? ImVec2(140.0f * P, 44.0f * P)
                                  : ImVec2(curW + padX * 2.0f, curH + padTop + padBot);
     static ImVec2 s_off(0.0f, 0.0f);
     static bool s_drag = false;
@@ -6179,51 +6515,44 @@ static void DrawDynamicIsland(const WorldSnapshot& ws, OverlayConfig& cfg, float
         }
 
         const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-        const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-        const bool ling_act = (!cfg.menu_open && cfg.ling_enabled && !ws.ling_swords.empty());
-        const ImU32 dotCol = cfg.menu_open       ? WithAlphaU32(acc, op)
-                           : ws.retri_alert_now  ? IM_COL32(62, 255, 148, 255)
+        const RetroPalette pal = GetRetroPalette(cfg.theme_id);
+        const ImU32 dotCol = cfg.menu_open       ? WithAlphaU32(pal.accent, op)
+                           : ws.retri_alert_now  ? IM_COL32(118, 242, 184, 255)
                            : ling_act            ? IM_COL32(72, 236, 255, 255)
-                                                 : IM_COL32(52, 211, 128, 255);
+                                                 : pal.toggle_on;
         ImDrawList* d = ImGui::GetWindowDrawList();
 
         if (ghost) {
             // 0 pixels drawn
         } else if (stealth) {
             const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 18.0f * P);
-            d->AddCircleFilled(ctr, 6.5f * P, IM_COL32(0, 0, 0, 175), 16);
-            d->AddCircleFilled(ctr, 3.6f * P, WithAlphaU32(dotCol, 0.78f), 14);
+            d->AddCircleFilled(ctr, 6.2f * P, WithAlphaU32(pal.chrome_bg, 0.82f), 16);
+            d->AddCircleFilled(ctr, 3.4f * P, WithAlphaU32(dotCol, 0.85f), 14);
         } else {
             const ImVec2 p(winPos.x + padX, winPos.y + padTop);
             const ImVec2 q(p.x + curW, p.y + curH);
             const float rad = curH * 0.5f;
 
-            // Pure obsidian iPhone Dynamic Island capsule + soft drop shadow + glass hairline border
-            d->AddRectFilled(ImVec2(p.x - 1.5f, p.y + 2.0f), ImVec2(q.x + 1.5f, q.y + 3.5f), IM_COL32(0, 0, 0, 105), rad + 1.5f);
-            d->AddRectFilled(p, q, WithAlphaU32(IM_COL32(0, 0, 0, 255), 0.96f * op), rad);
-            const ImU32 rimCol = (cfg.menu_open || ws.retri_alert_now)
-                ? WithAlphaU32(dotCol, 0.58f * op)
-                : IM_COL32(255, 255, 255, 44);
-            d->AddRect(p, q, rimCol, rad, 0, 1.15f);
+            d->AddRectFilled(ImVec2(p.x - 1.0f, p.y + 2.0f), ImVec2(q.x + 1.0f, q.y + 3.0f), IM_COL32(0, 0, 0, 110), rad + 1.0f);
+            d->AddRectFilled(p, q, WithAlphaU32(pal.chrome_bg, 0.96f * op), rad);
+            d->AddRect(p, q, WithAlphaU32(pal.border, (cfg.menu_open || ws.retri_alert_now || ling_act) ? 0.85f * op : 0.48f * op), rad, 0, 1.3f);
 
             const float cy = p.y + curH * 0.5f;
-            // Left iPhone sensor/lens ring + glowing live indicator
-            const float lensX = p.x + 21.0f * P;
-            d->AddCircleFilled(ImVec2(lensX, cy), 7.4f * P, IM_COL32(18, 22, 30, 255), 18);
-            d->AddCircle(ImVec2(lensX, cy), 7.4f * P, IM_COL32(48, 56, 72, 195), 18, 1.0f);
-            d->AddCircleFilled(ImVec2(lensX, cy), 4.0f * P, dotCol, 14);
+            const float lensX = p.x + 20.0f * P;
+            d->AddCircleFilled(ImVec2(lensX, cy), 6.8f * P, WithAlphaU32(pal.row_bg, op), 16);
+            d->AddCircleFilled(ImVec2(lensX, cy), 3.8f * P, dotCol, 14);
 
             char ling_lbl[24] = "";
             if (ling_act) std::snprintf(ling_lbl, sizeof(ling_lbl), "LING x%zu", ws.ling_swords.size());
-            const char* lbl = cfg.menu_open      ? "Close Menu"
+            const char* lbl = cfg.menu_open      ? "Hide Menu"
                             : ws.retri_alert_now ? "RETRI NOW!"
                             : ling_act           ? ling_lbl
                             : bot_alert          ? "BOT LOBBY"
-                                                 : "Open Menu";
-            const float lpx = 14.8f * P;
+                                                 : "STUDIO MLBB";
+            const float lpx = 14.2f * P;
             const ImVec2 tsz = CalcFontSz(lbl, lpx, true);
-            const float tx = p.x + 36.0f * P + std::max(0.0f, (curW - 48.0f * P - tsz.x) * 0.5f);
-            DrawUiText(d, ImVec2(tx, cy - tsz.y * 0.5f), lpx, IM_COL32(248, 250, 255, 252), lbl, true);
+            const float tx = p.x + 34.0f * P + std::max(0.0f, (curW - 44.0f * P - tsz.x) * 0.5f);
+            DrawUiText(d, ImVec2(tx, cy - tsz.y * 0.5f), lpx, WithAlphaU32(pal.ink, op), lbl, true);
         }
     }
     ImGui::End();
@@ -6240,36 +6569,34 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         }
         if (!tmsg.empty()) {
             ImDrawList* fg = ImGui::GetForegroundDrawList();
-            const float px = 15.5f * S;
+            const RetroPalette pal = GetRetroPalette(cfg.theme_id);
+            const float px = 14.8f * S;
             const ImVec2 ts = CalcFontSz(tmsg.c_str(), px, true);
-            const float pw = ts.x + 30.0f * S, ph = ts.y + 14.0f * S;
-            const ImVec2 p0((sw - pw) * 0.5f, sh - ph - 26.0f * S);
-            fg->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), IM_COL32(14, 16, 24, 238), ph * 0.5f);
-            fg->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.90f), ph * 0.5f, 0, 1.5f);
-            DrawUiText(fg, ImVec2(p0.x + 15.0f * S, p0.y + 7.0f * S), px, IM_COL32(248, 250, 255, 255), tmsg.c_str(), true);
+            const float pw = ts.x + 28.0f * S, ph = ts.y + 12.0f * S;
+            const ImVec2 p0((sw - pw) * 0.5f, sh - ph - 24.0f * S);
+            fg->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), WithAlphaU32(pal.chrome_bg, 0.96f), 8.0f * S);
+            fg->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), WithAlphaU32(pal.border, 0.92f), 8.0f * S, 0, 1.5f);
+            DrawUiText(fg, ImVec2(p0.x + 14.0f * S, p0.y + 6.0f * S), px, pal.ink, tmsg.c_str(), true);
         }
     }
 
     if (!cfg.menu_open) return;
 
-    // Bigger, spacious, super-readable Control Center (~74% width x ~84% height on 2712x1220!)
-    const float winW = std::clamp(980.0f * S, 640.0f, sw - 40.0f);
-    const float winH = std::clamp(585.0f * S, 420.0f, sh - 96.0f);
+    const float roofPad = 32.0f * S;
+    const float boxW = std::clamp(820.0f * S, 580.0f, sw - 48.0f);
+    const float boxH = std::clamp(515.0f * S, 390.0f, sh - 108.0f - roofPad);
+    const float winW = boxW;
+    const float winH = boxH + roofPad;
+
     static ImVec2 s_pos(-1.0f, -1.0f);
     if (s_pos.x < 0.0f || s_pos.y < 0.0f) {
-        s_pos = ImVec2((sw - winW) * 0.5f, std::max(72.0f * S, (sh - winH) * 0.5f));
+        s_pos = ImVec2((sw - winW) * 0.5f, std::max(44.0f * S, (sh - winH) * 0.5f));
     }
     s_pos.x = std::clamp(s_pos.x, 8.0f, std::max(8.0f, sw - winW - 8.0f));
-    s_pos.y = std::clamp(s_pos.y, 8.0f, std::max(8.0f, sh - winH - 8.0f));
+    s_pos.y = std::clamp(s_pos.y, 4.0f, std::max(4.0f, sh - winH - 8.0f));
 
-    const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 winBg = WithAlphaU32(dark ? IM_COL32(12, 15, 24, 255) : IM_COL32(240, 244, 252, 255), 0.97f * op);
-    const ImU32 hdrBg = WithAlphaU32(dark ? IM_COL32(18, 22, 36, 255) : IM_COL32(232, 238, 250, 255), 0.98f * op);
-    const ImU32 cardBg = WithAlphaU32(dark ? IM_COL32(22, 26, 40, 255) : IM_COL32(252, 253, 255, 255), op);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(246, 248, 255, 255) : IM_COL32(20, 26, 38, 255), op);
-    const ImU32 muted = WithAlphaU32(dark ? IM_COL32(158, 168, 192, 255) : IM_COL32(106, 116, 138, 255), op);
+    const RetroPalette pal = GetRetroPalette(cfg.theme_id);
 
     ImGui::SetNextWindowPos(s_pos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(winW, winH), ImGuiCond_Always);
@@ -6280,192 +6607,289 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground)) {
         ImDrawList* d = ImGui::GetWindowDrawList();
-        const ImVec2 wEnd(s_pos.x + winW, s_pos.y + winH);
-        const float topH = 60.0f * S;
+        const ImVec2 bPos(s_pos.x, s_pos.y + roofPad);
+        const ImVec2 bEnd(bPos.x + boxW, bPos.y + boxH);
+        const float topH = 46.0f * S;
+        const float footH = 34.0f * S;
+        const float sideW = std::clamp(168.0f * S, 136.0f, 210.0f);
 
-        // Window body + top header bar
-        d->AddRectFilled(s_pos, wEnd, winBg, 24.0f * S);
-        d->AddRectFilled(s_pos, ImVec2(wEnd.x, s_pos.y + topH), hdrBg, 24.0f * S, ImDrawFlags_RoundCornersTop);
-        d->AddRect(s_pos, wEnd, WithAlphaU32(acc, 0.68f * op), 24.0f * S, 0, 1.6f);
+        // 1. Cute Pixel Cats Perched on Top Window Roof
+        const float catPx = 2.65f * S;
+        DrawPopCatMascot(d, ImVec2(bEnd.x - 246.0f * S, bPos.y - 11.0f * catPx + 2.0f * S), catPx, op);
+        DrawTabbyCatRoof(d, ImVec2(bEnd.x - 166.0f * S, bPos.y - 9.0f * catPx + 2.0f * S), catPx, op);
+        DrawGoldCatRoof(d,  ImVec2(bEnd.x - 86.0f * S,  bPos.y - 10.0f * catPx + 2.0f * S), catPx, op);
 
-        // 8 Clean Tabs (Home, Visuals, Aim, Retri, Room, Bots, Radar, Settings)
-        static const char* kTabs[8] = { "Home", "Visuals", "Ling", "Retri", "Room", "Bots", "Radar", "Settings" };
-        const float tabGap = 5.0f * S;
-        const float availTabsW = std::min(winW * 0.72f, 700.0f * S);
-        const float tabW = (availTabsW - 7.0f * tabGap) / 8.0f;
-        const float tabH = 36.0f * S;
-        const float tabsTotal = 8.0f * tabW + 7.0f * tabGap;
-        float tx = wEnd.x - tabsTotal - 16.0f * S;
+        // 2. Retro Beveled Window Frame
+        d->AddRectFilled(ImVec2(bPos.x + 3.0f, bPos.y + 4.0f), ImVec2(bEnd.x + 3.0f, bEnd.y + 4.0f), IM_COL32(0, 0, 0, 115), 10.0f * S);
+        d->AddRectFilled(bPos, bEnd, WithAlphaU32(pal.body_bg, 0.97f * op), 9.0f * S);
+        d->AddRectFilled(bPos, ImVec2(bEnd.x, bPos.y + topH), WithAlphaU32(pal.chrome_bg, 0.98f * op), 9.0f * S, ImDrawFlags_RoundCornersTop);
+        d->AddRectFilled(ImVec2(bPos.x, bPos.y + topH), ImVec2(bPos.x + sideW, bEnd.y - footH), WithAlphaU32(pal.chrome_bg, 0.96f * op));
+        d->AddRectFilled(ImVec2(bPos.x, bEnd.y - footH), bEnd, WithAlphaU32(pal.chrome_bg, 0.98f * op), 9.0f * S, ImDrawFlags_RoundCornersBottom);
+        d->AddRect(ImVec2(bPos.x - 1.5f, bPos.y - 1.5f), ImVec2(bEnd.x + 1.5f, bEnd.y + 1.5f), WithAlphaU32(pal.border_dark, 0.92f * op), 10.5f * S, 0, 2.2f);
+        d->AddRect(bPos, bEnd, WithAlphaU32(pal.border, 0.94f * op), 9.0f * S, 0, 2.0f);
 
-        // Drag handle on brand area
-        const float dragW = std::max(100.0f * S, (tx - s_pos.x) - 10.0f * S);
-        ImGui::SetCursorScreenPos(s_pos);
-        ImGui::InvisibleButton("##mlbb_hdr_drag", ImVec2(dragW, topH));
+        // 3. Top Header Bar
+        const float btnS = 26.0f * S;
+        const float btnY = bPos.y + (topH - btnS) * 0.5f;
+        const float closeX = bEnd.x - btnS - 11.0f * S;
+        const float minX   = closeX - btnS - 7.0f * S;
+
+        ImGui::SetCursorScreenPos(bPos);
+        ImGui::InvisibleButton("##mlbb_hdr_drag", ImVec2(std::max(100.0f, (minX - bPos.x) - 8.0f * S), topH));
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f)) {
             s_pos.x += ImGui::GetIO().MouseDelta.x;
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 3.4";
-        DrawUiText(d, ImVec2(s_pos.x + 18.0f * S, s_pos.y + 11.0f * S), 16.5f * S, WithAlphaU32(acc, op), brand, true);
-        const ImU32 stCol = ws.in_battle ? IM_COL32(64, 232, 146, 255) : IM_COL32(252, 194, 52, 255);
-        d->AddCircleFilled(ImVec2(s_pos.x + 23.0f * S, s_pos.y + 42.0f * S), 4.2f * S, WithAlphaU32(stCol, op), 12);
-        DrawUiText(d, ImVec2(s_pos.x + 33.0f * S, s_pos.y + 34.0f * S), 12.2f * S, muted, ws.status_diag.c_str(), true);
+        DrawPopCatMascot(d, ImVec2(bPos.x + 12.0f * S, bPos.y + (topH - 22.0f * S) * 0.5f), 2.0f * S, op);
+        const float titleY = bPos.y + (topH - 18.0f * S) * 0.5f;
+        DrawUiText(d, ImVec2(bPos.x + 42.0f * S, titleY), 17.5f * S, WithAlphaU32(pal.ink, op), "Studio", true);
+        DrawUiText(d, ImVec2(bPos.x + 122.0f * S, titleY + 2.0f * S), 14.0f * S, WithAlphaU32(pal.accent_soft, op), "MLBB", true);
 
-        const float ty = s_pos.y + (topH - tabH) * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(minX, btnY));
+        if (ImGui::InvisibleButton("##btn_min", ImVec2(btnS, btnS))) cfg.menu_open = false;
+        d->AddRectFilled(ImVec2(minX, btnY), ImVec2(minX + btnS, btnY + btnS), WithAlphaU32(pal.row_bg, op), 5.0f * S);
+        d->AddRect(ImVec2(minX, btnY), ImVec2(minX + btnS, btnY + btnS), WithAlphaU32(pal.border, 0.72f * op), 5.0f * S, 0, 1.2f);
+        d->AddLine(ImVec2(minX + 7.0f * S, btnY + btnS * 0.5f), ImVec2(minX + btnS - 7.0f * S, btnY + btnS * 0.5f), WithAlphaU32(pal.ink, op), 2.0f);
+
+        ImGui::SetCursorScreenPos(ImVec2(closeX, btnY));
+        if (ImGui::InvisibleButton("##btn_cls", ImVec2(btnS, btnS))) cfg.menu_open = false;
+        d->AddRectFilled(ImVec2(closeX, btnY), ImVec2(closeX + btnS, btnY + btnS), WithAlphaU32(pal.close_bg, op), 5.0f * S);
+        d->AddRect(ImVec2(closeX, btnY), ImVec2(closeX + btnS, btnY + btnS), WithAlphaU32(pal.border_dark, 0.85f * op), 5.0f * S, 0, 1.2f);
+        const float xp = 7.5f * S;
+        d->AddLine(ImVec2(closeX + xp, btnY + xp), ImVec2(closeX + btnS - xp, btnY + btnS - xp), IM_COL32(255, 255, 255, 255), 2.0f);
+        d->AddLine(ImVec2(closeX + btnS - xp, btnY + xp), ImVec2(closeX + xp, btnY + btnS - xp), IM_COL32(255, 255, 255, 255), 2.0f);
+
+        DrawDashedHLine(d, bPos.x + 8.0f * S, bEnd.x - 8.0f * S, bPos.y + topH, WithAlphaU32(pal.border, 0.72f * op), 6.0f * S, 4.0f * S, 1.3f);
+        DrawDashedHLine(d, bPos.x + 8.0f * S, bEnd.x - 8.0f * S, bEnd.y - footH, WithAlphaU32(pal.border, 0.45f * op), 6.0f * S, 4.0f * S, 1.1f);
+        d->AddLine(ImVec2(bPos.x + sideW, bPos.y + topH + 2.0f), ImVec2(bPos.x + sideW, bEnd.y - footH - 2.0f),
+                   WithAlphaU32(pal.border, 0.35f * op), 1.2f);
+
+        // 4. Left Vertical Sidebar
+        static const char* kTabs[8] = { "Home", "Visuals", "Ling", "Retri", "Room", "Bots", "Radar", "Settings" };
+        const float sideTop = bPos.y + topH + 8.0f * S;
+        const float tabH = 34.0f * S;
         cfg.active_page = std::clamp(cfg.active_page, 0, 7);
         for (int i = 0; i < 8; ++i) {
+            const float ty = sideTop + i * (tabH + 2.0f * S);
             char tid[24];
-            std::snprintf(tid, sizeof(tid), "##mtab_%d", i);
-            ImGui::SetCursorScreenPos(ImVec2(tx, ty));
-            if (ImGui::InvisibleButton(tid, ImVec2(tabW, tabH))) cfg.active_page = i;
+            std::snprintf(tid, sizeof(tid), "##stab_%d", i);
+            ImGui::SetCursorScreenPos(ImVec2(bPos.x + 6.0f * S, ty));
+            if (ImGui::InvisibleButton(tid, ImVec2(sideW - 12.0f * S, tabH))) cfg.active_page = i;
             const bool act = (cfg.active_page == i);
-            d->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + tabW, ty + tabH),
-                             act ? WithAlphaU32(acc, 0.92f * op) : cardBg, tabH * 0.5f);
-            if (!act) {
-                d->AddRect(ImVec2(tx, ty), ImVec2(tx + tabW, ty + tabH),
-                           WithAlphaU32(acc, 0.24f * op), tabH * 0.5f, 0, 1.0f);
+            if (act) {
+                d->AddRectFilled(ImVec2(bPos.x + 6.0f * S, ty), ImVec2(bPos.x + sideW - 6.0f * S, ty + tabH),
+                                 WithAlphaU32(pal.row_bg, 0.95f * op), 5.0f * S);
+                d->AddRectFilled(ImVec2(bPos.x + 6.0f * S, ty + 4.0f * S), ImVec2(bPos.x + 10.5f * S, ty + tabH - 4.0f * S),
+                                 WithAlphaU32(pal.accent, op), 2.0f * S);
+                const float midY = ty + tabH * 0.5f;
+                const ImVec2 a0(bPos.x + 17.0f * S, midY - 4.5f * S);
+                const ImVec2 a1(bPos.x + 23.0f * S, midY);
+                const ImVec2 a2(bPos.x + 17.0f * S, midY + 4.5f * S);
+                d->AddTriangleFilled(a0, a1, a2, WithAlphaU32(pal.accent, op));
             }
-            const float fpx = 12.8f * S;
+            const float fpx = 14.2f * S;
             const ImVec2 tsz = CalcFontSz(kTabs[i], fpx, true);
-            DrawUiText(d, ImVec2(tx + (tabW - tsz.x) * 0.5f, ty + (tabH - tsz.y) * 0.5f),
-                       fpx, act ? IM_COL32(255, 255, 255, 255) : ink, kTabs[i], true);
-            tx += tabW + tabGap;
+            DrawUiText(d, ImVec2(bPos.x + (act ? 28.0f : 18.0f) * S, ty + (tabH - tsz.y) * 0.5f),
+                       fpx, WithAlphaU32(act ? pal.ink : pal.muted, op), kTabs[i], true);
         }
-        d->AddLine(ImVec2(s_pos.x + 14.0f * S, s_pos.y + topH), ImVec2(wEnd.x - 14.0f * S, s_pos.y + topH),
-                   WithAlphaU32(acc, 0.30f * op), 1.2f);
 
-        // Two-column scrollable body
-        const float bodyY = s_pos.y + topH + 12.0f * S;
-        const float bodyH = winH - topH - 24.0f * S;
-        const float padX = 16.0f * S, gapX = 16.0f * S;
-        const float colW = (winW - padX * 2.0f - gapX) * 0.5f;
+        const float mascotSpaceY = (bEnd.y - footH) - (sideTop + 8.0f * (tabH + 2.0f * S));
+        if (mascotSpaceY >= 36.0f * S) {
+            const float mp = std::clamp(mascotSpaceY / 13.5f, 2.6f * S, 4.2f * S);
+            const ImVec2 mPos(bPos.x + (sideW - 11.0f * mp) * 0.5f, bEnd.y - footH - 11.0f * mp - 6.0f * S);
+            DrawPopCatMascot(d, mPos, mp, op);
+            const ImVec2 sp1(mPos.x + 11.5f * mp, mPos.y + 3.0f * mp);
+            d->AddLine(ImVec2(sp1.x - 4.0f * S, sp1.y), ImVec2(sp1.x + 4.0f * S, sp1.y), WithAlphaU32(pal.accent, op), 1.6f);
+            d->AddLine(ImVec2(sp1.x, sp1.y - 4.0f * S), ImVec2(sp1.x, sp1.y + 4.0f * S), WithAlphaU32(pal.accent, op), 1.6f);
+        }
 
-        // LEFT PANE
-        const ImVec2 lPos(s_pos.x + padX, bodyY);
-        ImGui::SetCursorScreenPos(lPos);
-        if (ImGui::BeginChild("##mlbb_left", ImVec2(colW, bodyH), false, ImGuiWindowFlags_NoBackground)) {
-            const float lw = colW - 8.0f * S;
+        // 5. Right Single Scrollable Content Area
+        const float padX = 14.0f * S, padY = 10.0f * S;
+        const ImVec2 cPos(bPos.x + sideW + padX, bPos.y + topH + padY);
+        const float cW = boxW - sideW - padX * 2.0f;
+        const float cH = boxH - topH - footH - padY * 2.0f;
+        ImGui::SetCursorScreenPos(cPos);
+        if (ImGui::BeginChild("##mlbb_content", ImVec2(cW, cH), false, ImGuiWindowFlags_NoBackground)) {
+            const float cw = cW - 6.0f * S;
+            ImDrawList* cd = ImGui::GetWindowDrawList();
+
             if (cfg.active_page == 0) {
-                DrawSectionHeader("LIVE KERNEL TELEMETRY", lw, S, cfg);
-                ImDrawList* ld = ImGui::GetWindowDrawList();
+                DrawSectionHeader("LIVE KERNEL STATUS", cw, S, cfg);
                 const ImVec2 p0 = ImGui::GetCursorScreenPos();
-                const float ch = 122.0f * S;
-                ld->AddRectFilled(p0, ImVec2(p0.x + lw, p0.y + ch), cardBg, 14.0f * S);
-                ld->AddRect(p0, ImVec2(p0.x + lw, p0.y + ch), WithAlphaU32(acc, 0.45f * op), 14.0f * S, 0, 1.2f);
-                char l1[96], l2[96], l3[96], l4[96];
-                std::snprintf(l1, sizeof(l1), "PID: %d   |   Status: %s", ws.pid, ws.status_diag.c_str());
-                std::snprintf(l2, sizeof(l2), "Cam: %s   |   Input: %s", ws.cam_diag.c_str(), ws.uinput_diag.c_str());
-                std::snprintf(l3, sizeof(l3), "Auto Retri: %d Dmg   |   Ling: %s (%zu)", ws.computed_retri_dmg, ws.ling_source_txt.c_str(), ws.ling_swords.size());
-                std::snprintf(l4, sizeof(l4), "Enemies:%zu  Jungle:%d/%d  Retri:%d  LingS2:%d", ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count, ws.ling_dash_count);
-                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S), 14.0f * S, WithAlphaU32(acc, op), l1, true);
-                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 39.0f * S), 13.0f * S, ink, l2, false);
-                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 66.0f * S), 13.0f * S, ink, l3, false);
-                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 93.0f * S), 12.5f * S, muted, l4, false);
-                ImGui::Dummy(ImVec2(lw, ch + 10.0f * S));
+                const float ch = 104.0f * S;
+                cd->AddRectFilled(p0, ImVec2(p0.x + cw, p0.y + ch), WithAlphaU32(pal.row_bg, 0.94f * op), 7.0f * S);
+                cd->AddRect(p0, ImVec2(p0.x + cw, p0.y + ch), WithAlphaU32(pal.border, 0.45f * op), 7.0f * S, 0, 1.1f);
+                char l1[112], l2[112], l3[112], l4[112];
+                std::snprintf(l1, sizeof(l1), "PID: %d  |  %s  |  Hero: %s",
+                              ws.pid, ws.status_diag.c_str(), ws.self_hero_name.empty() ? "-" : ws.self_hero_name.c_str());
+                std::snprintf(l2, sizeof(l2), "Cam: %s  |  Input: %s", ws.cam_diag.c_str(), ws.uinput_diag.c_str());
+                std::snprintf(l3, sizeof(l3), "Auto Retri: %d Dmg  |  Ling: %s (%zu swords)",
+                              ws.computed_retri_dmg, ws.ling_source_txt.c_str(), ws.ling_swords.size());
+                std::snprintf(l4, sizeof(l4), "Enemies:%zu   Jungle:%d/%d   Retri:%d   LingS2:%d",
+                              ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count, ws.ling_dash_count);
+                DrawUiText(cd, ImVec2(p0.x + 12.0f * S, p0.y + 9.0f * S),  13.2f * S, WithAlphaU32(pal.accent_soft, op), l1, true);
+                DrawUiText(cd, ImVec2(p0.x + 12.0f * S, p0.y + 33.0f * S), 12.2f * S, WithAlphaU32(pal.ink, op), l2, false);
+                DrawUiText(cd, ImVec2(p0.x + 12.0f * S, p0.y + 56.0f * S), 12.2f * S, WithAlphaU32(pal.ink, op), l3, false);
+                DrawUiText(cd, ImVec2(p0.x + 12.0f * S, p0.y + 79.0f * S), 11.8f * S, WithAlphaU32(pal.muted, op), l4, false);
+                ImGui::Dummy(ImVec2(cw, ch + 8.0f * S));
 
-                DrawSectionHeader("QUICK PRESETS", lw, S, cfg);
-                if (DrawActionButtonRow("##pre_jg", "Jungler Safe Preset", "Maphack + Auto Retri + Jungle ESP", IM_COL32(64, 214, 146, 255), lw, S, cfg, g_eng.scroll_l)) {
-                    cfg.radar_enabled = true; cfg.esp_enabled = true; cfg.esp_jungle_callout = true;
-                    cfg.retri_enabled = true; cfg.retri_uinput_tap = true; cfg.retri_show_banner = true;
-                    SetToast("Jungler preset ON");
-                }
-                if (DrawActionButtonRow("##pre_ling", "Auto Ling 4-Sword Preset", "Ling Sword Auto-Dash + 3D Sword ESP + Auto Retri", IM_COL32(72, 224, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
+                DrawSectionHeader("QUICK PRESETS", cw, S, cfg);
+                if (DrawActionButtonRow("##pre_ling", "Auto Ling 4-Sword Preset", "Auto S2 Sword Chain + 3D Sword Path + Auto Retri", pal.toggle_on, cw, S, cfg, g_eng.scroll_l)) {
                     cfg.esp_enabled = true; cfg.ling_enabled = true; cfg.ling_auto_dash = true;
                     cfg.ling_show_esp = true; cfg.retri_enabled = true; cfg.retri_uinput_tap = true;
                     SetToast("Auto Ling Sword ON");
                 }
-                if (DrawActionButtonRow("##pre_off", "Turn All Off", "Zero background kernel reads", IM_COL32(238, 62, 88, 255), lw, S, cfg, g_eng.scroll_l)) {
+                if (DrawActionButtonRow("##pre_jg", "Jungler Safe Preset", "Maphack + Auto Retri + Jungle ESP", IM_COL32(118, 224, 248, 255), cw, S, cfg, g_eng.scroll_l)) {
+                    cfg.radar_enabled = true; cfg.esp_enabled = true; cfg.esp_jungle_callout = true;
+                    cfg.retri_enabled = true; cfg.retri_uinput_tap = true; cfg.retri_show_banner = true;
+                    SetToast("Jungler preset ON");
+                }
+                if (DrawActionButtonRow("##pre_off", "Turn All Off", "Zero background kernel reads", pal.close_bg, cw, S, cfg, g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.ling_enabled = false; cfg.radar_enabled = false;
                     cfg.retri_enabled = false; cfg.retri_calib_drag = false; cfg.ling_calib_drag = false;
                     cfg.bot_one_hit = false; cfg.bot_god_mode = false; cfg.bot_keep_gold = false;
                     SetToast("All features OFF");
                 }
+                if (DrawActionButtonRow("##h_rescan", "Rescan MLBB Libs", "Re-resolve BattleManager & Camera", pal.accent, cw, S, cfg, g_eng.scroll_l)) {
+                    g_eng.rescan_req.store(true, std::memory_order_release);
+                }
             } else if (cfg.active_page == 1) {
-                DrawSectionHeader("3D WORLD ESP (READ-ONLY)", lw, S, cfg);
-                DrawToggleRow("##v_esp", "Master 3D ESP", "Requires Unity Camera lock", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_ec",  "Enemy Callouts", "Diamond emblem + HP bar", &cfg.esp_enemy_callout, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_ehp", "Numeric HP", "Exact current / max HP", &cfg.esp_enemy_hp, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_ed",  "Distance Tag", "Live meters to enemy", &cfg.esp_enemy_dist, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_off", "Off-Screen Arrows", "Directional screen edge chevrons", &cfg.esp_offscreen, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_360", "360 Hero Ring", "Nearby enemy compass ring", &cfg.esp_360_ring, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_cd",  "Enemy Cooldowns", "Live S1 / S2 / ULT / Spell CD", &cfg.esp_cooldowns, lw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("3D WORLD ESP (READ-ONLY)", cw, S, cfg);
+                DrawToggleRow("##v_esp", "Master 3D ESP", "Requires Unity Camera lock", &cfg.esp_enabled, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_ec",  "Enemy Callouts", "Diamond emblem + HP bar", &cfg.esp_enemy_callout, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_ehp", "Numeric HP", "Exact current / max HP", &cfg.esp_enemy_hp, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_ed",  "Distance Tag", "Live meters to enemy", &cfg.esp_enemy_dist, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_cd",  "Enemy Cooldowns", "Live S1 / S2 / ULT / Spell CD", &cfg.esp_cooldowns, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_sn",  "Snaplines", "Thin tactical line to enemy", &cfg.esp_snaplines, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_sns", "Line From Self Hero", "OFF = from top center", &cfg.esp_snap_from_self, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_off", "Off-Screen Arrows", "Directional screen edge chevrons", &cfg.esp_offscreen, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_360", "360 Hero Ring", "Nearby enemy compass ring", &cfg.esp_360_ring, cw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("JUNGLE ESP", cw, S, cfg);
+                DrawToggleRow("##v_jg",  "Jungle Callouts", "Real creeps/buffs + RETRI!", &cfg.esp_jungle_callout, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_bo",  "Boss & Buffs Only", "Lord / Turtle / Orange / Purple", &cfg.esp_boss_only, cw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
-                DrawSectionHeader("AUTO LING SWORD (TEMPEST OF BLADES)", lw, S, cfg);
-                DrawToggleRow("##l_en",  "Enable Auto Ling Sword", "4-sword auto S2 chain + 3D markers", &cfg.ling_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##l_ad",  "Auto S2 Sword Dash", "Auto-dash through swords when S2 ready", &cfg.ling_auto_dash, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##l_esp", "3D Sword Path ESP", "Shows #1->#2->#3->#4 markers & line", &cfg.ling_show_esp, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##l_ol",  "Ling Hero Only (ID 84)", "OFF lets you test S2 dash on any hero", &cfg.ling_only_ling, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##l_geo", "Ult Geometric Fallback", "Auto 4-sword cross on Ult if MEM=0", &cfg.ling_geo_fallback, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##l_btn", "Floating SWORD Button", "Optional 1-tap manual dash trigger", &cfg.ling_trigger_btn, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##l_cal", "Drag SKILL 2 Ring", "Align purple ring over MLBB Skill 2", &cfg.ling_calib_drag, lw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("AUTO LING SWORD (TEMPEST OF BLADES)", cw, S, cfg);
+                char lt1[128], lt2[128];
+                std::snprintf(lt1, sizeof(lt1), "Hero: %s  |  Swords: %zu (%s)",
+                              ws.self_hero_name.empty() ? "-" : ws.self_hero_name.c_str(),
+                              ws.ling_swords.size(), ws.ling_source_txt.c_str());
+                std::snprintf(lt2, sizeof(lt2), "S2: %s (%.1fs)  |  ULT: %.1fs  |  Dashes: %d",
+                              ws.ling_s2_ready ? "READY" : "CD", ws.ling_s2_cd, ws.ling_ult_cd, ws.ling_dash_count);
+                const ImVec2 lp0 = ImGui::GetCursorScreenPos();
+                const float lch = 50.0f * S;
+                cd->AddRectFilled(lp0, ImVec2(lp0.x + cw, lp0.y + lch), WithAlphaU32(pal.chrome_bg, 0.94f * op), 6.0f * S);
+                cd->AddRect(lp0, ImVec2(lp0.x + cw, lp0.y + lch), WithAlphaU32(pal.toggle_on, 0.55f * op), 6.0f * S, 0, 1.1f);
+                DrawUiText(cd, ImVec2(lp0.x + 11.0f * S, lp0.y + 7.0f * S),  12.6f * S, WithAlphaU32(pal.ink, op), lt1, true);
+                DrawUiText(cd, ImVec2(lp0.x + 11.0f * S, lp0.y + 27.0f * S), 11.8f * S, WithAlphaU32(pal.muted, op), lt2, false);
+                ImGui::Dummy(ImVec2(cw, lch + 6.0f * S));
+
+                DrawToggleRow("##l_en",  "Enable Auto Ling Sword", "4-sword auto S2 chain + 3D path", &cfg.ling_enabled, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_ad",  "Auto S2 Sword Dash", "Auto-dash through swords when S2 ready", &cfg.ling_auto_dash, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_esp", "3D Sword Path ESP", "Shows #1->#2->#3->#4 markers & line", &cfg.ling_show_esp, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_ol",  "Ling Hero Only (ID 84)", "OFF lets you test S2 dash on any hero", &cfg.ling_only_ling, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_geo", "Ult 0° Cross Engine", "Exact MLBB 1:30/10:30/7:30/4:30 cross", &cfg.ling_geo_fallback, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_btn", "Floating SWORD Button", "Optional 1-tap manual dash trigger", &cfg.ling_trigger_btn, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_cal", "Drag SKILL 2 Ring", "Align purple ring over MLBB Skill 2", &cfg.ling_calib_drag, cw, S, cfg, g_eng.scroll_l);
+
+                DrawSectionHeader("LING S2 DASH & SWORD TUNING", cw, S, cfg);
+                DrawSliderIntRow("##l_dly",  "Dash Interval (ms)", &cfg.ling_dash_delay_ms, 40, 300, "%d ms", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderFloatRow("##l_rng","Max Sword Reach",    &cfg.ling_max_range, 4.0f, 9.5f, "%.1f m", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##l_px",   "S2 Drag Radius (px)",&cfg.ling_drag_px, 60, 180, "%d px", cw, S, cfg, g_eng.scroll_l);
+                if (cfg.ling_geo_fallback) {
+                    DrawSliderIntRow("##l_udly", "Ult Land Delay (ms)", &cfg.ling_ult_delay_ms, 1200, 2100, "%d ms", cw, S, cfg, g_eng.scroll_l);
+                    DrawSliderFloatRow("##l_grad","Sword Radius (3.6m)", &cfg.ling_geo_radius, 2.8f, 5.2f, "%.2f m", cw, S, cfg, g_eng.scroll_l);
+                    DrawSliderFloatRow("##l_gang","Cross Angle (0°=Exact)", &cfg.ling_geo_angle_deg, 0.0f, 90.0f, "%.0f deg", cw, S, cfg, g_eng.scroll_l);
+                }
+                if (DrawActionButtonRow("##l_ts2", "Test S2 Dash Now", "Fires 1 fast 32ms PHYS-MT drag on SKILL 2", pal.accent, cw, S, cfg, g_eng.scroll_l)) {
+                    g_eng.ling_test_s2_req.store(true, std::memory_order_release);
+                }
+                if (DrawActionButtonRow("##l_diag", "Dump Ling Sword Diag", "Includes auto-captured Ult+2.1s peak sword snapshot!", pal.toggle_on, cw, S, cfg, g_eng.scroll_l)) {
+                    g_eng.dump_debug_req.store(true, std::memory_order_release);
+                }
             } else if (cfg.active_page == 3) {
-                DrawSectionHeader("EXTERNAL AUTO RETRIBUTION", lw, S, cfg);
-                DrawToggleRow("##r_en",  "Enable Auto Retri", "100% auto damage + Lord hitbox fix", &cfg.retri_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_ui",  "External uinput Tap", "OFF = Visual-Only RETRI!", &cfg.retri_uinput_tap, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_snp", "1000Hz Counter-Snipe", "1ms HP lock on enemy skill cast", &cfg.retri_sniper_mode, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_chd", "Contest Threat HUD", "Enemy RT/S2/U + steal HP warning", &cfg.retri_contest_hud, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_bo",  "Lord/Turtle/Buffs Only", "Skips small camps & Wanderer", &cfg.retri_boss_only, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_skw", "Skip Wanderer & Crabs", "Blocks Litho/Crab even if Boss OFF", &cfg.retri_skip_wanderer, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_eo",  "Enemy Nearby Only", "Hold Retri if uncontested", &cfg.retri_enemy_only, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_cld", "Contest Ping-Lead", "OFF=exact; ON=lead ONLY vs enemy", &cfg.retri_contest_lead, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_hum", "Humanized Jitter", "OFF = atomic 16ms frame-safe tap", &cfg.retri_humanize, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_ban", "Top RETRI! Banner", "Big green execute alert", &cfg.retri_show_banner, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_cal", "Drag RETRI Ring", "Align green ring on Retri", &cfg.retri_calib_drag, lw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("EXTERNAL AUTO RETRIBUTION", cw, S, cfg);
+                char rt[128];
+                std::snprintf(rt, sizeof(rt), "Auto Dmg=%d  |  %s  |  DPS=%d/s  |  Near=%dHP @ %.1fm",
+                              ws.computed_retri_dmg, ws.retri_sniper_lock ? "1000Hz LOCK" : "STANDBY",
+                              ws.retri_live_dps, ws.nearest_mob_hp, ws.nearest_mob_dist);
+                DrawUiText(cd, ImGui::GetCursorScreenPos(), 12.0f * S, WithAlphaU32(pal.accent_soft, op), rt, true);
+                ImGui::Dummy(ImVec2(cw, 22.0f * S));
+
+                DrawToggleRow("##r_en",  "Enable Auto Retri", "100% auto damage + Lord hitbox fix", &cfg.retri_enabled, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_ui",  "External uinput Tap", "OFF = Visual-Only RETRI!", &cfg.retri_uinput_tap, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_snp", "1000Hz Counter-Snipe", "1ms HP lock on enemy skill cast", &cfg.retri_sniper_mode, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_chd", "Contest Threat HUD", "Enemy RT/S2/U + steal HP warning", &cfg.retri_contest_hud, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_bo",  "Lord/Turtle/Buffs Only", "Skips small camps & Wanderer", &cfg.retri_boss_only, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_skw", "Skip Wanderer & Crabs", "Blocks Litho/Crab even if Boss OFF", &cfg.retri_skip_wanderer, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_eo",  "Enemy Nearby Only", "Hold Retri if uncontested", &cfg.retri_enemy_only, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_cld", "Contest Ping-Lead", "OFF=exact; ON=lead ONLY vs enemy", &cfg.retri_contest_lead, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_hum", "Humanized Jitter", "OFF = atomic 16ms frame-safe tap", &cfg.retri_humanize, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_ban", "Top RETRI! Banner", "Big green execute alert", &cfg.retri_show_banner, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_cal", "Drag RETRI Ring", "Align green ring on Retri", &cfg.retri_calib_drag, cw, S, cfg, g_eng.scroll_l);
+
+                DrawSectionHeader("RETRI TUNING", cw, S, cfg);
+                DrawSliderFloatRow("##r_rng", "Base Range (+1.6m Lord)", &cfg.retri_max_range, 4.0f, 10.0f, "%.1f m", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderFloatRow("##r_rad", "Enemy Contest Radius",    &cfg.retri_enemy_radius, 6.0f, 24.0f, "%.1f m", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##r_png",   "Contest Ping Lead (ms)",  &cfg.retri_ping_ms, 0, 160, "%d ms", cw, S, cfg, g_eng.scroll_l);
+                if (DrawActionButtonRow("##r_test", "Test Retri Tap Now", "Fires 1 atomic tap at green RETRI ring", pal.toggle_on, cw, S, cfg, g_eng.scroll_l)) {
+                    g_eng.test_tap_req.store(true, std::memory_order_release);
+                }
             } else if (cfg.active_page == 4) {
-                DrawSectionHeader("LOBBY VERDICT & BOT DETECTOR", lw, S, cfg);
-                ImDrawList* ld = ImGui::GetWindowDrawList();
+                DrawSectionHeader("LOBBY VERDICT & BOT DETECTOR", cw, S, cfg);
                 const ImVec2 rp0 = ImGui::GetCursorScreenPos();
-                const float rch = 92.0f * S;
-                const ImU32 vCol = !ws.room.has_room ? IM_COL32(150, 160, 178, 255)
-                                 : (ws.room.bot_count > 0 || ws.room.is_warm_rank) ? IM_COL32(64, 224, 146, 255)
-                                                                                   : IM_COL32(246, 80, 102, 255);
-                ld->AddRectFilled(rp0, ImVec2(rp0.x + lw, rp0.y + rch), cardBg, 14.0f * S);
-                ld->AddRect(rp0, ImVec2(rp0.x + lw, rp0.y + rch), WithAlphaU32(vCol, 0.78f * op), 14.0f * S, 0, 1.3f);
+                const float rch = 78.0f * S;
+                const ImU32 vCol = !ws.room.has_room ? pal.muted
+                                 : (ws.room.bot_count > 0 || ws.room.is_warm_rank) ? pal.toggle_on : pal.close_bg;
+                cd->AddRectFilled(rp0, ImVec2(rp0.x + cw, rp0.y + rch), WithAlphaU32(pal.row_bg, 0.94f * op), 7.0f * S);
+                cd->AddRect(rp0, ImVec2(rp0.x + cw, rp0.y + rch), WithAlphaU32(vCol, 0.80f * op), 7.0f * S, 0, 1.2f);
                 char rb2[128], rb3[96];
                 std::snprintf(rb2, sizeof(rb2), "Bots:%d (Ally %d / Enemy %d)  |  Humans:%d",
                               ws.room.bot_count, ws.room.ally_bots, ws.room.enemy_bots, ws.room.human_count);
                 std::snprintf(rb3, sizeof(rb3), "WarmRank: %s  |  Src: %s",
                               ws.room.is_warm_rank ? "YES" : "NO",
                               ws.room.source_name.empty() ? "Scanning..." : ws.room.source_name.c_str());
-                DrawUiText(ld, ImVec2(rp0.x + 13.0f * S, rp0.y + 11.0f * S), 14.0f * S, WithAlphaU32(vCol, op), ws.room.verdict.c_str(), true);
-                DrawUiText(ld, ImVec2(rp0.x + 13.0f * S, rp0.y + 39.0f * S), 12.6f * S, ink, rb2, false);
-                DrawUiText(ld, ImVec2(rp0.x + 13.0f * S, rp0.y + 64.0f * S), 12.0f * S, muted, rb3, false);
-                ImGui::Dummy(ImVec2(lw, rch + 8.0f * S));
+                DrawUiText(cd, ImVec2(rp0.x + 12.0f * S, rp0.y + 8.0f * S),  13.6f * S, WithAlphaU32(vCol, op), ws.room.verdict.c_str(), true);
+                DrawUiText(cd, ImVec2(rp0.x + 12.0f * S, rp0.y + 33.0f * S), 12.2f * S, WithAlphaU32(pal.ink, op), rb2, false);
+                DrawUiText(cd, ImVec2(rp0.x + 12.0f * S, rp0.y + 54.0f * S), 11.4f * S, WithAlphaU32(pal.muted, op), rb3, false);
+                ImGui::Dummy(ImVec2(cw, rch + 6.0f * S));
 
-                DrawToggleRow("##rm_bdg", "Draft / Match Mini Badge", "Top verdict pill when menu closed", &cfg.room_show_badge, lw, S, cfg, g_eng.scroll_l);
-                if (DrawActionButtonRow("##rm_ref", "Refresh Room Now", "Re-scan Draft RoomData & Live FightPlayerData", IM_COL32(72, 188, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
+                DrawToggleRow("##rm_bdg", "Draft / Match Mini Badge", "Top verdict pill when menu closed", &cfg.room_show_badge, cw, S, cfg, g_eng.scroll_l);
+                if (DrawActionButtonRow("##rm_ref", "Refresh Room Now", "Re-scan Draft RoomData & Live FightPlayerData", pal.accent, cw, S, cfg, g_eng.scroll_l)) {
                     g_eng.room_refresh_req.store(true, std::memory_order_release);
                     SetToast("Refreshing Room Info...");
                 }
 
-                DrawSectionHeader("ALLY TEAM ROSTER", lw, S, cfg);
-                if (!ws.room.has_room) {
-                    DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, "Enter Hero Pick, Loading, or Match to view players.", false);
-                    ImGui::Dummy(ImVec2(lw, 26.0f * S));
-                } else {
+                auto draw_team = [&](const char* hdr, bool want_ally) {
+                    DrawSectionHeader(hdr, cw, S, cfg);
+                    if (!ws.room.has_room) {
+                        DrawUiText(cd, ImGui::GetCursorScreenPos(), 12.0f * S, WithAlphaU32(pal.muted, op), "Waiting for Hero Pick, Loading, or Match...", false);
+                        ImGui::Dummy(ImVec2(cw, 24.0f * S));
+                        return;
+                    }
                     for (const auto& pl : ws.room.players) {
-                        if (pl.camp != ws.room.self_camp) continue;
+                        const bool is_ally = (pl.camp == ws.room.self_camp);
+                        if (is_ally != want_ally) continue;
                         const ImVec2 cp = ImGui::GetCursorScreenPos();
-                        const float ch = 60.0f * S;
-                        const ImU32 bCol = pl.is_bot ? IM_COL32(252, 194, 52, 255) : IM_COL32(64, 214, 146, 255);
-                        ld->AddRectFilled(cp, ImVec2(cp.x + lw, cp.y + ch), cardBg, 12.0f * S);
-                        ld->AddRect(cp, ImVec2(cp.x + lw, cp.y + ch), WithAlphaU32(pl.is_bot ? bCol : IM_COL32(72, 188, 255, 255), 0.48f * op), 12.0f * S, 0, 1.0f);
-                        const float bw = 44.0f * S, bh = 22.0f * S;
+                        const float ch = 54.0f * S;
+                        const ImU32 bCol = pl.is_bot ? IM_COL32(252, 194, 52, 255) : (want_ally ? pal.toggle_on : pal.close_bg);
+                        cd->AddRectFilled(cp, ImVec2(cp.x + cw, cp.y + ch), WithAlphaU32(pal.row_bg, 0.94f * op), 6.0f * S);
+                        cd->AddRect(cp, ImVec2(cp.x + cw, cp.y + ch), WithAlphaU32(bCol, 0.50f * op), 6.0f * S, 0, 1.0f);
+                        const float bw = 42.0f * S, bh = 20.0f * S;
                         const ImVec2 b0(cp.x + 8.0f * S, cp.y + (ch - bh) * 0.5f), b1(b0.x + bw, b0.y + bh);
-                        ld->AddRectFilled(b0, b1, WithAlphaU32(bCol, 0.20f * op), 6.0f * S);
-                        ld->AddRect(b0, b1, WithAlphaU32(bCol, 0.85f * op), 6.0f * S, 0, 1.0f);
+                        cd->AddRectFilled(b0, b1, WithAlphaU32(bCol, 0.22f * op), 4.0f * S);
+                        cd->AddRect(b0, b1, WithAlphaU32(bCol, 0.85f * op), 4.0f * S, 0, 1.0f);
                         const char* bt = pl.is_bot ? "BOT" : "HUM";
-                        const ImVec2 bsz = CalcFontSz(bt, 10.8f * S, true);
-                        DrawUiText(ld, ImVec2(b0.x + (bw - bsz.x) * 0.5f, b0.y + (bh - bsz.y) * 0.5f), 10.8f * S, bCol, bt, true);
+                        const ImVec2 bsz = CalcFontSz(bt, 10.6f * S, true);
+                        DrawUiText(cd, ImVec2(b0.x + (bw - bsz.x) * 0.5f, b0.y + (bh - bsz.y) * 0.5f), 10.6f * S, bCol, bt, true);
 
-                        const ImVec2 rsz = CalcFontSz(pl.rank_text.c_str(), 11.8f * S, true);
-                        DrawUiText(ld, ImVec2(cp.x + lw - rsz.x - 10.0f * S, cp.y + 8.0f * S), 11.8f * S, WithAlphaU32(acc, op), pl.rank_text.c_str(), true);
+                        const ImVec2 rsz = CalcFontSz(pl.rank_text.c_str(), 11.4f * S, true);
+                        DrawUiText(cd, ImVec2(cp.x + cw - rsz.x - 10.0f * S, cp.y + 7.0f * S), 11.4f * S, WithAlphaU32(pal.accent_soft, op), pl.rank_text.c_str(), true);
                         char hbuf[72];
                         if (!pl.spell_name.empty()) std::snprintf(hbuf, sizeof(hbuf), "%s [%s]", pl.hero_name.c_str(), pl.spell_name.c_str());
                         else                        std::snprintf(hbuf, sizeof(hbuf), "%s", pl.hero_name.c_str());
-                        const ImVec2 hsz = CalcFontSz(hbuf, 11.2f * S, false);
-                        DrawUiText(ld, ImVec2(cp.x + lw - hsz.x - 10.0f * S, cp.y + 33.0f * S), 11.2f * S, ink, hbuf, false);
+                        const ImVec2 hsz = CalcFontSz(hbuf, 11.0f * S, false);
+                        DrawUiText(cd, ImVec2(cp.x + cw - hsz.x - 10.0f * S, cp.y + 29.0f * S), 11.0f * S, WithAlphaU32(pal.ink, op), hbuf, false);
 
                         char topL[80], subL[112];
                         if (!pl.squad_tag.empty()) std::snprintf(topL, sizeof(topL), "[%s] %s", pl.squad_tag.c_str(), pl.name.c_str());
@@ -6476,19 +6900,20 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                         else
                             std::snprintf(subL, sizeof(subL), "UID:%llu (%u) | Lv%u | %uG",
                                           static_cast<unsigned long long>(pl.uid), pl.zone_id, pl.role_level, pl.hero_matches);
-                        DrawUiText(ld, ImVec2(b1.x + 9.0f * S, cp.y + 8.0f * S),  13.2f * S, ink, topL, true);
-                        DrawUiText(ld, ImVec2(b1.x + 9.0f * S, cp.y + 33.0f * S), 11.0f * S, muted, subL, false);
-                        ImGui::Dummy(ImVec2(lw, ch + 6.0f * S));
+                        DrawUiText(cd, ImVec2(b1.x + 9.0f * S, cp.y + 7.0f * S),  12.8f * S, WithAlphaU32(pal.ink, op), topL, true);
+                        DrawUiText(cd, ImVec2(b1.x + 9.0f * S, cp.y + 29.0f * S), 10.8f * S, WithAlphaU32(pal.muted, op), subL, false);
+                        ImGui::Dummy(ImVec2(cw, ch + 5.0f * S));
                     }
-                }
+                };
+                draw_team("ENEMY TEAM ROSTER", false);
+                draw_team("ALLY TEAM ROSTER", true);
             } else if (cfg.active_page == 5) {
-                DrawSectionHeader("BOT-MATCH ONLY (PVP SAFE LOCKED)", lw, S, cfg);
-                ImDrawList* ld = ImGui::GetWindowDrawList();
+                DrawSectionHeader("BOT-MATCH ONLY (PVP SAFE LOCKED)", cw, S, cfg);
                 const ImVec2 bp0 = ImGui::GetCursorScreenPos();
-                const float bch = 98.0f * S;
-                const ImU32 bcol = ws.bot_is_bot_match ? IM_COL32(64, 214, 146, 255) : IM_COL32(238, 68, 92, 255);
-                ld->AddRectFilled(bp0, ImVec2(bp0.x + lw, bp0.y + bch), cardBg, 14.0f * S);
-                ld->AddRect(bp0, ImVec2(bp0.x + lw, bp0.y + bch), WithAlphaU32(bcol, 0.72f * op), 14.0f * S, 0, 1.3f);
+                const float bch = 82.0f * S;
+                const ImU32 bcol = ws.bot_is_bot_match ? pal.toggle_on : pal.close_bg;
+                cd->AddRectFilled(bp0, ImVec2(bp0.x + cw, bp0.y + bch), WithAlphaU32(pal.row_bg, 0.94f * op), 7.0f * S);
+                cd->AddRect(bp0, ImVec2(bp0.x + cw, bp0.y + bch), WithAlphaU32(bcol, 0.72f * op), 7.0f * S, 0, 1.2f);
                 const char* bstatus = ws.bot_is_bot_match
                     ? (ws.bot_is_warm_rank ? "WARM-RANK BOTS - UNLOCKED" : "SOLO BOT / PRACTICE - UNLOCKED")
                     : (ws.bot_is_warm_rank ? "WARM-RANK MATCH - SAFE LOCKED" : "PVP / IDLE - SAFE LOCKED");
@@ -6497,203 +6922,80 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                               ws.bot_real_players, ws.bot_count, ws.bot_other_humans, ws.bot_current_gold);
                 std::snprintf(bl3, sizeof(bl3), "Attr: %s  |  Boost: +%d",
                               ws.bot_attr_diag.c_str(), ws.bot_applied_atk);
-                DrawUiText(ld, ImVec2(bp0.x + 13.0f * S, bp0.y + 11.0f * S), 13.8f * S, WithAlphaU32(bcol, op), bstatus, true);
-                DrawUiText(ld, ImVec2(bp0.x + 13.0f * S, bp0.y + 40.0f * S), 12.8f * S, ink, bl2, false);
-                DrawUiText(ld, ImVec2(bp0.x + 13.0f * S, bp0.y + 66.0f * S), 12.4f * S, muted, bl3, false);
-                ImGui::Dummy(ImVec2(lw, bch + 9.0f * S));
+                DrawUiText(cd, ImVec2(bp0.x + 12.0f * S, bp0.y + 8.0f * S),  13.2f * S, WithAlphaU32(bcol, op), bstatus, true);
+                DrawUiText(cd, ImVec2(bp0.x + 12.0f * S, bp0.y + 33.0f * S), 12.2f * S, WithAlphaU32(pal.ink, op), bl2, false);
+                DrawUiText(cd, ImVec2(bp0.x + 12.0f * S, bp0.y + 55.0f * S), 11.6f * S, WithAlphaU32(pal.muted, op), bl3, false);
+                ImGui::Dummy(ImVec2(cw, bch + 6.0f * S));
 
-                DrawToggleRow("##b_1h",   "1-Hit Attack Boost", "Auto-probed LogicAttrComp (+Phy/Mag)", &cfg.bot_one_hit, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##b_god",  "God Mode (Invincible)", "LogicFighter::kCantBeHurt (+0x760)", &cfg.bot_god_mode, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##b_gld",  "Auto Keep 9999 Gold", "PlayerData::kGold (+0x60)", &cfg.bot_keep_gold, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##b_warm", "Allow Warm-Rank Bots", "OFF by default (Ranked safety)", &cfg.bot_allow_warm_rank, lw, S, cfg, g_eng.scroll_l);
-            } else if (cfg.active_page == 6) {
-                DrawSectionHeader("45-DEG FOUNTAIN MINIMAP MAPHACK", lw, S, cfg);
-                DrawToggleRow("##m_en",  "Enable Minimap Radar", "Works without 3D camera", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##m_box", "Keep Align Frame", "Green calibration border", &cfg.radar_align_box, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##m_slf", "Self Cyan Dot", "Verify alignment on your hero", &cfg.radar_self_dot, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##m_nam", "Show Hero Short Tag", "OFF = clean circle only", &cfg.radar_show_names, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##m_min", "Minion & Boss Dots", "Enemy waves + Lord/Turtle", &cfg.radar_show_minions, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##m_flp", "Flip Side Axis", "Mirror Top-L <-> Bot-R", &cfg.radar_flip_axis, lw, S, cfg, g_eng.scroll_l);
-            } else {
-                DrawSectionHeader("STEALTH & HOST CONTROLS", lw, S, cfg);
-                if (DrawToggleRow("##s_sp", "Protected Layer", "Hide overlay from screencap", &cfg.streamproof, lw, S, cfg, g_eng.scroll_l)) {
-                    g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
-                }
-                DrawToggleRow("##s_td", "Show Touch Dot", "Debug touch calibration", &cfg.show_touch_dot, lw, S, cfg, g_eng.scroll_l);
-                DrawSliderFloatRow("##s_al", "UI Opacity", &cfg.ui_alpha, 0.60f, 1.00f, "%.2f", lw, S, cfg, g_eng.scroll_l);
-                DrawSliderIntRow("##s_pm", "Pill Mode (0=Full 1=Dot 2=Ghost)", &cfg.pill_mode, 0, 2, "%d", lw, S, cfg, g_eng.scroll_l);
-                DrawSliderIntRow("##s_tr", "Touch Rot (-1=Auto 0..3)", &cfg.touch_rot_override, -1, 3, "%d", lw, S, cfg, g_eng.scroll_l);
-            }
-            UpdateSmoothTouchScroll(g_eng.scroll_l, lPos, ImVec2(colW, bodyH), S, cfg.active_page);
-        }
-        ImGui::EndChild();
-
-        // RIGHT PANE
-        const ImVec2 rPos(s_pos.x + padX + colW + gapX, bodyY);
-        ImGui::SetCursorScreenPos(rPos);
-        if (ImGui::BeginChild("##mlbb_right", ImVec2(colW, bodyH), false, ImGuiWindowFlags_NoBackground)) {
-            const float rw = colW - 8.0f * S;
-            if (cfg.active_page == 0) {
-                DrawSectionHeader("SETUP GUIDE (PRACTICE MODE FIRST)", rw, S, cfg);
-                ImDrawList* rd = ImGui::GetWindowDrawList();
-                const ImVec2 p0 = ImGui::GetCursorScreenPos();
-                const float gh = 176.0f * S;
-                rd->AddRectFilled(p0, ImVec2(p0.x + rw, p0.y + gh), cardBg, 14.0f * S);
-                rd->AddRect(p0, ImVec2(p0.x + rw, p0.y + gh), WithAlphaU32(acc, 0.34f * op), 14.0f * S, 0, 1.1f);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S),  13.2f * S, ink, "1. Ling Tab -> Enable Auto Ling Sword + align S2 ring", false);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 42.0f * S),  13.2f * S, ink, "2. Room Tab -> Check Ranks, UIDs & Bot/Human verdict", false);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 72.0f * S),  13.2f * S, ink, "3. Cast Ling Ult -> Dump Ling Diag to lock sword ptrs", false);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 102.0f * S), 13.2f * S, ink, "4. Retri Tab -> align green ring on Retribution", false);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 132.0f * S), 13.5f * S, WithAlphaU32(acc, op), "5. Settings -> Save Config (keeps all positions)", true);
-                ImGui::Dummy(ImVec2(rw, gh + 10.0f * S));
-
-                if (DrawActionButtonRow("##h_rescan", "Rescan MLBB Libs", "Re-resolve BattleManager & Camera", IM_COL32(158, 122, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
-                    g_eng.rescan_req.store(true, std::memory_order_release);
-                }
-            } else if (cfg.active_page == 1) {
-                DrawSectionHeader("SNAPLINES & JUNGLE ESP", rw, S, cfg);
-                DrawToggleRow("##v_sn",  "Snaplines", "Thin tactical line to enemy", &cfg.esp_snaplines, rw, S, cfg, g_eng.scroll_r);
-                DrawToggleRow("##v_sns", "Line From Self Hero", "OFF = from top center", &cfg.esp_snap_from_self, rw, S, cfg, g_eng.scroll_r);
-                DrawToggleRow("##v_jg",  "Jungle Callouts", "Real creeps/buffs + RETRI!", &cfg.esp_jungle_callout, rw, S, cfg, g_eng.scroll_r);
-                DrawToggleRow("##v_bo",  "Boss & Buffs Only", "Lord / Turtle / Orange / Purple", &cfg.esp_boss_only, rw, S, cfg, g_eng.scroll_r);
-            } else if (cfg.active_page == 2) {
-                DrawSectionHeader("LING S2 DASH & SWORD TUNING", rw, S, cfg);
-                DrawSliderIntRow("##l_dly", "Dash Interval (ms)", &cfg.ling_dash_delay_ms, 40, 300, "%d ms", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderFloatRow("##l_rng", "Max Sword Reach", &cfg.ling_max_range, 4.0f, 9.5f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##l_px",  "S2 Drag Radius (px)", &cfg.ling_drag_px, 60, 180, "%d px", rw, S, cfg, g_eng.scroll_r);
-                if (cfg.ling_geo_fallback) {
-                    DrawSliderIntRow("##l_udly", "Ult Land Delay (ms)", &cfg.ling_ult_delay_ms, 1000, 2000, "%d ms", rw, S, cfg, g_eng.scroll_r);
-                    DrawSliderFloatRow("##l_grad", "Geo Sword Radius", &cfg.ling_geo_radius, 3.2f, 5.5f, "%.2f m", rw, S, cfg, g_eng.scroll_r);
-                    DrawSliderFloatRow("##l_gang", "Geo Cross Angle", &cfg.ling_geo_angle_deg, 0.0f, 90.0f, "%.0f deg", rw, S, cfg, g_eng.scroll_r);
-                }
-                if (DrawActionButtonRow("##l_ts2", "Test S2 Dash Now", "Fires 1 fast 32ms PHYS-MT drag on SKILL 2", IM_COL32(168, 128, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
-                    g_eng.ling_test_s2_req.store(true, std::memory_order_release);
-                }
-                if (DrawActionButtonRow("##l_diag", "Dump Ling Sword Diag", "Cast Ling Ult then tap -> logs live sword ptrs!", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
-                    g_eng.dump_debug_req.store(true, std::memory_order_release);
-                }
-                char lt1[128], lt2[128];
-                std::snprintf(lt1, sizeof(lt1), "Hero: %s  |  Swords: %zu (%s)",
-                              ws.self_hero_name.empty() ? "-" : ws.self_hero_name.c_str(),
-                              ws.ling_swords.size(), ws.ling_source_txt.c_str());
-                std::snprintf(lt2, sizeof(lt2), "S2: %s (%.1fs)  |  ULT: %.1fs  |  Dashes: %d",
-                              ws.ling_s2_ready ? "READY" : "CD", ws.ling_s2_cd, ws.ling_ult_cd, ws.ling_dash_count);
-                ImDrawList* rd = ImGui::GetWindowDrawList();
-                const ImVec2 tp = ImGui::GetCursorScreenPos();
-                DrawUiText(rd, tp, 12.4f * S, ink, lt1, true);
-                DrawUiText(rd, ImVec2(tp.x, tp.y + 20.0f * S), 12.2f * S, muted, lt2, false);
-                ImGui::Dummy(ImVec2(rw, 44.0f * S));
-            } else if (cfg.active_page == 3) {
-                DrawSectionHeader("COUNTER-SNIPE & RETRI TUNING", rw, S, cfg);
-                DrawSliderFloatRow("##r_rng", "Base Range (+1.6m Lord)", &cfg.retri_max_range, 4.0f, 10.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderFloatRow("##r_rad", "Enemy Contest Radius", &cfg.retri_enemy_radius, 6.0f, 24.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##r_png",   "Contest Ping Lead (ms)", &cfg.retri_ping_ms, 0, 160, "%d ms", rw, S, cfg, g_eng.scroll_r);
-                if (DrawActionButtonRow("##r_test", "Test Retri Tap Now", "Fires 1 atomic tap at green RETRI ring", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
-                    g_eng.test_tap_req.store(true, std::memory_order_release);
-                }
-                if (DrawActionButtonRow("##r_rst", "Reset Retri Defaults", "100% Auto Dmg, Boss+Buffs, Skip Wanderer", IM_COL32(72, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
-                    cfg.retri_boss_only = true; cfg.retri_skip_wanderer = true;
-                    cfg.retri_contest_lead = false; cfg.retri_sniper_mode = true;
-                    cfg.retri_max_range = 6.8f; cfg.retri_enemy_radius = 14.0f; cfg.retri_ping_ms = 45;
-                    SetToast("Retri defaults restored");
-                }
-                char rt[120];
-                std::snprintf(rt, sizeof(rt), "Auto Dmg=%d | %s | DPS=%d/s | Near=%dHP @ %.1fm",
-                              ws.computed_retri_dmg, ws.retri_sniper_lock ? "1000Hz LOCK" : "STANDBY",
-                              ws.retri_live_dps, ws.nearest_mob_hp, ws.nearest_mob_dist);
-                DrawUiText(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), 12.6f * S, muted, rt, false);
-                ImGui::Dummy(ImVec2(rw, 24.0f * S));
-            } else if (cfg.active_page == 4) {
-                DrawSectionHeader("ENEMY TEAM ROSTER & RANKS", rw, S, cfg);
-                ImDrawList* rd = ImGui::GetWindowDrawList();
-                if (!ws.room.has_room) {
-                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.6f * S, muted, "Waiting for Hero Pick, Loading, or Match...", false);
-                    ImGui::Dummy(ImVec2(rw, 28.0f * S));
-                } else {
-                    for (const auto& pl : ws.room.players) {
-                        if (pl.camp == ws.room.self_camp) continue;
-                        const ImVec2 cp = ImGui::GetCursorScreenPos();
-                        const float ch = 60.0f * S;
-                        const ImU32 bCol = pl.is_bot ? IM_COL32(252, 194, 52, 255) : IM_COL32(246, 80, 102, 255);
-                        rd->AddRectFilled(cp, ImVec2(cp.x + rw, cp.y + ch), cardBg, 12.0f * S);
-                        rd->AddRect(cp, ImVec2(cp.x + rw, cp.y + ch), WithAlphaU32(bCol, 0.52f * op), 12.0f * S, 0, 1.0f);
-                        const float bw = 44.0f * S, bh = 22.0f * S;
-                        const ImVec2 b0(cp.x + 8.0f * S, cp.y + (ch - bh) * 0.5f), b1(b0.x + bw, b0.y + bh);
-                        rd->AddRectFilled(b0, b1, WithAlphaU32(bCol, 0.20f * op), 6.0f * S);
-                        rd->AddRect(b0, b1, WithAlphaU32(bCol, 0.85f * op), 6.0f * S, 0, 1.0f);
-                        const char* bt = pl.is_bot ? "BOT" : "HUM";
-                        const ImVec2 bsz = CalcFontSz(bt, 10.8f * S, true);
-                        DrawUiText(rd, ImVec2(b0.x + (bw - bsz.x) * 0.5f, b0.y + (bh - bsz.y) * 0.5f), 10.8f * S, bCol, bt, true);
-
-                        const ImVec2 rsz = CalcFontSz(pl.rank_text.c_str(), 11.8f * S, true);
-                        DrawUiText(rd, ImVec2(cp.x + rw - rsz.x - 10.0f * S, cp.y + 8.0f * S), 11.8f * S, WithAlphaU32(acc, op), pl.rank_text.c_str(), true);
-                        char hbuf[80];
-                        if (!pl.spell_name.empty() && !pl.ban_hero_name.empty())
-                            std::snprintf(hbuf, sizeof(hbuf), "%s [%s] (B:%s)", pl.hero_name.c_str(), pl.spell_name.c_str(), pl.ban_hero_name.c_str());
-                        else if (!pl.spell_name.empty())
-                            std::snprintf(hbuf, sizeof(hbuf), "%s [%s]", pl.hero_name.c_str(), pl.spell_name.c_str());
-                        else if (!pl.ban_hero_name.empty())
-                            std::snprintf(hbuf, sizeof(hbuf), "%s (Ban:%s)", pl.hero_name.c_str(), pl.ban_hero_name.c_str());
-                        else
-                            std::snprintf(hbuf, sizeof(hbuf), "%s", pl.hero_name.c_str());
-                        const ImVec2 hsz = CalcFontSz(hbuf, 11.2f * S, false);
-                        DrawUiText(rd, ImVec2(cp.x + rw - hsz.x - 10.0f * S, cp.y + 33.0f * S), 11.2f * S, ink, hbuf, false);
-
-                        char topL[88], subL[120];
-                        if (!pl.squad_tag.empty())
-                            std::snprintf(topL, sizeof(topL), "[%s] %s%s%s", pl.squad_tag.c_str(), pl.name.c_str(),
-                                          pl.country.empty() ? "" : " (", pl.country.empty() ? "" : (pl.country + ")").c_str());
-                        else
-                            std::snprintf(topL, sizeof(topL), "%s%s%s", pl.name.c_str(),
-                                          pl.country.empty() ? "" : " (", pl.country.empty() ? "" : (pl.country + ")").c_str());
-                        if (pl.is_bot && !pl.bot_reason.empty())
-                            std::snprintf(subL, sizeof(subL), "UID:%llu (%u) | %s | Lv%u",
-                                          static_cast<unsigned long long>(pl.uid), pl.zone_id, pl.bot_reason.c_str(), pl.role_level);
-                        else if (pl.kills >= 0)
-                            std::snprintf(subL, sizeof(subL), "UID:%llu (%u) | Lv%u | %d/%d | ELO:%u",
-                                          static_cast<unsigned long long>(pl.uid), pl.zone_id, pl.role_level, pl.kills, pl.deaths, pl.elo);
-                        else
-                            std::snprintf(subL, sizeof(subL), "UID:%llu (%u) | Lv%u | %uG | ELO:%u",
-                                          static_cast<unsigned long long>(pl.uid), pl.zone_id, pl.role_level, pl.hero_matches, pl.elo);
-                        DrawUiText(rd, ImVec2(b1.x + 9.0f * S, cp.y + 8.0f * S),  13.2f * S, ink, topL, true);
-                        DrawUiText(rd, ImVec2(b1.x + 9.0f * S, cp.y + 33.0f * S), 11.0f * S, muted, subL, false);
-                        ImGui::Dummy(ImVec2(rw, ch + 6.0f * S));
-                    }
-                }
-            } else if (cfg.active_page == 5) {
-                DrawSectionHeader("BOT TOOLS TUNING & ACTIONS", rw, S, cfg);
-                DrawSliderIntRow("##b_atk", "1-Hit Atk Boost (+)", &cfg.bot_atk_boost, 2000, 25000, "%d", rw, S, cfg, g_eng.scroll_r);
-                if (DrawActionButtonRow("##b_addg", "Add +9999 Gold Now", "Writes PlayerData::kGold in bot lobby", IM_COL32(242, 184, 56, 255), rw, S, cfg, g_eng.scroll_r)) {
+                DrawToggleRow("##b_1h",   "1-Hit Attack Boost", "Auto-probed LogicAttrComp (+Phy/Mag)", &cfg.bot_one_hit, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##b_god",  "God Mode (Invincible)", "LogicFighter::kCantBeHurt (+0x760)", &cfg.bot_god_mode, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##b_gld",  "Auto Keep 9999 Gold", "PlayerData::kGold (+0x60)", &cfg.bot_keep_gold, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##b_warm", "Allow Warm-Rank Bots", "OFF by default (Ranked safety)", &cfg.bot_allow_warm_rank, cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##b_atk", "1-Hit Atk Boost (+)", &cfg.bot_atk_boost, 2000, 25000, "%d", cw, S, cfg, g_eng.scroll_l);
+                if (DrawActionButtonRow("##b_addg", "Add +9999 Gold Now", "Writes PlayerData::kGold in bot lobby", IM_COL32(248, 198, 76, 255), cw, S, cfg, g_eng.scroll_l)) {
                     g_eng.bot_add_gold_req.fetch_add(9999, std::memory_order_relaxed);
                     SetToast("Queued +9999 Gold");
                 }
-                if (DrawActionButtonRow("##b_prob", "Re-Probe LogicAttrComp", "Re-scan AttrKind 102/103/105 layout", IM_COL32(158, 122, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                if (DrawActionButtonRow("##b_prob", "Re-Probe LogicAttrComp", "Re-scan AttrKind 102/103/105 layout", pal.accent, cw, S, cfg, g_eng.scroll_l)) {
                     g_eng.bot_reprobe_req.store(true, std::memory_order_release);
                     SetToast("Re-probing LogicAttrComp...");
                 }
-                if (DrawActionButtonRow("##b_diag", "Dump Practice Diag", "Dumps LogicAttrComp to .dc_m_diag.txt", IM_COL32(92, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
-                    g_eng.dump_debug_req.store(true, std::memory_order_release);
-                }
             } else if (cfg.active_page == 6) {
-                DrawSectionHeader("MINIMAP ALIGNMENT SLIDERS", rw, S, cfg);
-                DrawSliderIntRow("##m_x",   "Map Position X", &cfg.radar_pos_x, -40, 450, "%d px", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##m_y",   "Map Position Y", &cfg.radar_pos_y, -40, 320, "%d px", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##m_sz",  "Map Box Size",   &cfg.radar_box_size, 80, 600, "%d px", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##m_ic",  "Enemy Icon Size",&cfg.radar_icon_size, 10, 40, "%d px", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderFloatRow("##m_zm","Map Zoom",       &cfg.radar_map_zoom, 0.60f, 1.60f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
+                DrawSectionHeader("45-DEG FOUNTAIN MINIMAP MAPHACK", cw, S, cfg);
+                DrawToggleRow("##m_en",  "Enable Minimap Radar", "Works without 3D camera", &cfg.radar_enabled, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##m_box", "Keep Align Frame", "Green calibration border", &cfg.radar_align_box, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##m_slf", "Self Cyan Dot", "Verify alignment on your hero", &cfg.radar_self_dot, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##m_nam", "Show Hero Short Tag", "OFF = clean circle only", &cfg.radar_show_names, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##m_min", "Minion & Boss Dots", "Enemy waves + Lord/Turtle", &cfg.radar_show_minions, cw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##m_flp", "Flip Side Axis", "Mirror Top-L <-> Bot-R", &cfg.radar_flip_axis, cw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("MINIMAP ALIGNMENT", cw, S, cfg);
+                DrawSliderIntRow("##m_x",   "Map Position X",  &cfg.radar_pos_x, -40, 450, "%d px", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##m_y",   "Map Position Y",  &cfg.radar_pos_y, -40, 320, "%d px", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##m_sz",  "Map Box Size",    &cfg.radar_box_size, 80, 600, "%d px", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##m_ic",  "Enemy Icon Size", &cfg.radar_icon_size, 10, 40, "%d px", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderFloatRow("##m_zm","Map Zoom",        &cfg.radar_map_zoom, 0.60f, 1.60f, "%.2fx", cw, S, cfg, g_eng.scroll_l);
             } else {
-                DrawSectionHeader("THEME & ACTIONS", rw, S, cfg);
-                DrawSliderIntRow("##s_th", ThemeName(cfg.theme_id), &cfg.theme_id, 0, THEME_COUNT - 1, "%d", rw, S, cfg, g_eng.scroll_r);
-                if (DrawActionButtonRow("##s_save", "Save Config", "Persists Ling, Retri, Room, Radar & Theme", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
+                DrawSectionHeader("APPEARANCE & STEALTH", cw, S, cfg);
+                if (DrawToggleRow("##s_sp", "Protected Layer", "Hide overlay from screencap", &cfg.streamproof, cw, S, cfg, g_eng.scroll_l)) {
+                    g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
+                }
+                DrawToggleRow("##s_td", "Show Touch Dot", "Debug touch calibration", &cfg.show_touch_dot, cw, S, cfg, g_eng.scroll_l);
+                bool full_mode = !cfg.ui_compact;
+                if (DrawChipPairRow("##s_dens", "Row Style Mode", &full_mode, "Full", "Compact", cw, S, cfg, g_eng.scroll_l)) {
+                    cfg.ui_compact = !full_mode;
+                }
+                DrawSliderIntRow("##s_th",  ThemeName(cfg.theme_id), &cfg.theme_id, 0, THEME_COUNT - 1, "%d", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderFloatRow("##s_al","UI Opacity", &cfg.ui_alpha, 0.60f, 1.00f, "%.2f", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##s_pm",  "Pill Mode (0=Full 1=Dot 2=Ghost)", &cfg.pill_mode, 0, 2, "%d", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##s_tr",  "Touch Rot (-1=Auto 0..3)", &cfg.touch_rot_override, -1, 3, "%d", cw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("CONFIG & DIAGNOSTICS", cw, S, cfg);
+                if (DrawActionButtonRow("##s_save", "Save Config", "Persists Ling, Retri, Room, Radar & Theme", pal.toggle_on, cw, S, cfg, g_eng.scroll_l)) {
                     SaveConfigToFile(cfg);
                 }
-                if (DrawActionButtonRow("##s_dbg", "Dump Practice Diag", "Writes /data/local/tmp/.dc_m_diag.txt", IM_COL32(92, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                if (DrawActionButtonRow("##s_dbg", "Dump Practice Diag", "Writes /data/local/tmp/.dc_m_diag.txt", pal.accent, cw, S, cfg, g_eng.scroll_l)) {
                     g_eng.dump_debug_req.store(true, std::memory_order_release);
                 }
             }
-            UpdateSmoothTouchScroll(g_eng.scroll_r, rPos, ImVec2(colW, bodyH), S, cfg.active_page);
+            UpdateSmoothTouchScroll(g_eng.scroll_l, cPos, ImVec2(cW, cH), S, cfg.active_page);
         }
         ImGui::EndChild();
+
+        // 6. Bottom Status Footer Bar
+        const float footMidY = bEnd.y - footH * 0.5f;
+        char fLeft[96];
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 3.5 · %s", ws.status_diag.c_str());
+        const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
+        DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
+
+        const char* tName = ThemeName(cfg.theme_id);
+        const ImVec2 frSz = CalcFontSz(tName, 12.2f * S, true);
+        const float frX = bEnd.x - frSz.x - 14.0f * S;
+        DrawUiText(d, ImVec2(frX, footMidY - frSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent, op), tName, true);
+        for (int di = 0; di < 3; ++di) {
+            const float dx = frX - (22.0f - di * 6.0f) * S;
+            d->AddRectFilled(ImVec2(dx, footMidY - 2.0f * S), ImVec2(dx + 3.5f * S, footMidY + 1.5f * S),
+                             WithAlphaU32(di == 2 ? pal.toggle_on : pal.accent, op));
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
