@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.1 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.2 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -93,7 +93,7 @@ namespace mlbb_ext {
     }
 }
 
-static constexpr int kConfigVersion = 207;
+static constexpr int kConfigVersion = 208;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -151,7 +151,7 @@ struct OverlayConfig {
     bool  aim_enabled        = false; // Master Aim Prediction toggle (independent of 3D ESP)
     bool  aim_target_nearest = false; // Exact JNI target mode: ON = Nearest | OFF = Lowest HP%
     bool  aim_near_circle    = false; // Floating on-screen NEAR ON/OFF quick-toggle circle (from jni/Main.cpp)
-    bool  aim_visible_only   = true;  // Exact JNI visibility filter (skip enemies hidden in fog)
+    bool  aim_visible_only   = false; // Optional JNI visibility filter (OFF by default so targets never vanish!)
     bool  aim_all_enemies    = false; // OFF = JNI primary target reticle; ON = show reticles on all in-range enemies
     bool  aim_show_line      = true;  // Glowing 3D Aim Lock Line from hero -> predicted intercept
     bool  aim_show_fov       = true;  // 3D ground range / FOV ring (90..360 deg, default 360)
@@ -164,7 +164,10 @@ struct OverlayConfig {
     bool  aim_use_s2         = true;  // Optional Quick-Cast Bar S2
     bool  aim_use_s3         = true;  // Optional Quick-Cast Bar ULT
     bool  aim_use_spell      = false; // Optional Quick-Cast Bar Spell (Flameshot)
-    bool  aim_fire_btn       = false; // Optional floating 1-tap PHYS-MT quick-cast bar (OFF by default)
+    bool  aim_fire_btn       = false; // Floating 1-tap PHYS-MT quick-cast bar (S1/S2/ULT)
+    bool  aim_auto_s1        = false; // Hands-free Auto Skill 1 via PHYS-MT (skips dashes)
+    bool  aim_auto_s2        = false; // Hands-free Auto Skill 2 via PHYS-MT (skips dashes)
+    bool  aim_auto_s3        = false; // Hands-free Auto Ult (S3) via PHYS-MT (skips dashes)
     bool  aim_calib_drag     = false; // Draggable S1/S2/ULT/QuickBar calibration rings
     float aim_s1_x_norm      = 0.713f;// Measured MLBB S1 button center (2712x1220)
     float aim_s1_y_norm      = 0.876f;
@@ -241,7 +244,9 @@ struct OverlayConfig {
                aim_show_line == o.aim_show_line && aim_show_fov == o.aim_show_fov &&
                aim_show_reticle == o.aim_show_reticle && aim_fov_deg == o.aim_fov_deg &&
                aim_max_range == o.aim_max_range && aim_line_width == o.aim_line_width &&
-               aim_fire_btn == o.aim_fire_btn && aim_calib_drag == o.aim_calib_drag &&
+               aim_fire_btn == o.aim_fire_btn && aim_auto_s1 == o.aim_auto_s1 &&
+               aim_auto_s2 == o.aim_auto_s2 && aim_auto_s3 == o.aim_auto_s3 &&
+               aim_calib_drag == o.aim_calib_drag &&
                room_show_badge == o.room_show_badge &&
                aim_s1_x_norm == o.aim_s1_x_norm && aim_s1_y_norm == o.aim_s1_y_norm &&
                aim_s2_x_norm == o.aim_s2_x_norm && aim_s2_y_norm == o.aim_s2_y_norm &&
@@ -302,6 +307,9 @@ struct EnemySnap {
     bool        has_retri    = false;
     int32_t     hero_id      = 0;
     bool        visible      = true;
+    bool        vis_blood    = false;
+    bool        vis_sight    = false;
+    bool        vis_rend     = false;
     float       speed_mps    = 0.0f;
     byte_mem::Vec3 pred_pos{};
     float       pred_lead_s  = 0.0f;
@@ -417,6 +425,9 @@ struct WorldSnapshot {
     float       aim_target_lead = 0.0f;
     float       aim_target_spd  = 0.0f;
     int         aim_cast_count  = 0;
+    bool        aim_s1_ready    = true;
+    bool        aim_s2_ready    = true;
+    bool        aim_s3_ready    = true;
     std::string aim_profile_txt = "SKILL";
 
     // External Room Info snapshot (Draft/Loading + Live Battle)
@@ -650,6 +661,9 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "aim_max_range=%.2f\n", c.aim_max_range);
     std::fprintf(f, "aim_line_width=%.2f\n", c.aim_line_width);
     std::fprintf(f, "aim_fire_btn=%d\n", c.aim_fire_btn ? 1 : 0);
+    std::fprintf(f, "aim_auto_s1=%d\n", c.aim_auto_s1 ? 1 : 0);
+    std::fprintf(f, "aim_auto_s2=%d\n", c.aim_auto_s2 ? 1 : 0);
+    std::fprintf(f, "aim_auto_s3=%d\n", c.aim_auto_s3 ? 1 : 0);
     std::fprintf(f, "room_show_badge=%d\n", c.room_show_badge ? 1 : 0);
     std::fprintf(f, "aim_s1_x_norm=%.4f\n", c.aim_s1_x_norm);
     std::fprintf(f, "aim_s1_y_norm=%.4f\n", c.aim_s1_y_norm);
@@ -736,7 +750,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "aim_enabled") c.aim_enabled = (iv != 0);
         else if (k == "aim_target_nearest") c.aim_target_nearest = (iv != 0);
         else if (k == "aim_near_circle") c.aim_near_circle = (iv != 0);
-        else if (k == "aim_visible_only") c.aim_visible_only = (iv != 0);
+        else if (k == "aim_visible_only" && ver >= 208) c.aim_visible_only = (iv != 0);
         else if (k == "aim_all_enemies") c.aim_all_enemies = (iv != 0);
         else if (k == "aim_skill_slot") c.aim_skill_slot = std::clamp(iv, 0, 2);
         else if (k == "aim_use_s1") c.aim_use_s1 = (iv != 0);
@@ -750,6 +764,9 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "aim_max_range") c.aim_max_range = std::clamp(fv, 6.0f, 30.0f);
         else if (k == "aim_line_width") c.aim_line_width = std::clamp(fv, 1.5f, 6.0f);
         else if (k == "aim_fire_btn" && ver >= 205) c.aim_fire_btn = (iv != 0);
+        else if (k == "aim_auto_s1") c.aim_auto_s1 = (iv != 0);
+        else if (k == "aim_auto_s2") c.aim_auto_s2 = (iv != 0);
+        else if (k == "aim_auto_s3") c.aim_auto_s3 = (iv != 0);
         else if (k == "room_show_badge") c.room_show_badge = (iv != 0);
         else if (k == "aim_s1_x_norm" && ver >= 205) c.aim_s1_x_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "aim_s1_y_norm" && ver >= 205) c.aim_s1_y_norm = std::clamp(fv, 0.05f, 0.98f);
@@ -831,12 +848,13 @@ public:
         const int min_y = g_eng.panel.min_y.load(std::memory_order_relaxed);
         const int max_y = std::max(min_y + 100, g_eng.panel.max_y.load(std::memory_order_relaxed));
         {
-            int px0 = 0, px1 = 0, py0 = 0, py1 = 0;
-            const int pfd = OpenPhysTouchWrite(px0, px1, py0, py1);
+            int px0 = 0, px1 = 0, py0 = 0, py1 = 0, pmax_slot = 9;
+            const int pfd = OpenPhysTouchWrite(px0, px1, py0, py1, pmax_slot);
             if (pfd >= 0) {
                 ::close(fd);
                 fd_ = pfd; is_phys_ = true;
                 min_x_ = px0; max_x_ = px1; min_y_ = py0; max_y_ = py1;
+                max_slot_ = std::clamp(pmax_slot, 1, 15);
                 status_ = "PHYS-MT READY";
                 return true;
             }
@@ -897,7 +915,7 @@ public:
     }
 
     bool is_phys_ = false;
-    static int OpenPhysTouchWrite(int& mn_x, int& mx_x, int& mn_y, int& mx_y) {
+    static int OpenPhysTouchWrite(int& mn_x, int& mx_x, int& mn_y, int& mx_y, int& out_max_slot) {
         const std::string in_dir = DC_STR("/dev/input");
         DIR* dir = opendir(in_dir.c_str());
         if (!dir) return -1;
@@ -924,6 +942,8 @@ public:
                             if (best >= 0) ::close(best);
                             best = fd; best_area = area;
                             mn_x = ax.minimum; mx_x = ax.maximum; mn_y = ay.minimum; mx_y = ay.maximum;
+                            struct input_absinfo aslot{};
+                            out_max_slot = (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &aslot) == 0 && aslot.maximum >= 1) ? aslot.maximum : 9;
                             continue;
                         }
                     }
@@ -970,7 +990,7 @@ public:
 
         const int out_fd = fd_;
         const bool shared_mt = is_phys_;
-        const int slot = shared_mt ? std::clamp(mt_slot, 8, 9) : 0;
+        const int slot = shared_mt ? std::clamp(mt_slot, 0, max_slot_) : 0;
 
         auto write_pkt = [&](const struct input_event* arr, int count) -> bool {
             std::lock_guard<std::mutex> lk(g_eng.input_write_mtx);
@@ -1047,7 +1067,7 @@ public:
 
         const int out_fd = fd_;
         const bool shared_mt = is_phys_;
-        const int slot = shared_mt ? std::clamp(mt_slot, 8, 9) : 0;
+        const int slot = shared_mt ? std::clamp(mt_slot, 0, max_slot_) : 0;
 
         auto write_pkt = [&](const struct input_event* arr, int count) -> bool {
             std::lock_guard<std::mutex> lk(g_eng.input_write_mtx);
@@ -1130,6 +1150,7 @@ private:
     bool failed_once_ = false;
     int min_x_ = 0, max_x_ = 1220;
     int min_y_ = 0, max_y_ = 2712;
+    int max_slot_ = 9;
     int track_id_ = 100;
     std::string status_ = "STANDBY";
 };
@@ -2124,6 +2145,15 @@ static SkillPredProfile ResolveJniSkillProfile(int32_t hero_id, int skill_slot, 
     if (hero_id == 61)  return { 20.0f, 0.14f, 12.0f, 0.85f, false, false, false, "CHANGE"     };
     if (self_spell == 20160 && isS3) return { 22.0f, 0.16f, 160.0f, 2.20f, false, true, false, "FLAMESHOT" };
 
+    // Exact JNI dash-skip list so Auto-Skill never dashes you into towers/enemies
+    if ((hero_id == 32 && isS3) || (hero_id == 63 && isS3) || (hero_id == 71 && isS1) ||
+        (hero_id == 31 && isS1) || (hero_id == 79 && isS2) || (hero_id == 65 && isS2) ||
+        (hero_id == 105 && isS2) || (hero_id == 73 && isS2) || (hero_id == 47 && isS1) ||
+        (hero_id == 26 && isS2) || (hero_id == 21 && isS2) || (hero_id == 17 && isS2) ||
+        (hero_id == 84 && (isS1 || isS2))) {
+        return { 18.0f, 0.14f, std::clamp(cfg.aim_max_range, 6.0f, 30.0f), 0.75f, false, false, true, "DASH-SKIP" };
+    }
+
     return { 18.0f, 0.14f, std::clamp(cfg.aim_max_range, 6.0f, 30.0f), 0.90f, false, false, false, "SKILL" };
 }
 
@@ -2146,12 +2176,13 @@ static bool ReadSmoothEntityPos(const byte_mem::Client& cli, uint64_t ent, byte_
 }
 
 // Exact port of jni/MLBB_AutoSkill.h::IsEntityVisible
-static bool IsJniEntityVisible(const byte_mem::Client& cli, uint64_t ent) {
-    bool blood_vis = false, sight = false, rend_vis = false;
-    cli.Read<bool>(ent + mlbb_ext::kUnityBloodVisible, blood_vis);
-    cli.Read<bool>(ent + mlbb::ShowEntity::kCanSight, sight);
-    cli.Read<bool>(ent + mlbb::ShowEntity::kRendererVisible, rend_vis);
-    return blood_vis || sight || rend_vis;
+static bool IsJniEntityVisible(const byte_mem::Client& cli, uint64_t ent,
+                               bool& out_blood, bool& out_sight, bool& out_rend) {
+    out_blood = out_sight = out_rend = false;
+    cli.Read<bool>(ent + mlbb_ext::kUnityBloodVisible, out_blood);
+    cli.Read<bool>(ent + mlbb::ShowEntity::kCanSight, out_sight);
+    cli.Read<bool>(ent + mlbb::ShowEntity::kRendererVisible, out_rend);
+    return out_blood || out_sight || out_rend;
 }
 
 struct EnemyVelTrack {
@@ -3714,7 +3745,9 @@ static void UpdateExternalBotTools(const byte_mem::Client& cli, uint64_t lbm,
                 cli.Read<bool>(fpd + mlbb::FightPlayerData::kWarmBattleAIRobot, f_warm);
                 cli.Read<bool>(fpd + mlbb::FightPlayerData::kFakeRole, f_fake);
                 if (f_warm) warm_bots++;
-                if (f_rob || f_warm || f_fake) is_bot = true;
+                uint64_t f_uid = 0;
+                cli.Read<uint64_t>(fpd + mlbb_ext::FightPlayerData::kAccountId, f_uid);
+                if (f_rob || f_warm || f_fake || (f_uid > 0 && f_uid <= 100000ULL)) is_bot = true;
             }
             if (is_bot) ++bots;
             else ++other_humans;
@@ -3846,7 +3879,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.1) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.2) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -3878,11 +3911,19 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                  static_cast<unsigned long long>(ws.cam.mat_off),
                  ws.cam.row_major ? 1 : 0, ws.cam_diag.c_str(), ws.uinput_diag.c_str());
 
+    std::fprintf(f, "AimPred: hasTarget=%d tgt='%s' dist=%.1fm spd=%.2fm/s lead=%.0fms prof='%s' selfHero='%s' casts=%d\n",
+                 ws.aim_has_target ? 1 : 0, ws.aim_target_name.c_str(),
+                 ws.aim_target_dist, ws.aim_target_spd, ws.aim_target_lead * 1000.0f,
+                 ws.aim_profile_txt.c_str(), ws.self_hero_name.c_str(), ws.aim_cast_count);
+
     std::fprintf(f, "\n--- Live Enemies (%zu) ---\n", ws.enemies.size());
     for (const auto& e : ws.enemies) {
-        std::fprintf(f, "  %-16s HP=%d/%d Dist=%.1fm Pos=(%.1f,%.1f,%.1f) UV=(%.3f,%.3f)\n",
+        std::fprintf(f, "  %-16s HP=%d/%d Dist=%.1fm Vis=%d(b=%d,s=%d,r=%d) Spd=%.2f Lead=%.0fms Pos=(%.1f,%.1f,%.1f) Pred=(%.1f,%.1f,%.1f) UV=(%.3f,%.3f)\n",
                      e.name.c_str(), e.hp, e.hp_max, e.dist_m,
-                     e.world_pos.x, e.world_pos.y, e.world_pos.z, e.radar_u, e.radar_v);
+                     e.visible ? 1 : 0, e.vis_blood ? 1 : 0, e.vis_sight ? 1 : 0, e.vis_rend ? 1 : 0,
+                     e.speed_mps, e.pred_lead_s * 1000.0f,
+                     e.world_pos.x, e.world_pos.y, e.world_pos.z,
+                     e.pred_pos.x, e.pred_pos.y, e.pred_pos.z, e.radar_u, e.radar_v);
     }
 
     std::fprintf(f, "\n--- Live Jungle Monsters (%zu / total=%d) ---\n", ws.jungles.size(), ws.total_mobs_list);
@@ -4353,7 +4394,8 @@ static void ReaderThreadMain() {
         }
 
         // Read live BattleManager / LogicBattleManager / ShowBattleCamera instances (ONLY what active features need!)
-        const bool need_lbm = cfg.retri_enabled || want_bots || want_room ||
+        const bool want_aim_auto = cfg.aim_enabled && (cfg.aim_auto_s1 || cfg.aim_auto_s2 || cfg.aim_auto_s3);
+        const bool need_lbm = cfg.retri_enabled || want_aim_auto || want_bots || want_room ||
                               (cfg.esp_enabled && cfg.esp_cooldowns) ||
                               (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 3 || cfg.active_page == 4 || cfg.active_page == 5)) ||
                               dump_req;
@@ -4661,15 +4703,18 @@ static void ReaderThreadMain() {
             ws.cam_diag = "OFF";
         }
 
-        const bool need_any_cd = cfg.retri_enabled || (cfg.esp_enabled && cfg.esp_cooldowns);
+        const bool need_any_cd = cfg.retri_enabled || want_aim_auto || (cfg.esp_enabled && cfg.esp_cooldowns);
         uint32_t live_frame_ms = 0;
         if (need_any_cd && IsValidPtr(lbm)) {
             cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(lbm) + 0x13CULL, live_frame_ms);
         }
         const int64_t track_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start.time_since_epoch()).count();
-        const HeroCooldowns self_cds = (cfg.retri_enabled && IsValidPtr(local_player) && live_frame_ms > 0U)
+        const HeroCooldowns self_cds = ((cfg.retri_enabled || want_aim_auto) && IsValidPtr(local_player) && live_frame_ms > 0U)
             ? ReadHeroCooldowns(cli, local_player, ws.self_spell_id, live_frame_ms) : HeroCooldowns{};
         const bool self_retri_ready = (!self_cds.valid || self_cds.spell_sec <= 0.05f);
+        ws.aim_s1_ready = (!self_cds.valid || self_cds.s1_sec  <= 0.08f);
+        ws.aim_s2_ready = (!self_cds.valid || self_cds.s2_sec  <= 0.08f);
+        ws.aim_s3_ready = (!self_cds.valid || self_cds.ult_sec <= 0.08f);
 
         // 5. Read Enemy Heroes — ONLY when an enemy-using feature is actually ON!
         const bool need_enemies_esp = cfg.esp_enabled && (cfg.esp_enemy_callout || cfg.esp_snaplines ||
@@ -4709,7 +4754,7 @@ static void ReaderThreadMain() {
 
                     // Cached hero name + spell ID (read ONCE per match per hero!)
                     auto it_m = enemy_meta_cache.find(hero);
-                    if (it_m == enemy_meta_cache.end()) {
+                    if (it_m == enemy_meta_cache.end() || it_m->second.name == "Enemy") {
                         CachedEnemyMeta cm{};
                         uint64_t hname_p = 0;
                         if (cli.Read<uint64_t>(hero + mlbb::ShowPlayer::kHeroName, hname_p)) {
@@ -4730,7 +4775,8 @@ static void ReaderThreadMain() {
                         }
                         if (k > 0) cm.short_tag[k] = '\0';
                         cli.Read<int32_t>(hero + mlbb::ShowPlayer::kSummonSkillId, cm.spell_id);
-                        it_m = enemy_meta_cache.emplace(hero, std::move(cm)).first;
+                        enemy_meta_cache[hero] = std::move(cm);
+                        it_m = enemy_meta_cache.find(hero);
                     }
                     es.name = it_m->second.name;
                     std::memcpy(es.short_tag, it_m->second.short_tag, 4);
@@ -4765,8 +4811,8 @@ static void ReaderThreadMain() {
                         }
                     }
                     // Exact JNI Visibility + 40ms EMA Velocity + kMoveDir Fusion + Quadratic Intercept
-                    if (need_aim_pred && ws.has_self) {
-                        es.visible = IsJniEntityVisible(cli, hero);
+                    if ((need_aim_pred || dump_req) && ws.has_self) {
+                        es.visible = IsJniEntityVisible(cli, hero, es.vis_blood, es.vis_sight, es.vis_rend);
                         byte_mem::Vec3 mdir{};
                         const bool has_mdir = cli.Read(hero + mlbb::ShowEntity::kMoveDir, mdir) &&
                                               std::isfinite(mdir.x) && std::isfinite(mdir.z);
@@ -4807,10 +4853,27 @@ static void ReaderThreadMain() {
                 ws.aim_has_lead    = (ws.aim_target_lead > 0.02f && best_en->speed_mps >= 0.25f);
             }
 
-            // Optional 1-tap Quick-Cast / Test button (uses clean isotropic PHYS-MT DragCastNormalized — zero EVIOCGRAB!)
+            // 1-Tap Quick-Cast Bar, Test Button, OR Hands-Free Auto Skill 1/2/3 (PHYS-MT, zero EVIOCGRAB!)
             const int req_test_slot = g_eng.aim_test_slot_req.exchange(-1, std::memory_order_acq_rel);
             const int req_fire_slot = g_eng.aim_fire_slot_req.exchange(-1, std::memory_order_acq_rel);
-            const int cast_slot = (req_test_slot >= 0) ? req_test_slot : req_fire_slot;
+            int auto_slot = -1;
+            const int64_t since_cast_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_aim_cast_tp).count();
+            if (want_aim_auto && !cfg.menu_open && !cfg.aim_calib_drag && !cfg.retri_calib_drag &&
+                ws.aim_has_target && since_cast_ms >= 550) {
+                const bool want_s[3]  = { cfg.aim_auto_s1, cfg.aim_auto_s2, cfg.aim_auto_s3 };
+                const bool ready_s[3] = { ws.aim_s1_ready, ws.aim_s2_ready, ws.aim_s3_ready };
+                const int  order[3]   = { 1, 2, 0 }; // Exact JNI priority order (S2 -> ULT -> S1)
+                for (int sl : order) {
+                    if (!want_s[sl] || !ready_s[sl]) continue;
+                    const SkillPredProfile sp = ResolveJniSkillProfile(cached_self_hero_id, sl, ws.self_spell_id, cfg);
+                    if (sp.skip_dash) continue;
+                    const float slot_rng = sp.is_global ? 160.0f : std::min(sp.max_range, eff_max_rng);
+                    if (ws.aim_target_dist <= slot_rng) { auto_slot = sl; break; }
+                }
+            }
+            const int cast_slot = (req_test_slot >= 0) ? req_test_slot
+                                : (req_fire_slot >= 0) ? req_fire_slot
+                                                       : auto_slot;
             if (cast_slot >= 0 && (ws.aim_has_target || req_test_slot >= 0)) {
                 const float bx_tbl[4] = { cfg.aim_s1_x_norm, cfg.aim_s2_x_norm, cfg.aim_s3_x_norm, cfg.aim_sp_x_norm };
                 const float by_tbl[4] = { cfg.aim_s1_y_norm, cfg.aim_s2_y_norm, cfg.aim_s3_y_norm, cfg.aim_sp_y_norm };
@@ -6268,7 +6331,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 3.1";
+        const char* brand = "STUDIO · MLBB 3.2";
         DrawUiText(d, ImVec2(s_pos.x + 18.0f * S, s_pos.y + 11.0f * S), 16.5f * S, WithAlphaU32(acc, op), brand, true);
         const ImU32 stCol = ws.in_battle ? IM_COL32(64, 232, 146, 255) : IM_COL32(252, 194, 52, 255);
         d->AddCircleFilled(ImVec2(s_pos.x + 23.0f * S, s_pos.y + 42.0f * S), 4.2f * S, WithAlphaU32(stCol, op), 12);
@@ -6332,10 +6395,11 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     cfg.retri_enabled = true; cfg.retri_uinput_tap = true; cfg.retri_show_banner = true;
                     SetToast("Jungler preset ON");
                 }
-                if (DrawActionButtonRow("##pre_aim", "JNI Aim Prediction Preset", "Lead Reticle + Aim Line + Visible-Only + ESP", IM_COL32(56, 238, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
-                    cfg.esp_enabled = true; cfg.aim_enabled = true; cfg.aim_visible_only = true;
+                if (DrawActionButtonRow("##pre_aim", "JNI Aim Prediction Preset", "Lead Reticle + Aim Line + 1-Tap S1/S2/U Bar + ESP", IM_COL32(56, 238, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
+                    cfg.esp_enabled = true; cfg.aim_enabled = true; cfg.aim_visible_only = false;
                     cfg.aim_show_line = true; cfg.aim_show_fov = true; cfg.aim_show_reticle = true;
-                    SetToast("JNI Aim Prediction ON");
+                    cfg.aim_fire_btn = true;
+                    SetToast("JNI Aim + Quick-Cast ON");
                 }
                 if (DrawActionButtonRow("##pre_off", "Turn All Off", "Zero background kernel reads", IM_COL32(238, 62, 88, 255), lw, S, cfg, g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.aim_enabled = false; cfg.radar_enabled = false;
@@ -6363,8 +6427,11 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##a_fov",  "Show Range / FOV Ring", "3D ground 90°..360° range indicator", &cfg.aim_show_fov, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##a_all",  "Predict All Enemies", "Show reticles on all enemies in range", &cfg.aim_all_enemies, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##a_hero", "Auto Hero Ballistics", "Xavier/Selena/Kimmy/Franco/Novaria/etc.", &cfg.aim_auto_hero, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_fbtn", "Floating S1/S2/U Bar", "Optional 1-tap PHYS-MT quick-cast", &cfg.aim_fire_btn, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_cal",  "Drag Skill Rings", "Align S1/S2/ULT for optional bar", &cfg.aim_calib_drag, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_fbtn", "Floating S1/S2/U Bar", "1-tap PHYS-MT predicted cast (no freeze)", &cfg.aim_fire_btn, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_as1",  "Auto Skill 1 (S1)", "Hands-free predicted S1 (skips dashes)", &cfg.aim_auto_s1, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_as2",  "Auto Skill 2 (S2)", "Hands-free predicted S2 (skips dashes)", &cfg.aim_auto_s2, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_as3",  "Auto Ult (S3)", "Hands-free predicted Ult (skips dashes)", &cfg.aim_auto_s3, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_cal",  "Drag Skill Rings", "Align S1/S2/ULT & Quick Bar positions", &cfg.aim_calib_drag, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 3) {
                 DrawSectionHeader("EXTERNAL AUTO RETRIBUTION", lw, S, cfg);
                 DrawToggleRow("##r_en",  "Enable Auto Retri", "100% auto damage + Lord hitbox fix", &cfg.retri_enabled, lw, S, cfg, g_eng.scroll_l);
@@ -6541,13 +6608,11 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     DrawSliderFloatRow("##a_ps", "Manual Proj Speed", &cfg.aim_proj_speed, 6.0f, 35.0f, "%.1f m/s", rw, S, cfg, g_eng.scroll_r);
                     DrawSliderIntRow("##a_wu",   "Manual Windup (ms)", &cfg.aim_windup_ms, 0, 850, "%d ms", rw, S, cfg, g_eng.scroll_r);
                 }
-                if (cfg.aim_fire_btn) {
-                    DrawSliderIntRow("##a_dpx", "Quick-Cast Drag Radius", &cfg.aim_drag_px, 60, 180, "%d px", rw, S, cfg, g_eng.scroll_r);
-                    int test_sel = -1;
-                    static const char* kTestChips[4] = { "Test S1", "Test S2", "Test ULT", "Test SP" };
-                    if (DrawChipSelectorRow("##a_tbtn", "Test 1-Tap Quick-Cast", &test_sel, kTestChips, 4, rw, S, cfg, g_eng.scroll_r)) {
-                        g_eng.aim_test_slot_req.store(test_sel, std::memory_order_release);
-                    }
+                DrawSliderIntRow("##a_dpx", "Cast Drag Radius (px)", &cfg.aim_drag_px, 60, 180, "%d px", rw, S, cfg, g_eng.scroll_r);
+                int test_sel = -1;
+                static const char* kTestChips[4] = { "Test S1", "Test S2", "Test ULT", "Test SP" };
+                if (DrawChipSelectorRow("##a_tbtn", "Test Predicted Drag-Cast", &test_sel, kTestChips, 4, rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.aim_test_slot_req.store(test_sel, std::memory_order_release);
                 }
                 char at1[128], at2[128];
                 std::snprintf(at1, sizeof(at1), "Hero: %s  |  Profile: %s  |  Mode: %s",
