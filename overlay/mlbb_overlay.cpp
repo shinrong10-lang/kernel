@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.3 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.4 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -397,6 +397,10 @@ static inline bool IsValidUserAddr(uint64_t raw) {
 
 static inline bool IsValidPtr(uint64_t raw) {
     return IsValidUserAddr(raw) && (byte_mem::Client::UntagUserPtr(raw) & 0x7ULL) == 0ULL;
+}
+
+static inline bool IsValidAddr4(uint64_t raw) {
+    return IsValidUserAddr(raw) && (byte_mem::Client::UntagUserPtr(raw) & 0x3ULL) == 0ULL;
 }
 
 // =========================================================================
@@ -1117,8 +1121,14 @@ struct NativeCamTracker {
     bool     row_major = false;
     std::string go_name;
     int64_t  last_scan_ms = 0;
+    // Full process reset (ONLY when PID changes or manual Rescan)
     void Reset(int32_t new_pid) {
         pid = new_pid; cls_uicam = 0; ui_nat = 0; cam_vt = 0;
+        native_cam = 0; mat_off = 0xDCU; row_major = false;
+        go_name.clear(); last_scan_ms = 0;
+    }
+    // Match-transition reset (SAME PID: preserves cls_uicam, ui_nat, and cam_vt!)
+    void ResetMatch() {
         native_cam = 0; mat_off = 0xDCU; row_major = false;
         go_name.clear(); last_scan_ms = 0;
     }
@@ -1337,6 +1347,20 @@ static bool ProjectMat4(const Mat4& m, bool row_major, const byte_mem::Vec3& wp,
     return std::isfinite(out_sx) && std::isfinite(out_sy);
 }
 
+static inline Mat4 Mat4MulColMajor(const Mat4& p, const Mat4& v) {
+    Mat4 r{};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            r.m[col * 4 + row] =
+                p.m[0 * 4 + row] * v.m[col * 4 + 0] +
+                p.m[1 * 4 + row] * v.m[col * 4 + 1] +
+                p.m[2 * 4 + row] * v.m[col * 4 + 2] +
+                p.m[3 * 4 + row] * v.m[col * 4 + 3];
+        }
+    }
+    return r;
+}
+
 static bool ValidateCameraMatrix(const Mat4& mat, bool row_major, const byte_mem::Vec3& self_pos,
                                  float sw, float sh) {
     float sum_abs = 0.0f;
@@ -1394,26 +1418,14 @@ static bool IsLiveNativeCamMat(const Mat4& m, bool row_major) {
     return (std::fabs(w_a) + std::fabs(w_b) > 0.05f) && (std::sqrt(w_a*w_a + w_b*w_b + w_c*w_c) > 0.10f);
 }
 
-static inline Mat4 Mat4MulColMajor(const Mat4& p, const Mat4& v) {
-    Mat4 r{};
-    for (int col = 0; col < 4; ++col) {
-        for (int row = 0; row < 4; ++row) {
-            r.m[col * 4 + row] =
-                p.m[0 * 4 + row] * v.m[col * 4 + 0] +
-                p.m[1 * 4 + row] * v.m[col * 4 + 1] +
-                p.m[2 * 4 + row] * v.m[col * 4 + 2] +
-                p.m[3 * 4 + row] * v.m[col * 4 + 3];
-        }
-    }
-    return r;
-}
-
-// Reads +0x5C View, +0x9C Proj, +0xDC CachedVP in ONE 192B read and computes fresh P*V!
+// Reads live Unity VP matrix from native Camera:
+// When mat_off == 0xDC (Unity WorldToClipMatrix), reads 0x5C..0x11C (View + Proj + CachedVP) in ONE 192B read
+// and computes fresh P*V if valid (immune to cached +0xDC 1-frame lag during camera pan!).
 static bool ReadFreshUnityVp(const byte_mem::Client& cli, uint64_t native_cam,
                              uint64_t mat_off, bool row_major, Mat4& out_vp) {
     if (!IsValidPtr(native_cam) || mat_off == 0) return false;
     if (mat_off == 0xDCULL && !row_major) {
-        Mat4 mats[3]{};
+        Mat4 mats[3]{}; // [0]=+0x5C View, [1]=+0x9C Proj, [2]=+0xDC CachedVP
         if (cli.ReadRaw(native_cam + 0x5CULL, mats, sizeof(mats))) {
             const bool v_ok = std::fabs(mats[0].m[3]) < 0.01f && std::fabs(mats[0].m[7]) < 0.01f &&
                               std::fabs(mats[0].m[11]) < 0.01f && std::fabs(mats[0].m[15] - 1.0f) < 0.05f;
@@ -1422,14 +1434,23 @@ static bool ReadFreshUnityVp(const byte_mem::Client& cli, uint64_t native_cam,
                               std::fabs(mats[1].m[0]) > 0.2f && std::fabs(mats[1].m[5]) > 0.2f;
             if (v_ok && p_ok) {
                 const Mat4 pv = Mat4MulColMajor(mats[1], mats[0]);
-                if (IsLiveNativeCamMat(pv, false)) { out_vp = pv; return true; }
+                if (IsLiveNativeCamMat(pv, false)) {
+                    out_vp = pv;
+                    return true;
+                }
             }
-            if (IsLiveNativeCamMat(mats[2], false)) { out_vp = mats[2]; return true; }
+            if (IsLiveNativeCamMat(mats[2], false)) {
+                out_vp = mats[2];
+                return true;
+            }
             return false;
         }
     }
     Mat4 m{};
-    if (cli.Read(native_cam + mat_off, m) && IsLiveNativeCamMat(m, row_major)) { out_vp = m; return true; }
+    if (cli.Read(native_cam + mat_off, m) && IsLiveNativeCamMat(m, row_major)) {
+        out_vp = m;
+        return true;
+    }
     return false;
 }
 
@@ -1696,8 +1717,8 @@ static bool ScanScudoForNativeBattleCam(const byte_mem::Client& cli, const MlbbT
         }
     };
 
-    scan_segs(prio, 16U * 1024U * 1024U);
-    if (!IsValidPtr(best_cam)) scan_segs(other, 24U * 1024U * 1024U);
+    scan_segs(prio, 24U * 1024U * 1024U);
+    if (!IsValidPtr(best_cam)) scan_segs(other, 48U * 1024U * 1024U);
 
     if (IsValidPtr(best_cam)) {
         g_ncam.native_cam = best_cam; g_ncam.mat_off = best_off;
@@ -1894,18 +1915,19 @@ struct BotToolsRuntime {
     uint64_t last_attr_comp  = 0;
     bool     attr_probed     = false;
     bool     attr_locked     = false;
-    int      attr_mode       = 0; // 1=int32[], 2=obj*[]/int32[][], 3=Dict<int,int>, 4=Dict<int,obj*>
+    int      attr_mode       = 0; // 1=int32[], 2=obj*[]/int32[][], 3=Dict<int,int>, 4=Dict<int,obj*>, 5=Attr44Dict
     uint64_t attr_container  = 0;
+    uint64_t attr_entries_ptr= 0; // Cached Dictionary._entries (+0x18) to detect C# Dictionary.Resize()!
+    uint64_t phy_entry_addr  = 0; // Attr44 entry base for k=102
+    uint64_t mag_entry_addr  = 0; // Attr44 entry base for k=103
     uint32_t attr_sub_off    = 0;
     int32_t  attr_scale      = 1;
-    BotAttrSlot phy_att{};
-    BotAttrSlot phy_att_c1{};
-    BotAttrSlot phy_att_c2{};
-    BotAttrSlot mag_att{};
-    BotAttrSlot mag_att_c1{};
-    BotAttrSlot mag_att_c2{};
-    BotAttrSlot phy_pen{};
-    BotAttrSlot mag_pen{};
+    BotAttrSlot phy_att{};      // +0x18 (AttrIndex::kAdd) or direct slot
+    BotAttrSlot phy_att_c1{};   // +0x24 (44B AttrData cached total)
+    BotAttrSlot mag_att{};      // +0x18 (AttrIndex::kAdd) or direct slot
+    BotAttrSlot mag_att_c1{};   // +0x24 (44B AttrData cached total)
+    BotAttrSlot phy_pen{};      // k=12 (+0x30 16B Dict or +0x38)
+    BotAttrSlot mag_pen{};      // k=13 (+0x30 16B Dict or +0x38)
     int32_t     pen_scale = 1;
     bool     god_applied     = false;
     int      applied_atk     = 0;
@@ -1916,11 +1938,18 @@ struct BotToolsRuntime {
         attr_locked = false;
         attr_mode = 0;
         attr_container = 0;
+        attr_entries_ptr = 0;
+        phy_entry_addr = 0;
+        mag_entry_addr = 0;
         attr_sub_off = 0;
         attr_scale = 1;
-        phy_att = BotAttrSlot{}; phy_att_c1 = BotAttrSlot{}; phy_att_c2 = BotAttrSlot{};
-        mag_att = BotAttrSlot{}; mag_att_c1 = BotAttrSlot{}; mag_att_c2 = BotAttrSlot{};
-        phy_pen = BotAttrSlot{}; mag_pen = BotAttrSlot{}; pen_scale = 1;
+        phy_att = BotAttrSlot{};
+        phy_att_c1 = BotAttrSlot{};
+        mag_att = BotAttrSlot{};
+        mag_att_c1 = BotAttrSlot{};
+        phy_pen = BotAttrSlot{};
+        mag_pen = BotAttrSlot{};
+        pen_scale = 1;
         applied_atk = 0;
         diag = "IDLE";
     }
@@ -2398,18 +2427,23 @@ static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
         return false;
     };
 
+    // Priority 0: Exact 44-byte (0x2C) AttrData Dictionary (verified at PlayerAttributeComp +0x38 in dc_m_diag_2.txt!)
+    // Entry layout: +0x00 hc, +0x04 next, +0x08 key, +0x0C kind(==key), +0x10 Base, +0x14 Per, +0x18 Add,
+    //               +0x1C AddPer, +0x20 Extra, +0x24 CachedFinal1, +0x28 CachedFinal2
     auto try_attrdata44_dict = [&](uint64_t field_off) -> bool {
         uint64_t cand = 0;
         if (!cli.Read<uint64_t>(attr_comp + field_off, cand) || !IsValidPtr(cand)) return false;
         uint64_t edata = 0; int32_t dcnt = 0;
         std::vector<ProbedDictEntry> ents;
-        if (DetectIntDictStride(cli, cand, edata, dcnt, ents) != 44U || ents.empty()) return false;
+        const uint32_t stride = DetectIntDictStride(cli, cand, edata, dcnt, ents);
+        if (stride != 44U || ents.empty()) return false;
 
         const ProbedDictEntry *e102 = nullptr, *e103 = nullptr, *e105 = nullptr, *e12 = nullptr, *e13 = nullptr;
         int kind_matches = 0;
         for (const auto& e : ents) {
-            int32_t vk = -999; std::memcpy(&vk, e.raw + 12, 4);
-            if (vk == e.key) kind_matches++;
+            int32_t val_kind = -999;
+            std::memcpy(&val_kind, e.raw + 12, 4);
+            if (val_kind == e.key) kind_matches++;
             if (e.key == mlbb::AttrKind::kPhyAtt) e102 = &e;
             else if (e.key == mlbb::AttrKind::kMagAtt) e103 = &e;
             else if (e.key == mlbb::AttrKind::kMovSpeed) e105 = &e;
@@ -2418,40 +2452,63 @@ static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
         }
         if (kind_matches < 2 || (!e102 && !e103)) return false;
 
+        // Detect scale from key 105 (Base=305 -> x1) or key 102 (Base=120..400 -> x1)
         int32_t sc = 1;
-        if (e105) { int32_t ms = 0; std::memcpy(&ms, e105->raw + 16, 4); MatchMoveSpeedScale(ms, ref_ms, sc); }
-        else if (e102) {
-            int32_t ab = 0; std::memcpy(&ab, e102->raw + 16, 4);
-            for (int32_t cs : {1, 100, 1000, 10000}) { if (SaneAttackVal(ab, cs)) { sc = cs; break; } }
+        if (e105) {
+            int32_t ms_base = 0;
+            std::memcpy(&ms_base, e105->raw + 16, 4);
+            MatchMoveSpeedScale(ms_base, ref_ms, sc);
+        } else if (e102) {
+            int32_t atk_base = 0;
+            std::memcpy(&atk_base, e102->raw + 16, 4);
+            const int32_t cands_sc[4] = { 1, 100, 1000, 10000 };
+            for (int32_t cs : cands_sc) { if (SaneAttackVal(atk_base, cs)) { sc = cs; break; } }
         }
 
-        auto bind44 = [&](const ProbedDictEntry* e, BotAttrSlot& s_add, BotAttrSlot& s_c1, BotAttrSlot& s_c2) {
+        uint64_t ents_obj = 0;
+        cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(cand) + 0x18ULL, ents_obj);
+        ents_obj = byte_mem::Client::UntagUserPtr(ents_obj);
+
+        auto bind_attr44 = [&](const ProbedDictEntry* e, uint64_t& out_entry_base, BotAttrSlot& s_add, BotAttrSlot& s_c1) {
             if (!e) return;
-            s_add.addr = e->entry_addr + 0x18ULL; s_add.is_float = false;
-            int32_t f5 = 0, f6 = 0;
-            std::memcpy(&f5, e->raw + 0x24, 4); std::memcpy(&f6, e->raw + 0x28, 4);
-            if (f5 >= 0 && f5 <= 500000) { s_c1.addr = e->entry_addr + 0x24ULL; s_c1.is_float = false; }
-            if (f6 >= 0 && f6 <= 500000) { s_c2.addr = e->entry_addr + 0x28ULL; s_c2.is_float = false; }
+            out_entry_base = e->entry_addr;
+            s_add.addr = e->entry_addr + 0x18ULL; // AttrIndex::kAdd (may be 4-byte aligned on odd index!)
+            s_add.is_float = false;
+            s_c1.addr = e->entry_addr + 0x24ULL;  // Live computed total c1 (DO NOT touch c2 at +0x28!)
+            s_c1.is_float = false;
         };
 
-        rt.attr_locked = true; rt.attr_mode = 3; rt.attr_container = cand; rt.attr_sub_off = 0x18U; rt.attr_scale = sc;
-        bind44(e102, rt.phy_att, rt.phy_att_c1, rt.phy_att_c2);
-        bind44(e103, rt.mag_att, rt.mag_att_c1, rt.mag_att_c2);
+        rt.attr_locked      = true;
+        rt.attr_mode        = 5;
+        rt.attr_container   = byte_mem::Client::UntagUserPtr(cand);
+        rt.attr_entries_ptr = ents_obj;
+        rt.attr_sub_off     = 0x18U;
+        rt.attr_scale       = sc;
+        bind_attr44(e102, rt.phy_entry_addr, rt.phy_att, rt.phy_att_c1);
+        bind_attr44(e103, rt.mag_entry_addr, rt.mag_att, rt.mag_att_c1);
         if (e12) { rt.phy_pen.addr = e12->entry_addr + 0x18ULL; rt.pen_scale = sc; }
         if (e13) { rt.mag_pen.addr = e13->entry_addr + 0x18ULL; rt.pen_scale = sc; }
 
+        // Also check sibling 16B Dictionary at +0x30 for PhyThrough(12) / MagThrough(13) (verified 3000 = 30%!)
         if (rt.phy_pen.addr == 0ULL || rt.mag_pen.addr == 0ULL) {
             uint64_t d30 = 0;
             if (cli.Read<uint64_t>(attr_comp + 0x30ULL, d30) && IsValidPtr(d30)) {
-                uint64_t ed30 = 0; int32_t c30 = 0; std::vector<ProbedDictEntry> e30;
+                uint64_t ed30 = 0; int32_t c30 = 0;
+                std::vector<ProbedDictEntry> e30;
                 if (DetectIntDictStride(cli, d30, ed30, c30, e30) == 16U) {
                     for (const auto& pe : e30) {
-                        if (pe.key == mlbb::AttrKind::kPhyThrough && rt.phy_pen.addr == 0ULL) { rt.phy_pen.addr = pe.entry_addr + 12ULL; rt.pen_scale = 10; }
-                        else if (pe.key == mlbb::AttrKind::kMagThrough && rt.mag_pen.addr == 0ULL) { rt.mag_pen.addr = pe.entry_addr + 12ULL; rt.pen_scale = 10; }
+                        if (pe.key == mlbb::AttrKind::kPhyThrough && rt.phy_pen.addr == 0ULL) {
+                            rt.phy_pen.addr = pe.entry_addr + 12ULL;
+                            rt.pen_scale = 10; // 500 * 10 = +5000 (+50% pen)
+                        } else if (pe.key == mlbb::AttrKind::kMagThrough && rt.mag_pen.addr == 0ULL) {
+                            rt.mag_pen.addr = pe.entry_addr + 12ULL;
+                            rt.pen_scale = 10;
+                        }
                     }
                 }
             }
         }
+
         char db[64];
         std::snprintf(db, sizeof(db), "OK AD44 +0x%llX x%d (P=%d M=%d)",
                       static_cast<unsigned long long>(field_off), sc, e102 ? 1 : 0, e103 ? 1 : 0);
@@ -2464,15 +2521,21 @@ static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
         if (try_slot(rp.attr_arr_off, rp.attr_mode, rp.attr_sub_off, rp.attr_scale)) return true;
     }
     if (try_attrdata44_dict(0x38ULL)) return true;
-    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) { if (off != 0x38ULL && try_attrdata44_dict(off)) return true; }
-    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) { if (try_slot(off, 0, 0, 0)) return true; }
-    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) { if (try_any_dict_slot(off)) return true; }
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) {
+        if (off != 0x38ULL && try_attrdata44_dict(off)) return true;
+    }
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) {
+        if (try_slot(off, 0, 0, 0)) return true;
+    }
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) {
+        if (try_any_dict_slot(off)) return true;
+    }
     rt.diag = "PROBE NEEDED (DUMP DIAG)";
     return false;
 }
 
 static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t want_delta) {
-    if (!IsValidPtr(s.addr)) return;
+    if (!IsValidAddr4(s.addr)) return;
     if (s.is_float) {
         float cur = 0.0f;
         if (!cli.Read<float>(s.addr, cur) || !std::isfinite(cur)) return;
@@ -2488,6 +2551,10 @@ static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t
             return;
         }
         if (!s.active) {
+            if (cur >= wd * 0.9f && wd >= 1000.0f) {
+                s.applied_fdelta = wd; s.last_fwritten = cur; s.active = true;
+                return;
+            }
             const float nv = cur + wd;
             if (cli.WriteRaw(s.addr, &nv, sizeof(nv))) {
                 s.applied_fdelta = wd;
@@ -2517,6 +2584,13 @@ static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t
         return;
     }
     if (!s.active) {
+        // Anti-double-stack: if Dictionary.Resize() copied our previous boost into a new array, adopt instead of stacking!
+        if (want_delta >= 1000 && cur >= want_delta) {
+            s.applied_delta = want_delta;
+            s.last_written = cur;
+            s.active = true;
+            return;
+        }
         const int64_t nv = std::min<int64_t>(2000000000LL, static_cast<int64_t>(cur) + static_cast<int64_t>(want_delta));
         const int32_t nv32 = static_cast<int32_t>(nv);
         if (cli.WriteRaw(s.addr, &nv32, sizeof(nv32))) {
@@ -2536,11 +2610,86 @@ static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t
     }
 }
 
+// Exact Attr44 sync verified against all 18 entries in dc_m_diag1/2.txt:
+//   c1 == floor(((base + ex/100) * (10000 + per) / 10000 + add) * (10000 + ap) / 10000)
+// Updates BOTH add (+0x18) AND c1 (+0x24) with 4-byte alignment safety, never touches c2 (+0x28), never double-stacks!
+static bool SyncAttr44Entry(const byte_mem::Client& cli, uint64_t entry_addr, int32_t expected_key,
+                            BotAttrSlot& s_add, BotAttrSlot& s_c1, int32_t want_delta) {
+    if (!IsValidAddr4(entry_addr)) return false;
+    int32_t raw[11] = {}; // 44 bytes: [0]=hc, [1]=next, [2]=key, [3]=kind, [4]=base, [5]=per, [6]=add, [7]=ap, [8]=ex, [9]=c1, [10]=c2
+    if (!cli.ReadRaw(entry_addr, raw, sizeof(raw))) return false;
+    if (raw[0] < 0 || raw[2] != expected_key || raw[3] != expected_key) return false;
+
+    const int64_t base_v = raw[4];
+    const int64_t per_v  = raw[5];
+    const int64_t cur_add = raw[6];
+    const int64_t ap_v   = raw[7];
+    const int64_t ex_v   = raw[8];
+    const int64_t cur_c1 = raw[9];
+
+    auto calc_c1 = [&](int64_t add_val) -> int32_t {
+        const int64_t bg = ((base_v + (ex_v / 100LL)) * (10000LL + per_v)) / 10000LL;
+        const int64_t tot = ((bg + add_val) * (10000LL + ap_v)) / 10000LL;
+        return static_cast<int32_t>(std::clamp<int64_t>(tot, 0LL, 2000000000LL));
+    };
+
+    if (want_delta <= 0) {
+        if (s_add.active && s_add.applied_delta > 0) {
+            const int32_t restored_add = static_cast<int32_t>(std::max<int64_t>(0LL, cur_add - static_cast<int64_t>(s_add.applied_delta)));
+            const int32_t restored_c1  = calc_c1(restored_add);
+            cli.WriteRaw(entry_addr + 0x18ULL, &restored_add, sizeof(restored_add));
+            cli.WriteRaw(entry_addr + 0x24ULL, &restored_c1, sizeof(restored_c1));
+            s_add.applied_delta = 0; s_add.last_written = restored_add; s_add.active = false;
+            s_c1.applied_delta  = 0; s_c1.last_written  = restored_c1;  s_c1.active  = false;
+        }
+        return true;
+    }
+
+    int64_t orig_add = cur_add;
+    if (!s_add.active) {
+        // Guard against already-boosted value copied during Dictionary.Resize()
+        if (cur_add >= static_cast<int64_t>(want_delta) && want_delta >= 1000) {
+            orig_add = cur_add - static_cast<int64_t>(want_delta);
+        }
+    } else {
+        // If game changed real item/buff add, subtract our previous applied_delta cleanly
+        if (cur_add >= static_cast<int64_t>(s_add.applied_delta)) {
+            orig_add = cur_add - static_cast<int64_t>(s_add.applied_delta);
+        } else {
+            orig_add = cur_add; // Game completely reset add below our delta
+        }
+    }
+
+    const int32_t new_add = static_cast<int32_t>(std::clamp<int64_t>(orig_add + static_cast<int64_t>(want_delta), 0LL, 2000000000LL));
+    const int32_t new_c1  = calc_c1(new_add);
+
+    if (cur_add != new_add) {
+        cli.WriteRaw(entry_addr + 0x18ULL, &new_add, sizeof(new_add));
+    }
+    if (cur_c1 != new_c1) {
+        cli.WriteRaw(entry_addr + 0x24ULL, &new_c1, sizeof(new_c1));
+    }
+    s_add.applied_delta = static_cast<int32_t>(new_add - orig_add);
+    s_add.last_written  = new_add;
+    s_add.active        = true;
+    s_c1.last_written   = new_c1;
+    s_c1.active         = true;
+    return true;
+}
+
 static void RestoreBotToolsIfApplied(const byte_mem::Client& cli, BotToolsRuntime& rt) {
     if (rt.attr_locked) {
-        SyncBotAttrSlot(cli, rt.phy_att, 0); SyncBotAttrSlot(cli, rt.phy_att_c1, 0); SyncBotAttrSlot(cli, rt.phy_att_c2, 0);
-        SyncBotAttrSlot(cli, rt.mag_att, 0); SyncBotAttrSlot(cli, rt.mag_att_c1, 0); SyncBotAttrSlot(cli, rt.mag_att_c2, 0);
-        SyncBotAttrSlot(cli, rt.phy_pen, 0); SyncBotAttrSlot(cli, rt.mag_pen, 0);
+        if (rt.attr_mode == 5) {
+            SyncAttr44Entry(cli, rt.phy_entry_addr, mlbb::AttrKind::kPhyAtt, rt.phy_att, rt.phy_att_c1, 0);
+            SyncAttr44Entry(cli, rt.mag_entry_addr, mlbb::AttrKind::kMagAtt, rt.mag_att, rt.mag_att_c1, 0);
+        } else {
+            SyncBotAttrSlot(cli, rt.phy_att, 0);
+            SyncBotAttrSlot(cli, rt.phy_att_c1, 0);
+            SyncBotAttrSlot(cli, rt.mag_att, 0);
+            SyncBotAttrSlot(cli, rt.mag_att_c1, 0);
+        }
+        SyncBotAttrSlot(cli, rt.phy_pen, 0);
+        SyncBotAttrSlot(cli, rt.mag_pen, 0);
     }
     if (rt.god_applied && IsValidPtr(rt.last_self_logic)) {
         const uint8_t z = 0U;
@@ -2643,9 +2792,18 @@ static void UpdateExternalBotTools(const byte_mem::Client& cli, uint64_t lbm,
         rt.ResetTargetsOnly();
     }
 
-    // 2. External 1-Hit Attack Boost via auto-probed LogicAttrComp
+    // 2. External 1-Hit Attack Boost via auto-probed LogicAttrComp (handles C# Dictionary.Resize() live!)
     if (cfg.bot_one_hit) {
-        if (attr_comp != 0ULL && (!rt.attr_probed || attr_comp != rt.last_attr_comp)) {
+        bool need_probe = (attr_comp != 0ULL && (!rt.attr_probed || attr_comp != rt.last_attr_comp));
+        // Detect C# Dictionary._entries[] reallocation mid-match (e.g. item buy / buff / level up!)
+        if (!need_probe && rt.attr_locked && rt.attr_mode == 5 && IsValidPtr(rt.attr_container)) {
+            uint64_t cur_ents = 0;
+            if (!cli.Read<uint64_t>(rt.attr_container + 0x18ULL, cur_ents) ||
+                byte_mem::Client::UntagUserPtr(cur_ents) != rt.attr_entries_ptr) {
+                need_probe = true;
+            }
+        }
+        if (need_probe) {
             const int32_t ref_ms = ReadRefMoveSpeed(cli, local_show_player);
             ProbeLogicAttrComp(cli, attr_comp, ref_ms, rp, rt);
         }
@@ -2653,18 +2811,37 @@ static void UpdateExternalBotTools(const byte_mem::Client& cli, uint64_t lbm,
             const int32_t want_atk = std::clamp(cfg.bot_atk_boost, 1000, 25000);
             const int32_t scaled_atk = want_atk * rt.attr_scale;
             const int32_t scaled_pen = 500 * std::max<int32_t>(1, rt.pen_scale);
-            SyncBotAttrSlot(cli, rt.phy_att, scaled_atk); SyncBotAttrSlot(cli, rt.phy_att_c1, scaled_atk); SyncBotAttrSlot(cli, rt.phy_att_c2, scaled_atk);
-            SyncBotAttrSlot(cli, rt.mag_att, scaled_atk); SyncBotAttrSlot(cli, rt.mag_att_c1, scaled_atk); SyncBotAttrSlot(cli, rt.mag_att_c2, scaled_atk);
-            SyncBotAttrSlot(cli, rt.phy_pen, scaled_pen); SyncBotAttrSlot(cli, rt.mag_pen, scaled_pen);
+            if (rt.attr_mode == 5) {
+                bool p_ok = (rt.phy_entry_addr == 0ULL) || SyncAttr44Entry(cli, rt.phy_entry_addr, mlbb::AttrKind::kPhyAtt, rt.phy_att, rt.phy_att_c1, scaled_atk);
+                bool m_ok = (rt.mag_entry_addr == 0ULL) || SyncAttr44Entry(cli, rt.mag_entry_addr, mlbb::AttrKind::kMagAtt, rt.mag_att, rt.mag_att_c1, scaled_atk);
+                if (!p_ok || !m_ok) {
+                    rt.attr_probed = false; // Entry shifted -> re-probe next tick
+                }
+            } else {
+                SyncBotAttrSlot(cli, rt.phy_att, scaled_atk);
+                SyncBotAttrSlot(cli, rt.phy_att_c1, scaled_atk);
+                SyncBotAttrSlot(cli, rt.mag_att, scaled_atk);
+                SyncBotAttrSlot(cli, rt.mag_att_c1, scaled_atk);
+            }
+            SyncBotAttrSlot(cli, rt.phy_pen, scaled_pen);
+            SyncBotAttrSlot(cli, rt.mag_pen, scaled_pen);
             rt.applied_atk = want_atk;
         }
     } else {
-        if (rt.attr_locked && (rt.phy_att.active || rt.phy_att_c1.active || rt.phy_att_c2.active ||
-                               rt.mag_att.active || rt.mag_att_c1.active || rt.mag_att_c2.active ||
+        if (rt.attr_locked && (rt.phy_att.active || rt.phy_att_c1.active ||
+                               rt.mag_att.active || rt.mag_att_c1.active ||
                                rt.phy_pen.active || rt.mag_pen.active)) {
-            SyncBotAttrSlot(cli, rt.phy_att, 0); SyncBotAttrSlot(cli, rt.phy_att_c1, 0); SyncBotAttrSlot(cli, rt.phy_att_c2, 0);
-            SyncBotAttrSlot(cli, rt.mag_att, 0); SyncBotAttrSlot(cli, rt.mag_att_c1, 0); SyncBotAttrSlot(cli, rt.mag_att_c2, 0);
-            SyncBotAttrSlot(cli, rt.phy_pen, 0); SyncBotAttrSlot(cli, rt.mag_pen, 0);
+            if (rt.attr_mode == 5) {
+                SyncAttr44Entry(cli, rt.phy_entry_addr, mlbb::AttrKind::kPhyAtt, rt.phy_att, rt.phy_att_c1, 0);
+                SyncAttr44Entry(cli, rt.mag_entry_addr, mlbb::AttrKind::kMagAtt, rt.mag_att, rt.mag_att_c1, 0);
+            } else {
+                SyncBotAttrSlot(cli, rt.phy_att, 0);
+                SyncBotAttrSlot(cli, rt.phy_att_c1, 0);
+                SyncBotAttrSlot(cli, rt.mag_att, 0);
+                SyncBotAttrSlot(cli, rt.mag_att_c1, 0);
+            }
+            SyncBotAttrSlot(cli, rt.phy_pen, 0);
+            SyncBotAttrSlot(cli, rt.mag_pen, 0);
         }
         rt.applied_atk = 0;
     }
@@ -2708,7 +2885,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.3) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.4) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -2800,11 +2977,14 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     }
 
     std::fprintf(f, "\n--- Camera Recovery & BotTools Telemetry ---\n");
-    std::fprintf(f, "CamRecovery: rescan_cnt=%u fallback_reject=%u | RT_Cam ok=%u fail=%u batchPos=%u\n",
+    std::fprintf(f, "CamRecovery: rescan_cnt=%u fallback_reject=%u | RT_Cam ok=%u fail=%u batchPos=%u | UICam=0x%llx vt=0x%llx uiNat=0x%llx\n",
                  g_eng.cam_rescan_count, g_eng.fallback_reject_count,
                  g_eng.rt_cam_ok.load(std::memory_order_relaxed),
                  g_eng.rt_cam_fail.load(std::memory_order_relaxed),
-                 g_eng.rt_batch_pos_ok.load(std::memory_order_relaxed));
+                 g_eng.rt_batch_pos_ok.load(std::memory_order_relaxed),
+                 static_cast<unsigned long long>(g_ncam.cls_uicam),
+                 static_cast<unsigned long long>(g_ncam.cam_vt),
+                 static_cast<unsigned long long>(g_ncam.ui_nat));
     std::fprintf(f, "BotTools   : isBot=%d warmRank=%d realCnt=%d bots=%d otherHumans=%d gold=%d atkApplied=%d god=%d diag='%s'\n",
                  ws.bot_is_bot_match ? 1 : 0, ws.bot_is_warm_rank ? 1 : 0,
                  ws.bot_real_players, ws.bot_count, ws.bot_other_humans,
@@ -2926,7 +3106,8 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                                                      di, de.key, static_cast<unsigned long long>(upv), pcn.c_str(),
                                                      sub[0], sub[1], sub[2], sub[3], sub[4], sub[5]);
                                     } else if (st == 44U) {
-                                        int32_t flds[8] = {}; std::memcpy(flds, de.raw + 12, sizeof(flds));
+                                        int32_t flds[8] = {};
+                                        std::memcpy(flds, de.raw + 12, sizeof(flds));
                                         std::fprintf(f, "      [%2zu] k=%-4d Attr44(kind=%d base=%d per=%d add=%d ap=%d ex=%d c1=%d c2=%d)\n",
                                                      di, de.key, flds[0], flds[1], flds[2], flds[3], flds[4], flds[5], flds[6], flds[7]);
                                     } else {
@@ -3137,7 +3318,7 @@ static void ReaderThreadMain() {
             if (cli.Read<uint64_t>(logic_maps.base + rp.rva_cam_typeinfo, p) && IsValidPtr(p)) tc.cls_sbc = byte_mem::Client::UntagUserPtr(p);
         }
 
-        if ((tc.cls_bm == 0 || tc.cls_lbm == 0 || tc.cls_sbc == 0) &&
+        if ((tc.cls_bm == 0 || tc.cls_lbm == 0 || tc.cls_sbc == 0 || g_ncam.cls_uicam == 0) &&
             (!tc.scan_attempted || std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - tc.last_scan_tp).count() >= 2000)) {
             tc.scan_attempted = true;
             tc.last_scan_tp = loop_start;
@@ -3156,10 +3337,11 @@ static void ReaderThreadMain() {
         if (!IsValidPtr(bm)) {
             ws.status_diag = (tc.cls_bm == 0) ? "SCAN TYPEINFO" : "LOBBY / IDLE";
             cam_state.valid = false;
-            g_ncam.native_cam = 0; g_ncam.go_name.clear(); g_ncam.last_scan_ms = 0;
+            g_ncam.ResetMatch();
             g_vel_tracks.clear();
             bot_rt.ResetAll();
             g_eng.live_native_cam.store(0ULL, std::memory_order_release);
+            g_eng.live_mat_off.store(0ULL, std::memory_order_relaxed);
             if (g_eng.dump_debug_req.exchange(false, std::memory_order_acq_rel)) {
                 DumpMlbbDiagnostics(cli, ws, tc, logic_maps, csharp_maps, unity_maps);
             }
@@ -3294,7 +3476,7 @@ static void ReaderThreadMain() {
             if (g_eng.last_cam_session_sig != session_sig) {
                 g_eng.last_cam_session_sig = session_sig;
                 cam_state.valid = false;
-                g_ncam.Reset(cli.TargetPid());
+                g_ncam.ResetMatch();
                 g_vel_tracks.clear();
                 g_eng.live_native_cam.store(0ULL, std::memory_order_release);
                 g_eng.live_mat_off.store(0ULL, std::memory_order_relaxed);
@@ -3612,7 +3794,7 @@ static void ReaderThreadMain() {
             g_eng.snap = std::move(ws);
         }
 
-        const int sleep_ms = (cfg.retri_enabled || cfg.esp_enabled) ? 8 : 16;
+        const int sleep_ms = (cfg.retri_enabled || cfg.esp_enabled) ? 8 : 16; // ~125Hz when ESP/Retri armed
         const auto wake_tp = loop_start + std::chrono::milliseconds(sleep_ms);
         if (std::chrono::steady_clock::now() < wake_tp) {
             std::this_thread::sleep_until(wake_tp);
@@ -4321,7 +4503,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.3";
+        const char* brand = "STUDIO · MLBB 2.4";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 6; ++i) {
@@ -4679,7 +4861,7 @@ static void RenderThreadMain() {
         }
 
         WorldSnapshot ws; { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
-        if (cfg.esp_enabled && ws.in_battle && ws.cam.valid) {
+        if (cfg.esp_enabled && ws.in_battle && ws.cam.valid && IsValidPtr(ws.cam.native_cam)) {
             const int32_t lpid = g_eng.live_pid.load(std::memory_order_relaxed);
             const uint64_t lcam = g_eng.live_native_cam.load(std::memory_order_acquire);
             const uint64_t loff = g_eng.live_mat_off.load(std::memory_order_relaxed);
@@ -4688,68 +4870,100 @@ static void RenderThreadMain() {
                 try_attach_cam_cli();
                 if (cam_cli.IsOpen()) {
                     if (lpid != cam_cli_pid) { cam_cli.SetTargetPid(lpid); cam_cli_pid = lpid; }
-                    const bool use_pv = (loff == 0xDCULL && !lrm);
-                    Mat4 cm[3]{}; Mat4 sm{}; byte_mem::Vec3 lself{};
-                    std::vector<byte_mem::Vec3> len(ws.enemies.size()), ljg(ws.jungles.size());
+                    // Single atomic kernel BatchRead: live Camera (V+P+VP) + Self + Enemies + Jungles (~0.04ms)!
+                    const bool use_pv_triple = (loff == 0xDCULL && !lrm);
+                    Mat4 cam_mats[3]{};
+                    Mat4 single_mat{};
+                    byte_mem::Vec3 live_self{};
+                    std::vector<byte_mem::Vec3> live_en(ws.enemies.size());
+                    std::vector<byte_mem::Vec3> live_jg(ws.jungles.size());
                     std::vector<byte_batch_item> batch;
                     batch.reserve(2U + ws.enemies.size() + ws.jungles.size());
+
                     {
                         byte_batch_item bi{};
-                        bi.target_addr = use_pv ? (lcam + 0x5CULL) : (lcam + loff);
-                        bi.user_buf = reinterpret_cast<uint64_t>(use_pv ? static_cast<void*>(cm) : static_cast<void*>(&sm));
-                        bi.size = use_pv ? static_cast<uint32_t>(sizeof(cm)) : static_cast<uint32_t>(sizeof(Mat4));
+                        bi.target_addr = use_pv_triple ? (lcam + 0x5CULL) : (lcam + loff);
+                        bi.user_buf    = reinterpret_cast<uint64_t>(use_pv_triple ? static_cast<void*>(cam_mats) : static_cast<void*>(&single_mat));
+                        bi.size        = use_pv_triple ? static_cast<uint32_t>(sizeof(cam_mats)) : static_cast<uint32_t>(sizeof(Mat4));
                         batch.push_back(bi);
                     }
-                    int sbi = -1;
+                    int self_bi = -1;
                     if (IsValidPtr(ws.self_show_ptr)) {
-                        sbi = static_cast<int>(batch.size());
-                        byte_batch_item bi{}; bi.target_addr = ws.self_show_ptr + mlbb::ShowEntity::kCachePosition;
-                        bi.user_buf = reinterpret_cast<uint64_t>(&lself); bi.size = sizeof(byte_mem::Vec3);
+                        self_bi = static_cast<int>(batch.size());
+                        byte_batch_item bi{};
+                        bi.target_addr = ws.self_show_ptr + mlbb::ShowEntity::kCachePosition;
+                        bi.user_buf    = reinterpret_cast<uint64_t>(&live_self);
+                        bi.size        = sizeof(byte_mem::Vec3);
                         batch.push_back(bi);
                     }
-                    const int ebi0 = static_cast<int>(batch.size());
+                    const int en_bi0 = static_cast<int>(batch.size());
                     for (size_t i = 0; i < ws.enemies.size() && batch.size() < BYTE_MAX_BATCH_OPS; ++i) {
-                        byte_batch_item bi{}; bi.target_addr = IsValidPtr(ws.enemies[i].hero_ptr) ? (ws.enemies[i].hero_ptr + mlbb::ShowEntity::kCachePosition) : 0ULL;
-                        bi.user_buf = reinterpret_cast<uint64_t>(&len[i]); bi.size = sizeof(byte_mem::Vec3);
+                        byte_batch_item bi{};
+                        bi.target_addr = IsValidPtr(ws.enemies[i].hero_ptr) ? (ws.enemies[i].hero_ptr + mlbb::ShowEntity::kCachePosition) : 0ULL;
+                        bi.user_buf    = reinterpret_cast<uint64_t>(&live_en[i]);
+                        bi.size        = sizeof(byte_mem::Vec3);
                         batch.push_back(bi);
                     }
-                    const int jbi0 = static_cast<int>(batch.size());
+                    const int jg_bi0 = static_cast<int>(batch.size());
                     for (size_t i = 0; i < ws.jungles.size() && batch.size() < BYTE_MAX_BATCH_OPS; ++i) {
-                        byte_batch_item bi{}; bi.target_addr = IsValidPtr(ws.jungles[i].mob_ptr) ? (ws.jungles[i].mob_ptr + mlbb::ShowEntity::kCachePosition) : 0ULL;
-                        bi.user_buf = reinterpret_cast<uint64_t>(&ljg[i]); bi.size = sizeof(byte_mem::Vec3);
+                        byte_batch_item bi{};
+                        bi.target_addr = IsValidPtr(ws.jungles[i].mob_ptr) ? (ws.jungles[i].mob_ptr + mlbb::ShowEntity::kCachePosition) : 0ULL;
+                        bi.user_buf    = reinterpret_cast<uint64_t>(&live_jg[i]);
+                        bi.size        = sizeof(byte_mem::Vec3);
                         batch.push_back(bi);
                     }
+
                     if (cam_cli.BatchRead(batch)) {
-                        bool cok = false;
+                        bool cam_ok = false;
                         if (batch[0].status == 0) {
-                            if (use_pv) {
-                                const bool vok = std::fabs(cm[0].m[3]) < 0.01f && std::fabs(cm[0].m[7]) < 0.01f &&
-                                                 std::fabs(cm[0].m[11]) < 0.01f && std::fabs(cm[0].m[15] - 1.0f) < 0.05f;
-                                const bool pok = std::fabs(cm[1].m[11] + 1.0f) < 0.05f && std::fabs(cm[1].m[15]) < 0.05f &&
-                                                 std::isfinite(cm[1].m[0]) && std::isfinite(cm[1].m[5]) &&
-                                                 std::fabs(cm[1].m[0]) > 0.2f && std::fabs(cm[1].m[5]) > 0.2f;
-                                if (vok && pok) {
-                                    const Mat4 pv = Mat4MulColMajor(cm[1], cm[0]);
-                                    if (IsLiveNativeCamMat(pv, false)) { ws.cam.vp = pv; ws.cam.row_major = false; cok = true; }
+                            if (use_pv_triple) {
+                                const bool v_ok = std::fabs(cam_mats[0].m[3]) < 0.01f && std::fabs(cam_mats[0].m[7]) < 0.01f &&
+                                                  std::fabs(cam_mats[0].m[11]) < 0.01f && std::fabs(cam_mats[0].m[15] - 1.0f) < 0.05f;
+                                const bool p_ok = std::fabs(cam_mats[1].m[11] + 1.0f) < 0.05f && std::fabs(cam_mats[1].m[15]) < 0.05f &&
+                                                  std::isfinite(cam_mats[1].m[0]) && std::isfinite(cam_mats[1].m[5]) &&
+                                                  std::fabs(cam_mats[1].m[0]) > 0.2f && std::fabs(cam_mats[1].m[5]) > 0.2f;
+                                if (v_ok && p_ok) {
+                                    const Mat4 pv = Mat4MulColMajor(cam_mats[1], cam_mats[0]);
+                                    if (IsLiveNativeCamMat(pv, false)) { ws.cam.vp = pv; ws.cam.row_major = false; cam_ok = true; }
                                 }
-                                if (!cok && IsLiveNativeCamMat(cm[2], false)) { ws.cam.vp = cm[2]; ws.cam.row_major = false; cok = true; }
-                            } else if (IsLiveNativeCamMat(sm, lrm)) { ws.cam.vp = sm; ws.cam.row_major = lrm; cok = true; }
+                                if (!cam_ok && IsLiveNativeCamMat(cam_mats[2], false)) {
+                                    ws.cam.vp = cam_mats[2]; ws.cam.row_major = false; cam_ok = true;
+                                }
+                            } else if (IsLiveNativeCamMat(single_mat, lrm)) {
+                                ws.cam.vp = single_mat; ws.cam.row_major = lrm; cam_ok = true;
+                            }
                         }
-                        if (cok) g_eng.rt_cam_ok.fetch_add(1U, std::memory_order_relaxed);
-                        else     g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed);
-                        if (sbi >= 0 && batch[static_cast<size_t>(sbi)].status == 0 && std::isfinite(lself.x) && std::isfinite(lself.z)) ws.self_pos = lself;
-                        uint32_t pok_n = 0;
+                        if (cam_ok) g_eng.rt_cam_ok.fetch_add(1U, std::memory_order_relaxed);
+                        else        g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed);
+
+                        if (self_bi >= 0 && batch[static_cast<size_t>(self_bi)].status == 0 &&
+                            std::isfinite(live_self.x) && std::isfinite(live_self.z)) {
+                            ws.self_pos = live_self;
+                        }
+                        uint32_t pos_ok = 0;
                         for (size_t i = 0; i < ws.enemies.size(); ++i) {
-                            const size_t bi = static_cast<size_t>(ebi0) + i;
-                            if (bi < batch.size() && batch[bi].status == 0 && std::isfinite(len[i].x) && std::isfinite(len[i].z)) { ws.enemies[i].world_pos = len[i]; pok_n++; }
+                            const size_t bi = static_cast<size_t>(en_bi0) + i;
+                            if (bi < batch.size() && batch[bi].status == 0 &&
+                                std::isfinite(live_en[i].x) && std::isfinite(live_en[i].z)) {
+                                ws.enemies[i].world_pos = live_en[i];
+                                pos_ok++;
+                            }
                         }
                         for (size_t i = 0; i < ws.jungles.size(); ++i) {
-                            const size_t bi = static_cast<size_t>(jbi0) + i;
-                            if (bi < batch.size() && batch[bi].status == 0 && std::isfinite(ljg[i].x) && std::isfinite(ljg[i].z)) { ws.jungles[i].world_pos = ljg[i]; pok_n++; }
+                            const size_t bi = static_cast<size_t>(jg_bi0) + i;
+                            if (bi < batch.size() && batch[bi].status == 0 &&
+                                std::isfinite(live_jg[i].x) && std::isfinite(live_jg[i].z)) {
+                                ws.jungles[i].world_pos = live_jg[i];
+                                pos_ok++;
+                            }
                         }
-                        if (pok_n > 0) g_eng.rt_batch_pos_ok.fetch_add(1U, std::memory_order_relaxed);
-                    } else { g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed); }
-                } else { g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed); }
+                        if (pos_ok > 0) g_eng.rt_batch_pos_ok.fetch_add(1U, std::memory_order_relaxed);
+                    } else {
+                        g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed);
+                    }
+                } else {
+                    g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed);
+                }
             }
         }
 
