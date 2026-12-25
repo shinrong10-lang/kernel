@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.4 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.5 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -2070,7 +2070,7 @@ static HeroCooldowns ReadHeroCooldowns(const byte_mem::Client& cli, uint64_t her
             const uint64_t end_ms = static_cast<uint64_t>(cf[3]) + static_cast<uint64_t>(cf[1]);
             if (end_ms > static_cast<uint64_t>(frame_ms)) rem_s = static_cast<float>(end_ms - static_cast<uint64_t>(frame_ms)) * 0.001f;
         }
-        if (key == 8420) {
+        if (key == 8425 || key == 8420) {
             has_ling_s2_8420 = true;
             ling_s2_8420_sec = rem_s;
         }
@@ -2246,7 +2246,9 @@ struct LingSwordTracker {
     int            pending_latch_idx   = -1;
     int64_t        pending_latch_ms    = 0;
     byte_mem::Vec3 pending_latch_from{};
-    int64_t        pickup_settle_until = 0; // Brief 55ms settle after pass-through pickup so Dash #N+1 aims from landing point!
+    float          pending_min_dist    = 99.0f;
+    int64_t        pickup_settle_until = 0; // Brief 65ms settle after pass-through pickup so Dash #N+1 aims from landing point!
+    std::string    latched_src_tag     = "MEM (8451)";
     std::string    last_latch_summary;
 
     // Optional Geo Fallback (only if 0 real id==8452 blades ever appeared)
@@ -2287,6 +2289,7 @@ struct LingSwordTracker {
         latched_active = false;
         latched_at_ms = latched_expire_ms = pending_latch_ms = pickup_settle_until = 0;
         pending_latch_idx = -1;
+        pending_min_dist = 99.0f;
         latched_center = byte_mem::Vec3{};
         pending_latch_from = byte_mem::Vec3{};
         for (int i = 0; i < 4; ++i) latched[i] = LatchedSword{};
@@ -2482,7 +2485,7 @@ static bool IsKnownNonSwordLingId(int32_t sk_id) {
 //  1) Captures MLBB's 1-tick (~66ms) id==8452 LogicSkill spawners from LSkillComp+0x018 (+0x28->+0xF8 f64XZ)
 //  2) Latches all 4 exact rotated ground sword coords for 8.2s (since ground swords NEVER move after landing!)
 //  3) Tracks pickups via exact point-to-segment pass-through distance (<= 1.65m) + 55ms slide-settle for dead-center chaining!
-static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
+static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm, uint64_t local_show,
                              const byte_mem::Vec3& prev_pos, const byte_mem::Vec3& self_pos,
                              const std::vector<EnemySnap>& enemies,
                              const OverlayConfig& cfg, int64_t now_ms, bool s2_ready,
@@ -2505,19 +2508,20 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
         }
     }
 
+    struct RawCand { uint64_t ptr; byte_mem::Vec3 pos; };
+    std::vector<RawCand> fresh;
+    fresh.reserve(4);
+    const char* fresh_tag = "MEM (8451)";
+
     // -------------------------------------------------------------------------
-    // Pass 1 (PRIMARY): Live Persistent id==8451 Ground Swords in LSkillComp+0x110
-    // Proven in Stage 4.3 dc_m_diag.txt: 4x LogicEffect (id==8451, sub+0x28->+0x110 f64XZ)
-    // Lives for the FULL ground lifetime of each blade -> exact real-time pickup detection!
+    // Source 1A (Primary): LSkillComp+0x110 (LogicEffect id==8451, +0x28->+0x110 f64XZ)
+    // Lives ~60ms on landing -> MUST be latched immediately!
     // -------------------------------------------------------------------------
     if (lsc != 0ULL) {
         uint64_t leff_list = 0;
         if (cli.Read<uint64_t>(lsc + 0x110ULL, leff_list) && IsValidPtr(leff_list)) {
             std::vector<uint64_t> effs;
             ReadMonoPointerList(cli, byte_mem::Client::UntagUserPtr(leff_list), effs, 48);
-
-            std::vector<uint64_t> cur_ptrs;
-            cur_ptrs.reserve(4);
             for (uint64_t ef : effs) {
                 int32_t eid = 0;
                 if (!cli.Read<int32_t>(ef + 0x14ULL, eid) || eid != LingSwordTracker::kVerifiedEffectSwordId) continue;
@@ -2526,118 +2530,23 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
                 if (std::fabs(pos.x) < 0.001f && std::fabs(pos.z) < 0.001f) continue;
                 if (std::fabs(pos.x) > 120.0f || std::fabs(pos.z) > 120.0f) continue;
                 const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
-                if (dist < 0.20f || dist > 14.5f) continue;
-
-                // Guard against duplicate coordinates in the same tick
-                bool dup = false;
-                for (const auto& ex : out_swords) {
-                    if (ex.ent_ptr == ef || std::hypot(ex.world_pos.x - pos.x, ex.world_pos.z - pos.z) < 0.45f) {
-                        dup = true; break;
-                    }
-                }
-                if (dup) continue;
-
-                LingSwordSnap sw{};
-                sw.ent_ptr        = ef;
-                sw.world_pos      = pos;
-                sw.dist_m         = dist;
-                sw.from_mem       = true;
-                sw.from_live_8451 = true;
-                sw.in_range       = (dist <= cfg.ling_max_range);
-                out_swords.push_back(sw);
-                cur_ptrs.push_back(ef);
-                if (out_swords.size() >= 4U) break;
-            }
-
-            if (!out_swords.empty()) {
-                // Detect exact ground-truth pickup: any previously tracked 8451 pointer vanished while >=1 other 8451 remains!
-                int gone_cnt = 0;
-                if (lt.live_8451_active && !lt.prev_live_8451_ptrs.empty()) {
-                    for (uint64_t prev_p : lt.prev_live_8451_ptrs) {
-                        bool still_here = false;
-                        for (uint64_t cp : cur_ptrs) {
-                            if (cp == prev_p) { still_here = true; break; }
-                        }
-                        if (!still_here) gone_cnt++;
-                    }
-                }
-
-                if (!lt.live_8451_active) {
-                    lt.ClearLatched();
-                    lt.geo_active              = false;
-                    lt.ult_pending_lnd         = false;
-                    lt.live_8451_active        = true;
-                    lt.live_8451_first_ms      = now_ms;
-                    lt.live_8451_pickups       = 0;
-                    lt.s2_reset_override_until = 0;
-                    lt.last_dashed_ptr         = 0ULL;
-                    lt.pickup_settle_until     = 0;
-                } else if (gone_cnt > 0) {
-                    // Ground-truth blade pickup! MLBB just reset Ling's S2 to 0.00s -> override stale ShowCoolDownComp!
-                    lt.live_8451_pickups       += gone_cnt;
-                    lt.last_dashed_ptr          = 0ULL;
-                    lt.pickup_settle_until      = now_ms + 65;   // Brief 65ms slide-settle before aiming Dash #N+1
-                    lt.s2_reset_override_until  = now_ms + 1800; // Instant S2-ready override (consumed on next dash!)
-                }
-
-                // If we dashed toward last_dashed_ptr and it's STILL alive after 240ms (or S2 went on CD at >=130ms),
-                // release the flight hold WITHOUT deleting the real live blade!
-                if (lt.last_dashed_ptr != 0ULL) {
-                    bool target_still_here = false;
-                    for (uint64_t cp : cur_ptrs) {
-                        if (cp == lt.last_dashed_ptr) { target_still_here = true; break; }
-                    }
-                    if (!target_still_here) {
-                        lt.last_dashed_ptr = 0ULL;
-                    } else {
-                        const int64_t fdt = now_ms - lt.last_dashed_ms;
-                        if ((fdt >= 130 && !s2_ready) || fdt >= 240) {
-                            lt.last_dashed_ptr = 0ULL;
-                        }
-                    }
-                }
-
-                lt.live_8451_last_ms   = now_ms;
-                lt.prev_live_8451_ptrs = std::move(cur_ptrs);
-                out_source             = "MEM (8451)";
-
-                // Update compact telemetry summary
-                char sb[220];
-                int n = std::snprintf(sb, sizeof(sb), "live8451=%zu pku=%d", out_swords.size(), lt.live_8451_pickups);
-                for (size_t i = 0; i < out_swords.size() && n < 200; ++i) {
-                    n += std::snprintf(sb + n, sizeof(sb) - static_cast<size_t>(n), " [%zu](%.1f,%.1f)",
-                                       i, out_swords[i].world_pos.x, out_swords[i].world_pos.z);
-                }
-                lt.last_latch_summary = sb;
-            } else if (lt.live_8451_active && (now_ms - lt.live_8451_last_ms) >= 120) {
-                // Debounced 120ms clear when all 8451 swords are picked up or expired
-                lt.ClearLive8451();
-                lt.pickup_settle_until = 0;
+                if (dist < 0.25f || dist > 13.5f) continue;
+                fresh.push_back(RawCand{ ef, pos });
+                if (fresh.size() >= 4U) break;
             }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Pass 2 (FALLBACK): Latched id==8452 Spawner in LSkillComp+0x018
-    // Only runs when live id==8451 is NOT active (patch/skin safety fallback!)
+    // Source 1B (Co-Primary): LSkillComp+0x018 (LogicSkill id==8452, +0x28->+0xF8 f64XZ)
     // -------------------------------------------------------------------------
-    if (out_swords.empty() && !lt.live_8451_active) {
+    if (fresh.empty() && lsc != 0ULL) {
         uint64_t lskill_list = 0;
-        if (lsc != 0ULL) {
-            uint64_t lst = 0;
-            if (cli.Read<uint64_t>(lsc + 0x18ULL, lst) && IsValidPtr(lst)) {
-                lskill_list = byte_mem::Client::UntagUserPtr(lst);
-            }
-        }
-
-        if (lskill_list != 0ULL) {
+        if (cli.Read<uint64_t>(lsc + 0x18ULL, lskill_list) && IsValidPtr(lskill_list)) {
             std::vector<uint64_t> elems;
-            ReadMonoPointerList(cli, lskill_list, elems, 32);
-
-            struct RawCand { uint64_t ptr; int32_t sk_id; byte_mem::Vec3 pos; float dist; };
-            std::vector<RawCand> live_8452;
-            std::vector<RawCand> fallback_cands;
-
+            ReadMonoPointerList(cli, byte_mem::Client::UntagUserPtr(lskill_list), elems, 32);
+            struct SkCand { uint64_t ptr; int32_t sk_id; byte_mem::Vec3 pos; };
+            std::vector<SkCand> fb_cands;
             for (uint64_t el : elems) {
                 int32_t sk_id = 0;
                 if (!cli.Read<int32_t>(el + 0x14ULL, sk_id)) continue;
@@ -2649,161 +2558,225 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
                     if (std::fabs(pos.x) > 120.0f || std::fabs(pos.z) > 120.0f) continue;
                     const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
                     if (dist < 0.25f || dist > 13.5f) continue;
-                    live_8452.push_back(RawCand{ el, sk_id, pos, dist });
+                    fresh.push_back(RawCand{ el, pos });
+                    fresh_tag = "MEM (8452)";
                 } else if (sk_id >= 8440 && sk_id <= 8498 && !IsKnownNonSwordLingId(sk_id)) {
                     byte_mem::Vec3 pos{};
                     if (ReadEncodedSwordPos(cli, el, 0x28U, 0xF8U, SwordPosEnc::DOUBLE_XZ, pos)) {
                         const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
-                        if (dist >= 1.8f && dist <= 6.5f) fallback_cands.push_back(RawCand{ el, sk_id, pos, dist });
+                        if (dist >= 1.8f && dist <= 6.5f) fb_cands.push_back(SkCand{ el, sk_id, pos });
                     }
                 }
             }
-
-            if (live_8452.empty() && fallback_cands.size() >= 3U) {
+            if (fresh.empty() && fb_cands.size() >= 3U) {
                 std::unordered_map<int32_t, std::vector<size_t>> by_id;
-                for (size_t i = 0; i < fallback_cands.size(); ++i) by_id[fallback_cands[i].sk_id].push_back(i);
+                for (size_t i = 0; i < fb_cands.size(); ++i) by_id[fb_cands[i].sk_id].push_back(i);
                 for (const auto& kv : by_id) {
                     if (kv.second.size() < 3U) continue;
                     std::vector<size_t> sep;
                     for (size_t idx : kv.second) {
                         bool dup = false;
                         for (size_t s : sep) {
-                            if (std::hypot(fallback_cands[idx].pos.x - fallback_cands[s].pos.x,
-                                           fallback_cands[idx].pos.z - fallback_cands[s].pos.z) < 2.0f) { dup = true; break; }
+                            if (std::hypot(fb_cands[idx].pos.x - fb_cands[s].pos.x,
+                                           fb_cands[idx].pos.z - fb_cands[s].pos.z) < 2.0f) { dup = true; break; }
                         }
                         if (!dup) sep.push_back(idx);
                     }
                     if (sep.size() >= 3U && sep.size() <= 4U) {
                         lt.learned_sword_ids.insert(kv.first);
-                        for (size_t idx : sep) live_8452.push_back(fallback_cands[idx]);
+                        for (size_t idx : sep) fresh.push_back(RawCand{ fb_cands[idx].ptr, fb_cands[idx].pos });
+                        fresh_tag = "MEM (8452)";
                         break;
                     }
-                }
-            }
-
-            if (!live_8452.empty()) {
-                bool is_new_wave = (!lt.latched_active);
-                if (!is_new_wave && (now_ms - lt.latched_at_ms) >= 900) {
-                    bool any_new_ptr = false;
-                    for (const auto& c : live_8452) {
-                        bool seen = false;
-                        for (int i = 0; i < lt.latched_count; ++i) {
-                            if (lt.latched[i].ent_ptr == c.ptr) { seen = true; break; }
-                        }
-                        if (!seen) { any_new_ptr = true; break; }
-                    }
-                    if (any_new_ptr) is_new_wave = true;
-                }
-                if (is_new_wave) {
-                    lt.ClearLatched();
-                    lt.latched_active    = true;
-                    lt.latched_at_ms     = now_ms;
-                    lt.latched_expire_ms = now_ms + 8200;
-                    lt.latched_center    = self_pos;
-                    lt.first_sword_ms    = now_ms;
-                    lt.geo_active        = false;
-                    lt.ult_pending_lnd   = false;
-                }
-                for (const auto& c : live_8452) {
-                    int match_i = -1;
-                    for (int i = 0; i < lt.latched_count; ++i) {
-                        if (lt.latched[i].ent_ptr == c.ptr ||
-                            std::hypot(lt.latched[i].pos.x - c.pos.x, lt.latched[i].pos.z - c.pos.z) < 0.55f) {
-                            match_i = i; break;
-                        }
-                    }
-                    if (match_i >= 0) {
-                        lt.latched[match_i].pos = c.pos;
-                    } else if (lt.latched_count < 4 && (now_ms - lt.latched_at_ms) < 500) {
-                        lt.latched[lt.latched_count].ent_ptr   = c.ptr;
-                        lt.latched[lt.latched_count].pos       = c.pos;
-                        lt.latched[lt.latched_count].collected = false;
-                        lt.latched[lt.latched_count].attempts  = 0;
-                        lt.latched_count++;
-                    }
-                }
-                lt.last_sword_ms = now_ms;
-                if (lt.latched_count > 0) {
-                    char sb[220];
-                    int n = std::snprintf(sb, sizeof(sb), "cnt=%d center=(%.1f,%.1f)",
-                                          lt.latched_count, lt.latched_center.x, lt.latched_center.z);
-                    for (int i = 0; i < lt.latched_count && n < 200; ++i) {
-                        n += std::snprintf(sb + n, sizeof(sb) - static_cast<size_t>(n), " [%d](%.1f,%.1f)",
-                                           i, lt.latched[i].pos.x, lt.latched[i].pos.z);
-                    }
-                    lt.last_latch_summary = sb;
-                }
-            }
-        }
-
-        if (lt.latched_active && lt.latched_count > 0) {
-            const float dist_from_center = std::hypot(self_pos.x - lt.latched_center.x, self_pos.z - lt.latched_center.z);
-            if (now_ms > lt.latched_expire_ms || self_pos.y > 1.35f || dist_from_center > 15.0f) {
-                lt.ClearLatched();
-                lt.first_sword_ms = 0;
-            } else {
-                for (int i = 0; i < lt.latched_count; ++i) {
-                    if (lt.latched[i].collected) continue;
-                    const float d_now = std::hypot(lt.latched[i].pos.x - self_pos.x, lt.latched[i].pos.z - self_pos.z);
-                    const float d_seg = lt.has_prev_self ? DistPointToSegXZ(prev_pos, self_pos, lt.latched[i].pos) : d_now;
-                    const bool direct_walk_hit = (d_now <= 1.05f);
-                    const bool dash_reset_hit  = s2_ready && (d_now <= 1.35f || d_seg <= 1.25f);
-                    if (direct_walk_hit || dash_reset_hit) {
-                        lt.latched[i].collected = true;
-                        lt.s2_reset_override_until = now_ms + 1800;
-                        if (lt.pending_latch_idx == i) {
-                            lt.pending_latch_idx   = -1;
-                            lt.pickup_settle_until = now_ms + 75;
-                        }
-                    }
-                }
-
-                if (lt.pending_latch_idx >= 0 && lt.pending_latch_idx < lt.latched_count) {
-                    const int li = lt.pending_latch_idx;
-                    if (lt.latched[li].collected) {
-                        lt.pending_latch_idx = -1;
-                    } else {
-                        const float moved = std::hypot(self_pos.x - lt.pending_latch_from.x, self_pos.z - lt.pending_latch_from.z);
-                        const float d_dash_seg = DistPointToSegXZ(lt.pending_latch_from, self_pos, lt.latched[li].pos);
-                        const int64_t dt_ms = now_ms - lt.pending_latch_ms;
-                        if (dt_ms >= 130 && !s2_ready) {
-                            lt.pending_latch_idx = -1;
-                        } else if (dt_ms >= 150 && moved >= 2.0f && s2_ready && d_dash_seg <= 1.45f) {
-                            lt.latched[li].collected   = true;
-                            lt.pending_latch_idx       = -1;
-                            lt.pickup_settle_until     = now_ms + 55;
-                            lt.s2_reset_override_until = now_ms + 1800;
-                        } else if (dt_ms >= 260) {
-                            lt.pending_latch_idx = -1;
-                        }
-                    }
-                }
-
-                for (int i = 0; i < lt.latched_count; ++i) {
-                    if (lt.latched[i].collected) continue;
-                    const float d = std::hypot(lt.latched[i].pos.x - self_pos.x, lt.latched[i].pos.z - self_pos.z);
-                    LingSwordSnap sw{};
-                    sw.ent_ptr        = static_cast<uint64_t>(i + 1);
-                    sw.world_pos      = lt.latched[i].pos;
-                    sw.dist_m         = d;
-                    sw.from_mem       = true;
-                    sw.from_live_8451 = false;
-                    sw.in_range       = (d <= cfg.ling_max_range);
-                    out_swords.push_back(sw);
-                }
-                if (out_swords.empty()) {
-                    lt.ClearLatched();
-                    lt.first_sword_ms = 0;
-                } else {
-                    lt.geo_active = false;
-                    out_source = "MEM (8452)";
                 }
             }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Pass 3 (OPTIONAL FALLBACK): Geometric Cross Fallback
+    // Source 1C (Zero-Miss Persistent Backup): SSkillComp+0x068 (List<ShowSkill>, +0x30->+0x54 f32XZ)
+    // Proven in Stage 4.3 & 4.4 logs to STILL hold all 4 exact 3.00m swords AFTER 8451/8452 exit!
+    // Only queries when ult_pending_lnd is waiting (Ult+1250ms..2400ms) and no wave latched yet.
+    // -------------------------------------------------------------------------
+    if (fresh.empty() && !lt.latched_active && lt.ult_pending_lnd && IsValidPtr(local_show)) {
+        const int64_t udt = now_ms - lt.ult_cast_ms;
+        if (udt >= 1250 && udt <= 2400) {
+            uint64_t ssc = 0, ss_list = 0;
+            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(local_show) + mlbb::ShowEntity::kSkillComp, ssc) &&
+                IsValidPtr(ssc) &&
+                cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(ssc) + 0x68ULL, ss_list) &&
+                IsValidPtr(ss_list)) {
+                std::vector<uint64_t> selems;
+                ReadMonoPointerList(cli, byte_mem::Client::UntagUserPtr(ss_list), selems, 24);
+                std::vector<RawCand> valid_ss;
+                valid_ss.reserve(selems.size());
+                for (uint64_t se : selems) {
+                    byte_mem::Vec3 p{};
+                    if (!ReadEncodedSwordPos(cli, se, 0x30U, 0x54U, SwordPosEnc::FLOAT_XZ, p)) continue;
+                    if (std::fabs(p.x) < 0.05f && std::fabs(p.z) < 0.05f) continue;
+                    if (std::fabs(p.x) > 120.0f || std::fabs(p.z) > 120.0f) continue;
+                    const float d = std::hypot(p.x - self_pos.x, p.z - self_pos.z);
+                    if (d >= 1.5f && d <= 6.5f) valid_ss.push_back(RawCand{ se, p });
+                }
+                std::vector<RawCand> isolated;
+                for (size_t i = 0; i < valid_ss.size(); ++i) {
+                    int near_cnt = 0;
+                    for (size_t j = 0; j < valid_ss.size(); ++j) {
+                        if (i == j) continue;
+                        if (std::hypot(valid_ss[i].pos.x - valid_ss[j].pos.x, valid_ss[i].pos.z - valid_ss[j].pos.z) < 0.65f) {
+                            near_cnt++;
+                        }
+                    }
+                    if (near_cnt == 0) isolated.push_back(valid_ss[i]);
+                }
+                if (isolated.size() == 4U) {
+                    float cx = 0.0f, cz = 0.0f;
+                    for (const auto& c : isolated) { cx += c.pos.x; cz += c.pos.z; }
+                    cx *= 0.25f; cz *= 0.25f;
+                    bool geom_ok = (std::hypot(cx - self_pos.x, cz - self_pos.z) <= 3.0f);
+                    for (const auto& c : isolated) {
+                        const float r = std::hypot(c.pos.x - cx, c.pos.z - cz);
+                        if (r < 2.2f || r > 3.8f) { geom_ok = false; break; }
+                    }
+                    if (geom_ok) {
+                        fresh = std::move(isolated);
+                        fresh_tag = "MEM (Show)";
+                    }
+                }
+            }
+        }
+    }
+
+    // Latch fresh wave (POOL-REUSE-PROOF: any spawn >= 850ms after previous wave ALWAYS starts a new wave!)
+    if (!fresh.empty()) {
+        const bool is_new_wave = (!lt.latched_active) || ((now_ms - lt.latched_at_ms) >= 850);
+        if (is_new_wave) {
+            lt.ClearLatched();
+            lt.latched_active    = true;
+            lt.latched_at_ms     = now_ms;
+            lt.latched_expire_ms = now_ms + 4600; // Real MLBB ground-sword lifetime (~4.2s)
+            lt.latched_center    = self_pos;
+            lt.latched_src_tag   = fresh_tag;
+            lt.first_sword_ms    = now_ms;
+            lt.geo_active        = false;
+            lt.ult_pending_lnd   = false;
+        }
+        for (const auto& c : fresh) {
+            int match_i = -1;
+            for (int i = 0; i < lt.latched_count; ++i) {
+                if (lt.latched[i].ent_ptr == c.ptr ||
+                    std::hypot(lt.latched[i].pos.x - c.pos.x, lt.latched[i].pos.z - c.pos.z) < 0.55f) {
+                    match_i = i; break;
+                }
+            }
+            if (match_i >= 0) {
+                lt.latched[match_i].pos = c.pos;
+            } else if (lt.latched_count < 4 && (now_ms - lt.latched_at_ms) < 400) {
+                lt.latched[lt.latched_count].ent_ptr   = c.ptr;
+                lt.latched[lt.latched_count].pos       = c.pos;
+                lt.latched[lt.latched_count].collected = false;
+                lt.latched[lt.latched_count].attempts  = 0;
+                lt.latched_count++;
+            }
+        }
+        lt.last_sword_ms = now_ms;
+        if (lt.latched_count > 0) {
+            char sb[220];
+            int n = std::snprintf(sb, sizeof(sb), "cnt=%d center=(%.1f,%.1f)",
+                                  lt.latched_count, lt.latched_center.x, lt.latched_center.z);
+            for (int i = 0; i < lt.latched_count && n < 200; ++i) {
+                n += std::snprintf(sb + n, sizeof(sb) - static_cast<size_t>(n), " [%d](%.1f,%.1f)",
+                                   i, lt.latched[i].pos.x, lt.latched[i].pos.z);
+            }
+            lt.last_latch_summary = sb;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Emit & maintain Latched Real-Memory Swords (Primary — 0.00m accuracy!)
+    // -------------------------------------------------------------------------
+    if (lt.latched_active && lt.latched_count > 0) {
+        const float dist_from_center = std::hypot(self_pos.x - lt.latched_center.x, self_pos.z - lt.latched_center.z);
+        if (now_ms > lt.latched_expire_ms || self_pos.y > 1.35f || dist_from_center > 15.0f) {
+            lt.ClearLatched();
+            lt.first_sword_ms = 0;
+        } else {
+            // Track closest approach during active dash flight (immune to 1-tick ShowCoolDownComp lag!)
+            if (lt.pending_latch_idx >= 0 && lt.pending_latch_idx < lt.latched_count) {
+                const int li = lt.pending_latch_idx;
+                const float d_now_p = std::hypot(lt.latched[li].pos.x - self_pos.x, lt.latched[li].pos.z - self_pos.z);
+                const float d_seg_p = lt.has_prev_self ? DistPointToSegXZ(prev_pos, self_pos, lt.latched[li].pos) : d_now_p;
+                lt.pending_min_dist = std::min(lt.pending_min_dist, std::min(d_now_p, d_seg_p));
+            }
+
+            // Real-hitbox pickup detection (never deletes on miss!)
+            for (int i = 0; i < lt.latched_count; ++i) {
+                if (lt.latched[i].collected) continue;
+                const float d_now = std::hypot(lt.latched[i].pos.x - self_pos.x, lt.latched[i].pos.z - self_pos.z);
+                const float d_seg = lt.has_prev_self ? DistPointToSegXZ(prev_pos, self_pos, lt.latched[i].pos) : d_now;
+                const bool direct_pass_hit = (d_now <= 1.12f || d_seg <= 0.98f);
+                const bool dash_reset_hit  = s2_ready && (d_now <= 1.38f || d_seg <= 1.28f);
+                if (direct_pass_hit || dash_reset_hit) {
+                    lt.latched[i].collected = true;
+                    if (lt.pending_latch_idx == i) {
+                        lt.pending_latch_idx   = -1;
+                        lt.pending_min_dist    = 99.0f;
+                        // 65ms slide-settle so Ling finishes Dash #N before aiming Dash #N+1 from true landing spot!
+                        lt.pickup_settle_until = now_ms + 65;
+                    }
+                }
+            }
+
+            // S2-CD-verified dash completion (NEVER delete a missed sword when S2 went on cooldown!)
+            if (lt.pending_latch_idx >= 0 && lt.pending_latch_idx < lt.latched_count) {
+                const int li = lt.pending_latch_idx;
+                if (lt.latched[li].collected) {
+                    lt.pending_latch_idx = -1;
+                    lt.pending_min_dist  = 99.0f;
+                } else {
+                    const float moved = std::hypot(self_pos.x - lt.pending_latch_from.x, self_pos.z - lt.pending_latch_from.z);
+                    const float d_dash_seg = DistPointToSegXZ(lt.pending_latch_from, self_pos, lt.latched[li].pos);
+                    const float best_d = std::min(lt.pending_min_dist, d_dash_seg);
+                    const int64_t dt_ms = now_ms - lt.pending_latch_ms;
+                    if (dt_ms >= 130 && !s2_ready) {
+                        lt.pending_latch_idx = -1;
+                        lt.pending_min_dist  = 99.0f;
+                    } else if (dt_ms >= 95 && moved >= 1.8f && s2_ready && best_d <= 1.45f) {
+                        lt.latched[li].collected = true;
+                        lt.pending_latch_idx     = -1;
+                        lt.pending_min_dist      = 99.0f;
+                        lt.pickup_settle_until   = now_ms + 55;
+                    } else if (dt_ms >= 250) {
+                        lt.pending_latch_idx = -1;
+                        lt.pending_min_dist  = 99.0f;
+                    }
+                }
+            }
+
+            for (int i = 0; i < lt.latched_count; ++i) {
+                if (lt.latched[i].collected) continue;
+                const float d = std::hypot(lt.latched[i].pos.x - self_pos.x, lt.latched[i].pos.z - self_pos.z);
+                LingSwordSnap sw{};
+                sw.ent_ptr        = static_cast<uint64_t>(i + 1);
+                sw.world_pos      = lt.latched[i].pos;
+                sw.dist_m         = d;
+                sw.from_mem       = true;
+                sw.from_live_8451 = false;
+                sw.in_range       = (d <= cfg.ling_max_range);
+                out_swords.push_back(sw);
+            }
+            if (out_swords.empty()) {
+                lt.ClearLatched();
+                lt.first_sword_ms = 0;
+            } else {
+                lt.geo_active = false;
+                out_source = lt.latched_src_tag;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Optional Geometric Cross Fallback (ONLY if enabled AND 0 real swords exist)
     // -------------------------------------------------------------------------
     if (out_swords.empty() && cfg.ling_geo_fallback && lt.geo_active) {
         const float dist_from_center = std::hypot(self_pos.x - lt.geo_center.x, self_pos.z - lt.geo_center.z);
@@ -2847,7 +2820,7 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
 
     if (out_swords.empty()) return;
 
-    // Order swords strictly nearest-first along perimeter (3.0m -> 4.24m -> 4.24m -> 4.24m; never jumps 6.0m diagonally!)
+    // Order swords strictly nearest-first along perimeter (3.0m -> 4.24m -> 4.24m -> 4.24m)
     byte_mem::Vec3 en_ref = self_pos;
     bool has_en_ref = false;
     float best_ed = 14.0f;
@@ -4458,7 +4431,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.4) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.5) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -6319,29 +6292,17 @@ static void ReaderThreadMain() {
                 if (ling_rt.ult_inited && ult_jumped && (track_now_ms - ling_rt.ult_cast_ms) >= 900) {
                     ling_rt.ult_cast_ms = track_now_ms;
                     ling_rt.ult_pending_lnd = true;
-                    ling_rt.ult_peak_snap = true;
+                    ling_rt.ult_peak_snap = false; // Zero-stall hot path: never freeze the 250Hz reader thread during Ult!
                     ling_rt.ClearLive8451();
                     ling_rt.ClearLatched();
                     ling_rt.geo_active = false;
                     ling_rt.pending_geo_idx = -1;
-                    // Capture Before-Ult container size baseline (for optional diag dump)
-                    ling_rt.pre_ult_sizes.clear();
-                    std::vector<ContainerSnapEntry> base_c;
-                    CollectAllSwordSearchContainers(cli, tc, bm, lbm, local_player, base_c);
-                    for (const auto& bc : base_c) ling_rt.pre_ult_sizes[bc.obj_ptr] = bc.size;
                 }
                 ling_rt.ult_was_ready = ult_rdy;
                 ling_rt.prev_ult_sec  = self_cds.ult_sec;
                 ling_rt.ult_inited    = true;
             }
-            // Run Peak-Ult diag snapshot AFTER swords are latched/live (non-blocking for Dash #1!)
-            if (ling_rt.ult_peak_snap && (track_now_ms - ling_rt.ult_cast_ms) >= 1580 &&
-                (!ling_rt.live_8451_active || (track_now_ms - ling_rt.live_8451_first_ms) >= 90) &&
-                (!ling_rt.latched_active   || (track_now_ms - ling_rt.latched_at_ms) >= 90)) {
-                ling_rt.ult_peak_snap = false;
-                RunPeakUltSwordDiscovery(cli, tc, bm, lbm, local_player, ws.self_pos,
-                                         ws.ling_s2_cd, ws.ling_ult_cd, ling_rt);
-            }
+            (void)RunPeakUltSwordDiscovery; // Kept available for offline diag builds without stalling live Ults
 
             // Manual 1-tap SWORD trigger
             const bool trig_req = g_eng.ling_trigger_req.exchange(false, std::memory_order_acq_rel);
@@ -6349,26 +6310,26 @@ static void ReaderThreadMain() {
 
             const byte_mem::Vec3 prev_self_p = ling_rt.has_prev_self ? ling_rt.prev_self_pos : ws.self_pos;
 
-            // Detect live persistent id==8451 swords FIRST (LSkillComp+0x110), then latched 8452 fallback!
+            // Detect & latch real swords from 8451 (LSkillComp+0x110), 8452 (LSkillComp+0x018), or persistent ShowSkill (+0x68)!
             if (hero_ok) {
-                DetectLingSwords(cli, lbm, prev_self_p, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
+                DetectLingSwords(cli, lbm, local_player, prev_self_p, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                  ling_rt, ws.ling_swords, ws.ling_source_txt);
-                // Only arm optional GEO fallback if 0 real blades appeared by Ult + delay + 550ms!
-                const int64_t geo_arm_ms = static_cast<int64_t>(cfg.ling_ult_delay_ms) + 550;
+                // Only arm optional GEO fallback if 0 real blades appeared by Ult + delay + 650ms!
+                const int64_t geo_arm_ms = static_cast<int64_t>(cfg.ling_ult_delay_ms) + 650;
                 if (ling_rt.ult_pending_lnd && (track_now_ms - ling_rt.ult_cast_ms) >= geo_arm_ms) {
                     ling_rt.ult_pending_lnd = false;
                     ling_rt.dash_unlock_ms  = ling_rt.ult_cast_ms + cfg.ling_ult_delay_ms;
-                    if (!ling_rt.live_8451_active && !ling_rt.latched_active && ws.ling_swords.empty() && cfg.ling_geo_fallback) {
+                    if (!ling_rt.latched_active && ws.ling_swords.empty() && cfg.ling_geo_fallback) {
                         ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg,
                                               track_now_ms, track_now_ms);
-                        DetectLingSwords(cli, lbm, prev_self_p, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
+                        DetectLingSwords(cli, lbm, local_player, prev_self_p, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                          ling_rt, ws.ling_swords, ws.ling_source_txt);
                     }
                 }
                 if (trig_req && ws.ling_swords.empty() && cfg.ling_geo_fallback) {
                     ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg,
                                           track_now_ms, track_now_ms);
-                    DetectLingSwords(cli, lbm, prev_self_p, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
+                    DetectLingSwords(cli, lbm, local_player, prev_self_p, ws.self_pos, ws.enemies, cfg, track_now_ms, ws.ling_s2_ready,
                                      ling_rt, ws.ling_swords, ws.ling_source_txt);
                 }
             } else {
@@ -6378,8 +6339,7 @@ static void ReaderThreadMain() {
             ling_rt.UpdateSelfVelocity(ws.self_pos, track_now_ms);
 
             // Flight & brief slide-settle hold so each S2 dash lands cleanly before aiming the next blade!
-            const bool in_flight_to_mem = (ling_rt.live_8451_active ? (ling_rt.last_dashed_ptr != 0ULL)
-                                                                    : (ling_rt.pending_latch_idx >= 0)) ||
+            const bool in_flight_to_mem = (ling_rt.pending_latch_idx >= 0) ||
                                           (ling_rt.pickup_settle_until > 0 && track_now_ms < ling_rt.pickup_settle_until);
 
             // Select #1 nearest reachable sword
@@ -6399,21 +6359,15 @@ static void ReaderThreadMain() {
             if (!ws.ling_swords.empty()) ling_hot_zone = true;
 
             const int64_t since_dash     = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_ling_dash_tp).count();
-            const int64_t sw_age_ms      = ling_rt.live_8451_active
-                                         ? ((ling_rt.live_8451_first_ms > 0) ? (track_now_ms - ling_rt.live_8451_first_ms) : 0)
-                                         : ((ling_rt.latched_at_ms > 0)      ? (track_now_ms - ling_rt.latched_at_ms)      : 0);
+            const int64_t sw_age_ms      = (ling_rt.latched_at_ms > 0) ? (track_now_ms - ling_rt.latched_at_ms) : 0;
             const bool ring_dragging     = g_eng.calib_ring_dragging.load(std::memory_order_relaxed);
             const bool cast_busy         = g_eng.ling_cast_busy.load(std::memory_order_acquire);
-            const bool s2_override_on    = (ling_rt.s2_reset_override_until > 0 && track_now_ms < ling_rt.s2_reset_override_until);
-            const bool s2_ready_eff      = ws.ling_s2_ready || s2_override_on;
-            // Wait 85-90ms after spawn so Ling finishes Ult slam recovery (prevents Dash #1 being eaten!)
-            const bool mem_landed        = ((ling_rt.live_8451_active && sw_age_ms >= 85) ||
-                                            (ling_rt.latched_active   && sw_age_ms >= 90)) &&
-                                           (ws.self_pos.y <= 2.2f);
+            // Wait 80ms after latching so Ling finishes Ult slam recovery (prevents Dash #1 being eaten!)
+            const bool mem_landed        = ling_rt.latched_active && (sw_age_ms >= 80) && (ws.self_pos.y <= 2.2f);
             const bool dash_unlocked     = (target_sw != nullptr) &&
                                            (target_sw->from_mem ? mem_landed : (track_now_ms >= ling_rt.dash_unlock_ms));
             const bool want_auto_s2      = hero_ok && cfg.ling_auto_dash && !cfg.menu_open && !ring_dragging &&
-                                           s2_ready_eff && dash_unlocked && since_dash >= cfg.ling_dash_delay_ms;
+                                           ws.ling_s2_ready && dash_unlocked && since_dash >= cfg.ling_dash_delay_ms;
             const bool want_man_s2       = hero_ok && trig_req && (target_sw != nullptr) && since_dash >= 60;
 
             // Live Gate Diagnostics (shown in overlay + Ling tab + dc_m_diag.txt whenever swords are alive!)
@@ -6425,7 +6379,7 @@ static void ReaderThreadMain() {
                 else if (ring_dragging)                      gt = "DRAGGING";
                 else if (in_flight_to_mem)                   gt = "IN_FLIGHT";
                 else if (target_sw == nullptr)               gt = "OUT_RNG";
-                else if (!s2_ready_eff)                      gt = "S2_CD";
+                else if (!ws.ling_s2_ready)                  gt = "S2_CD";
                 else if (!dash_unlocked)                     gt = "LANDING";
                 else if (since_dash < cfg.ling_dash_delay_ms)gt = "DELAY";
                 else if (cast_busy)                          gt = "BUSY";
@@ -6433,11 +6387,10 @@ static void ReaderThreadMain() {
                 ws.ling_gate_txt = gt;
                 char gb[280];
                 std::snprintf(gb, sizeof(gb),
-                              "gate=%s src=%s nSw=%zu swAge=%lldms selfY=%.2f s2Rdy=%d(%.2fs) s2Ovr=%d pku=%d auto=%d menu=%d inFlt=%d tgt=%d since=%lld/%dms busy=%d cam=%d | %s",
-                              gt, ws.ling_source_txt.c_str(), ws.ling_swords.size(),
+                              "gate=%s src=%s nSw=%zu latch=%d swAge=%lldms selfY=%.2f s2Rdy=%d(%.2fs) auto=%d menu=%d inFlt=%d tgt=%d since=%lld/%dms busy=%d cam=%d | %s",
+                              gt, ws.ling_source_txt.c_str(), ws.ling_swords.size(), ling_rt.latched_count,
                               static_cast<long long>(sw_age_ms), ws.self_pos.y,
-                              ws.ling_s2_ready ? 1 : 0, ws.ling_s2_cd, s2_override_on ? 1 : 0,
-                              ling_rt.live_8451_pickups, cfg.ling_auto_dash ? 1 : 0,
+                              ws.ling_s2_ready ? 1 : 0, ws.ling_s2_cd, cfg.ling_auto_dash ? 1 : 0,
                               cfg.menu_open ? 1 : 0, in_flight_to_mem ? 1 : 0, target_sw ? 1 : 0,
                               static_cast<long long>(since_dash), cfg.ling_dash_delay_ms,
                               cast_busy ? 1 : 0, ws.cam.valid ? 1 : 0, ling_rt.last_latch_summary.c_str());
@@ -6464,17 +6417,13 @@ static void ReaderThreadMain() {
                 }
                 if (dir_ok) {
                     last_ling_dash_tp = loop_start;
-                    // Consume one-shot S2 pickup-reset override so a genuine miss respects real S2 CD!
-                    ling_rt.s2_reset_override_until = 0;
                     if (target_sw != nullptr) {
-                        if (target_sw->from_live_8451) {
-                            ling_rt.last_dashed_ptr = target_sw->ent_ptr;
-                            ling_rt.last_dashed_ms  = track_now_ms;
-                        } else if (target_sw->from_mem && target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
+                        if (target_sw->from_mem && target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
                             const int li = static_cast<int>(target_sw->ent_ptr - 1ULL);
                             ling_rt.pending_latch_idx  = li;
                             ling_rt.pending_latch_ms   = track_now_ms;
                             ling_rt.pending_latch_from = ws.self_pos;
+                            ling_rt.pending_min_dist   = target_sw->dist_m;
                             ling_rt.latched[li].attempts++;
                         } else if (!target_sw->from_mem && target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
                             const int gi = static_cast<int>(target_sw->ent_ptr - 1ULL);
@@ -6487,10 +6436,7 @@ static void ReaderThreadMain() {
                     LingDashJob job{};
                     job.is_test = test_s2;
                     std::snprintf(job.src, sizeof(job.src), "%s",
-                                  test_s2 ? "TEST-S2"
-                                          : (target_sw && target_sw->from_live_8451 ? "MEM-8451"
-                                          : (target_sw && target_sw->from_mem       ? "MEM-8452"
-                                                                                    : "GEO-S2")));
+                                  test_s2 ? "TEST-S2" : (target_sw && target_sw->from_mem ? "MEM-S2" : "GEO-S2"));
                     job.self_pos  = ws.self_pos;
                     job.sword_pos = target_sw ? target_sw->world_pos : ws.self_pos;
                     job.dist_m    = target_sw ? target_sw->dist_m : 0.0f;
@@ -8000,7 +7946,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.4 · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.5 · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
