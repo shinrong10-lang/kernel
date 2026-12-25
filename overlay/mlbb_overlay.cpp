@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.8 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.9 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -52,7 +52,7 @@
 
 namespace {
 
-static constexpr int kConfigVersion = 204;
+static constexpr int kConfigVersion = 205;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -106,28 +106,34 @@ struct OverlayConfig {
     bool  esp_jungle_callout = true;
     bool  esp_boss_only      = false;
 
-    // Dedicated External Auto Aim (Sole Tab — 90..360 FOV + Aim Line + PHYS-MT Directional Drag-Cast)
+    // Dedicated External Auto Aim (Sole Tab — Skill-Based 90..360 FOV + Aim Line + Live All-Skill Redirect)
     bool  aim_enabled        = false; // Master Auto Aim toggle (independent of 3D ESP)
+    bool  aim_live_skills    = true;  // Live redirect when holding/dragging YOUR REAL S1/S2/ULT/Spell buttons!
+    bool  aim_use_s1         = true;  // Enable Auto Aim on Skill 1
+    bool  aim_use_s2         = true;  // Enable Auto Aim on Skill 2
+    bool  aim_use_s3         = true;  // Enable Auto Aim on Ultimate
+    bool  aim_use_spell      = false; // Enable Auto Aim on Battle Spell (Flameshot/Flicker; OFF for Retri)
     bool  aim_show_line      = true;  // Glowing 3D Aim Lock Line from hero -> predicted intercept
-    bool  aim_show_fov       = true;  // 3D ground FOV cone/circle (90..360 deg)
+    bool  aim_show_fov       = true;  // 3D ground FOV cone/circle (90..360 deg centered on SKILL aim!)
     bool  aim_show_reticle   = true;  // Predicted target reticle + lead timer badge
-    float aim_fov_deg        = 180.0f;// Draggable FOV angle: 90 .. 360 deg (presets: 90/180/270/360)
+    float aim_fov_deg        = 180.0f;// Draggable Aim Degree: 90 .. 360 deg (presets: 90/180/270/360)
     float aim_max_range      = 16.0f; // Draggable lock & aim line range (6..30 m)
     float aim_line_width     = 3.0f;  // Draggable Aim Line thickness (1.5..6.0 px)
-    int   aim_priority       = 0;     // 0=FOV/Angle, 1=Nearest, 2=Lowest HP
-    int   aim_skill_slot     = 1;     // Active drag-cast skill: 0=S1, 1=S2, 2=ULT
-    bool  aim_fire_btn       = true;  // Floating on-screen AIM fire button (tap to drag-cast!)
-    bool  aim_auto_cast      = false; // Opt-in: auto drag-cast when skill ready & enemy in FOV
-    bool  aim_calib_drag     = false; // Draggable cyan SKILL & FIRE calibration rings
-    float aim_s1_x_norm      = 0.715f;// Normalized S1 button center
-    float aim_s1_y_norm      = 0.875f;
-    float aim_s2_x_norm      = 0.772f;// Normalized S2 button center (Novaria S2 / default)
-    float aim_s2_y_norm      = 0.735f;
-    float aim_s3_x_norm      = 0.858f;// Normalized ULT button center
-    float aim_s3_y_norm      = 0.625f;
-    float aim_fire_x_norm    = 0.680f;// Floating AIM trigger button center
+    int   aim_priority       = 0;     // 0=FOV Center, 1=Nearest, 2=Lowest HP
+    bool  aim_fire_btn       = false; // Optional floating quick-cast S1/S2/U buttons (OFF = use real buttons directly!)
+    bool  aim_auto_cast      = false; // Opt-in: auto drag-cast enabled ready skills in FOV
+    bool  aim_calib_drag     = false; // Draggable S1 / S2 / ULT / SPELL calibration rings (all visible!)
+    float aim_s1_x_norm      = 0.713f;// Measured MLBB S1 button center (2712x1220)
+    float aim_s1_y_norm      = 0.876f;
+    float aim_s2_x_norm      = 0.760f;// Measured MLBB S2 button center (2712x1220)
+    float aim_s2_y_norm      = 0.694f;
+    float aim_s3_x_norm      = 0.841f;// Measured MLBB ULT button center (2712x1220)
+    float aim_s3_y_norm      = 0.588f;
+    float aim_sp_x_norm      = 0.634f;// Measured MLBB Battle Spell center (Flameshot/Flicker)
+    float aim_sp_y_norm      = 0.893f;
+    float aim_fire_x_norm    = 0.650f;// Floating Quick-Aim bar anchor
     float aim_fire_y_norm    = 0.640f;
-    int   aim_drag_px        = 115;   // Directional drag radius on MLBB skill joystick (px)
+    int   aim_drag_px        = 125;   // Directional drag radius on MLBB skill joystick (px)
     bool  aim_auto_hero      = true;  // Auto-select projectile speed/windup from your hero
     float aim_proj_speed     = 18.0f; // Manual skillshot projectile speed (m/s)
     int   aim_windup_ms      = 160;   // Manual skill cast windup (ms)
@@ -181,15 +187,18 @@ struct OverlayConfig {
                esp_snaplines == o.esp_snaplines && esp_snap_from_self == o.esp_snap_from_self &&
                esp_offscreen == o.esp_offscreen && esp_360_ring == o.esp_360_ring && esp_cooldowns == o.esp_cooldowns &&
                esp_jungle_callout == o.esp_jungle_callout && esp_boss_only == o.esp_boss_only &&
-               aim_enabled == o.aim_enabled && aim_show_line == o.aim_show_line &&
-               aim_show_fov == o.aim_show_fov && aim_show_reticle == o.aim_show_reticle &&
-               aim_fov_deg == o.aim_fov_deg && aim_max_range == o.aim_max_range &&
-               aim_line_width == o.aim_line_width && aim_priority == o.aim_priority &&
-               aim_skill_slot == o.aim_skill_slot && aim_fire_btn == o.aim_fire_btn &&
+               aim_enabled == o.aim_enabled && aim_live_skills == o.aim_live_skills &&
+               aim_use_s1 == o.aim_use_s1 && aim_use_s2 == o.aim_use_s2 &&
+               aim_use_s3 == o.aim_use_s3 && aim_use_spell == o.aim_use_spell &&
+               aim_show_line == o.aim_show_line && aim_show_fov == o.aim_show_fov &&
+               aim_show_reticle == o.aim_show_reticle && aim_fov_deg == o.aim_fov_deg &&
+               aim_max_range == o.aim_max_range && aim_line_width == o.aim_line_width &&
+               aim_priority == o.aim_priority && aim_fire_btn == o.aim_fire_btn &&
                aim_auto_cast == o.aim_auto_cast && aim_calib_drag == o.aim_calib_drag &&
                aim_s1_x_norm == o.aim_s1_x_norm && aim_s1_y_norm == o.aim_s1_y_norm &&
                aim_s2_x_norm == o.aim_s2_x_norm && aim_s2_y_norm == o.aim_s2_y_norm &&
                aim_s3_x_norm == o.aim_s3_x_norm && aim_s3_y_norm == o.aim_s3_y_norm &&
+               aim_sp_x_norm == o.aim_sp_x_norm && aim_sp_y_norm == o.aim_sp_y_norm &&
                aim_fire_x_norm == o.aim_fire_x_norm && aim_fire_y_norm == o.aim_fire_y_norm &&
                aim_drag_px == o.aim_drag_px && aim_auto_hero == o.aim_auto_hero &&
                aim_proj_speed == o.aim_proj_speed && aim_windup_ms == o.aim_windup_ms &&
@@ -306,9 +315,7 @@ struct WorldSnapshot {
     bool     retri_contest_warn = false;
     bool     retri_contest_rdy  = false;
     std::string retri_contest_txt;
-    // Live Auto-Aim lock snapshot
-    float       self_face_x     = 1.0f;
-    float       self_face_z     = 0.0f;
+    // Live Auto-Aim lock snapshot (skill-aim-driven, NEVER character-facing-driven!)
     bool        aim_has_target  = false;
     uint64_t    aim_target_ptr  = 0;
     std::string aim_target_name;
@@ -318,7 +325,9 @@ struct WorldSnapshot {
     float       aim_target_lead = 0.0f;
     float       aim_target_ang  = 0.0f;
     int         aim_cast_count  = 0;
-    bool        aim_skill_ready = true;
+    bool        aim_s1_ready    = true;
+    bool        aim_s2_ready    = true;
+    bool        aim_s3_ready    = true;
     std::string aim_profile_txt = "Auto Default";
     std::string status_diag     = "WAIT MLBB";
     std::string cam_diag        = "SCAN";
@@ -346,6 +355,24 @@ struct TouchEvent {
     float x = 0.0f;
     float y = 0.0f;
     bool  down = false;
+};
+
+struct LiveAimTargetEntry {
+    uint64_t    hero_ptr = 0;
+    int32_t     hp       = 0;
+    float       dist_m   = 99.0f;
+    float       dir_sx   = 1.0f; // Exact unit screen-space intercept direction from hero -> predicted enemy
+    float       dir_sy   = 0.0f;
+    float       lead_s   = 0.0f;
+    byte_mem::Vec3 world_pos{};
+    byte_mem::Vec3 pred_pos{};
+    char        name[28] = "";
+};
+
+struct LiveAimTargetCache {
+    bool     valid = false;
+    int      count = 0;
+    LiveAimTargetEntry items[8]{};
 };
 
 struct TouchScrollState {
@@ -435,9 +462,21 @@ struct EngineState {
     std::atomic<bool> dump_debug_req{false};
     std::atomic<bool> rescan_req{false};
     std::atomic<bool> test_tap_req{false};
-    std::atomic<bool> aim_fire_req{false};
-    std::atomic<bool> aim_test_req{false};
+    std::atomic<int>  aim_fire_slot_req{-1}; // -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
+    std::atomic<int>  aim_test_slot_req{-1}; // -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
     std::atomic<int>  bot_add_gold_req{0};
+
+    // Shared real-time skill-drag aim state (TouchThread <-> Reader/Render @ 120Hz)
+    std::mutex         aim_live_mtx;
+    LiveAimTargetCache aim_targets;
+    std::atomic<int>      skill_drag_slot{-1};     // Currently held skill: -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
+    std::atomic<bool>     skill_drag_has_dir{false};
+    std::atomic<float>    skill_aim_dir_sx{1.0f};  // User's live/last skill aim direction in screen space
+    std::atomic<float>    skill_aim_dir_sy{0.0f};
+    std::atomic<uint64_t> skill_lock_ptr{0};       // Enemy hero_ptr actively locked by live skill drag
+    std::atomic<bool>     skill_redirect_active{false};
+    std::atomic<int>      live_skill_locks{0};
+    std::atomic<bool>     touch_can_redirect{false};
     std::atomic<bool> bot_reprobe_req{false};
 
     ImFont* body_font = nullptr;
@@ -528,6 +567,11 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "esp_360_ring=%d\n", c.esp_360_ring ? 1 : 0);
     std::fprintf(f, "esp_cooldowns=%d\n", c.esp_cooldowns ? 1 : 0);
     std::fprintf(f, "aim_enabled=%d\n", c.aim_enabled ? 1 : 0);
+    std::fprintf(f, "aim_live_skills=%d\n", c.aim_live_skills ? 1 : 0);
+    std::fprintf(f, "aim_use_s1=%d\n", c.aim_use_s1 ? 1 : 0);
+    std::fprintf(f, "aim_use_s2=%d\n", c.aim_use_s2 ? 1 : 0);
+    std::fprintf(f, "aim_use_s3=%d\n", c.aim_use_s3 ? 1 : 0);
+    std::fprintf(f, "aim_use_spell=%d\n", c.aim_use_spell ? 1 : 0);
     std::fprintf(f, "aim_show_line=%d\n", c.aim_show_line ? 1 : 0);
     std::fprintf(f, "aim_show_fov=%d\n", c.aim_show_fov ? 1 : 0);
     std::fprintf(f, "aim_show_reticle=%d\n", c.aim_show_reticle ? 1 : 0);
@@ -535,7 +579,6 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "aim_max_range=%.2f\n", c.aim_max_range);
     std::fprintf(f, "aim_line_width=%.2f\n", c.aim_line_width);
     std::fprintf(f, "aim_priority=%d\n", c.aim_priority);
-    std::fprintf(f, "aim_skill_slot=%d\n", c.aim_skill_slot);
     std::fprintf(f, "aim_fire_btn=%d\n", c.aim_fire_btn ? 1 : 0);
     std::fprintf(f, "aim_auto_cast=%d\n", c.aim_auto_cast ? 1 : 0);
     std::fprintf(f, "aim_s1_x_norm=%.4f\n", c.aim_s1_x_norm);
@@ -544,6 +587,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "aim_s2_y_norm=%.4f\n", c.aim_s2_y_norm);
     std::fprintf(f, "aim_s3_x_norm=%.4f\n", c.aim_s3_x_norm);
     std::fprintf(f, "aim_s3_y_norm=%.4f\n", c.aim_s3_y_norm);
+    std::fprintf(f, "aim_sp_x_norm=%.4f\n", c.aim_sp_x_norm);
+    std::fprintf(f, "aim_sp_y_norm=%.4f\n", c.aim_sp_y_norm);
     std::fprintf(f, "aim_fire_x_norm=%.4f\n", c.aim_fire_x_norm);
     std::fprintf(f, "aim_fire_y_norm=%.4f\n", c.aim_fire_y_norm);
     std::fprintf(f, "aim_drag_px=%d\n", c.aim_drag_px);
@@ -619,6 +664,11 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "esp_360_ring") c.esp_360_ring = (iv != 0);
         else if (k == "esp_cooldowns") c.esp_cooldowns = (iv != 0);
         else if (k == "aim_enabled") c.aim_enabled = (iv != 0);
+        else if (k == "aim_live_skills") c.aim_live_skills = (iv != 0);
+        else if (k == "aim_use_s1") c.aim_use_s1 = (iv != 0);
+        else if (k == "aim_use_s2") c.aim_use_s2 = (iv != 0);
+        else if (k == "aim_use_s3") c.aim_use_s3 = (iv != 0);
+        else if (k == "aim_use_spell") c.aim_use_spell = (iv != 0);
         else if (k == "aim_show_line") c.aim_show_line = (iv != 0);
         else if (k == "aim_show_fov") c.aim_show_fov = (iv != 0);
         else if (k == "aim_show_reticle") c.aim_show_reticle = (iv != 0);
@@ -626,17 +676,18 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "aim_max_range") c.aim_max_range = std::clamp(fv, 6.0f, 30.0f);
         else if (k == "aim_line_width") c.aim_line_width = std::clamp(fv, 1.5f, 6.0f);
         else if (k == "aim_priority") c.aim_priority = std::clamp(iv, 0, 2);
-        else if (k == "aim_skill_slot") c.aim_skill_slot = std::clamp(iv, 0, 2);
-        else if (k == "aim_fire_btn") c.aim_fire_btn = (iv != 0);
+        else if (k == "aim_fire_btn" && ver >= 205) c.aim_fire_btn = (iv != 0);
         else if (k == "aim_auto_cast") c.aim_auto_cast = (iv != 0);
-        else if (k == "aim_s1_x_norm") c.aim_s1_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s1_y_norm") c.aim_s1_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s2_x_norm") c.aim_s2_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s2_y_norm") c.aim_s2_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s3_x_norm") c.aim_s3_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s3_y_norm") c.aim_s3_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_fire_x_norm") c.aim_fire_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_fire_y_norm") c.aim_fire_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s1_x_norm" && ver >= 205) c.aim_s1_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s1_y_norm" && ver >= 205) c.aim_s1_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s2_x_norm" && ver >= 205) c.aim_s2_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s2_y_norm" && ver >= 205) c.aim_s2_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s3_x_norm" && ver >= 205) c.aim_s3_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s3_y_norm" && ver >= 205) c.aim_s3_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_sp_x_norm" && ver >= 205) c.aim_sp_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_sp_y_norm" && ver >= 205) c.aim_sp_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_fire_x_norm" && ver >= 205) c.aim_fire_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_fire_y_norm" && ver >= 205) c.aim_fire_y_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "aim_drag_px") c.aim_drag_px = std::clamp(iv, 60, 200);
         else if (k == "aim_auto_hero") c.aim_auto_hero = (iv != 0);
         else if (k == "aim_proj_speed") c.aim_proj_speed = std::clamp(fv, 6.0f, 35.0f);
@@ -989,24 +1040,30 @@ private:
 };
 
 // =========================================================================
-// Read-Only Touchscreen Reader (UI + Calibration Crosshair Drag)
+// Multi-Touch Reader + Live Skill-Button Aim-Lock Redirector (Zero EVIOCGRAB)
 // =========================================================================
 static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                                  int& out_min_y, int& out_max_y,
-                                 std::string& out_name) {
+                                 std::string& out_name, bool& out_rw) {
+    out_rw = false;
     const std::string in_dir = DC_STR("/dev/input");
     DIR* dir = opendir(in_dir.c_str());
     if (!dir) return -1;
     int best_fd = -1, best_area = 0;
+    bool best_rw = false;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
         std::string path = in_dir + "/" + ent->d_name;
-        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        bool is_rw = true;
+        int fd = open(path.c_str(), O_RDWR | O_NONBLOCK);
+        if (fd < 0) {
+            is_rw = false;
+            fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        }
         if (fd < 0) continue;
         char nm[128] = "touchscreen";
         ioctl(fd, EVIOCGNAME(sizeof(nm) - 1), nm);
-        // Never bind our own virtual uinput device as the reader!
         if (std::strstr(nm, "virtual_touch_input") != nullptr) { close(fd); continue; }
 
         uint8_t ev_bits[(EV_MAX + 7) / 8]{};
@@ -1022,7 +1079,7 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                 const int area = (ax.maximum - ax.minimum) + (ay.maximum - ay.minimum);
                 if (area > best_area) {
                     if (best_fd >= 0) close(best_fd);
-                    best_fd = fd; best_area = area;
+                    best_fd = fd; best_area = area; best_rw = is_rw;
                     out_min_x = ax.minimum; out_max_x = ax.maximum;
                     out_min_y = ay.minimum; out_max_y = ay.maximum;
                     out_name = std::string(ent->d_name) + " (" + nm + ")";
@@ -1033,15 +1090,56 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
         close(fd);
     }
     closedir(dir);
+    out_rw = best_rw;
     return best_fd;
+}
+
+static bool PickAimTargetForSkillDir(const LiveAimTargetCache& cache, const OverlayConfig& cfg,
+                                     float aim_dir_sx, float aim_dir_sy, bool has_aim_dir,
+                                     LiveAimTargetEntry& out_best, float& out_ang) {
+    out_ang = 0.0f;
+    if (!cache.valid || cache.count <= 0) return false;
+    const float fov_deg  = std::clamp(cfg.aim_fov_deg, 90.0f, 360.0f);
+    const float half_fov = fov_deg * 0.5f;
+    const bool  full_360 = (fov_deg >= 359.0f) || !has_aim_dir;
+    const float max_rng  = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
+
+    int best_i = -1;
+    float best_score = FLT_MAX;
+    float best_a = 0.0f;
+    for (int i = 0; i < cache.count; ++i) {
+        const auto& e = cache.items[i];
+        if (e.dist_m > max_rng) continue;
+        float ang = 0.0f;
+        if (!full_360) {
+            const float dotv = std::clamp(aim_dir_sx * e.dir_sx + aim_dir_sy * e.dir_sy, -1.0f, 1.0f);
+            ang = std::acos(dotv) * 57.2957795f;
+            if (ang > half_fov) continue;
+        }
+        float sc = e.dist_m;
+        if (cfg.aim_priority == 0)      sc = full_360 ? e.dist_m : (ang + e.dist_m * 1.25f);
+        else if (cfg.aim_priority == 1) sc = e.dist_m;
+        else                            sc = static_cast<float>(e.hp) + e.dist_m * 35.0f;
+        if (sc < best_score) {
+            best_score = sc;
+            best_i = i;
+            best_a = ang;
+        }
+    }
+    if (best_i < 0) return false;
+    out_best = cache.items[best_i];
+    out_ang = best_a;
+    return true;
 }
 
 static void TouchThreadMain() {
     prctl(PR_SET_NAME, "InputReader", 0, 0, 0);
     int min_x = 0, max_x = 1220, min_y = 0, max_y = 2712;
     std::string dev_name = "not found";
-    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, dev_name);
+    bool can_write = false;
+    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, dev_name, can_write);
     { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); g_eng.touch_dev_name = dev_name; }
+    g_eng.touch_can_redirect.store(can_write, std::memory_order_relaxed);
     if (fd < 0) return;
 
     g_eng.panel.min_x.store(min_x, std::memory_order_relaxed);
@@ -1050,16 +1148,199 @@ static void TouchThreadMain() {
     g_eng.panel.max_y.store(max_y, std::memory_order_relaxed);
     g_eng.panel.ready.store(true, std::memory_order_release);
 
-    int cur_slot = 0, raw_x = 0, raw_y = 0;
+    struct UserSlot {
+        bool    down         = false;
+        bool    just_down    = false;
+        bool    just_up      = false;
+        bool    dirty        = false;
+        int     raw_x        = 0;
+        int     raw_y        = 0;
+        float   sx           = 0.0f;
+        float   sy           = 0.0f;
+        int     active_skill = -1; // -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
+        float   btn_sx       = 0.0f;
+        float   btn_sy       = 0.0f;
+        bool    redirected   = false;
+        int     last_inj_rx  = -99999;
+        int     last_inj_ry  = -99999;
+        int64_t last_inj_us  = 0;
+    };
+    UserSlot slots[8]{};
+    int cur_slot = 0;
+    int ui_slot  = -1;
     uint32_t slot_mask = 0;
-    bool slot0_down = false, dirty = false;
+
+    auto get_rot = [&]() -> int {
+        int rot = g_eng.display_rot.load(std::memory_order_relaxed);
+        const int ov = g_eng.touch_rot_override.load(std::memory_order_relaxed);
+        if (ov >= 0 && ov <= 3) rot = ov;
+        return rot;
+    };
+
+    auto raw_to_scr = [&](int rx, int ry, float sw, float sh, int rot, float& sx, float& sy) {
+        const float nx = std::clamp(static_cast<float>(rx - min_x) / static_cast<float>(std::max(1, max_x - min_x)), 0.0f, 1.0f);
+        const float ny = std::clamp(static_cast<float>(ry - min_y) / static_cast<float>(std::max(1, max_y - min_y)), 0.0f, 1.0f);
+        sx = nx * sw; sy = ny * sh;
+        if (rot == 1)      { sx = ny * sw;        sy = (1.0f - nx) * sh; }
+        else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
+        else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
+    };
+
+    auto scr_to_raw = [&](float sx, float sy, float sw, float sh, int rot, int& rx, int& ry) {
+        const float ux = std::clamp(sx / std::max(1.0f, sw), 0.01f, 0.99f);
+        const float uy = std::clamp(sy / std::max(1.0f, sh), 0.01f, 0.99f);
+        float nx = ux, ny = uy;
+        if (rot == 1)      { nx = 1.0f - uy; ny = ux; }
+        else if (rot == 2) { nx = 1.0f - ux; ny = 1.0f - uy; }
+        else if (rot == 3) { nx = uy;        ny = 1.0f - ux; }
+        rx = std::clamp(min_x + static_cast<int>(std::lround(nx * static_cast<float>(max_x - min_x))), min_x, max_x);
+        ry = std::clamp(min_y + static_cast<int>(std::lround(ny * static_cast<float>(max_y - min_y))), min_y, max_y);
+    };
+
+    auto inject_skill_pos = [&](int s_idx, int lock_rx, int lock_ry, int64_t now_us) {
+        if (!can_write) return;
+        struct input_event oev[5]{};
+        oev[0].type = EV_ABS; oev[0].code = ABS_MT_SLOT;       oev[0].value = s_idx;
+        oev[1].type = EV_ABS; oev[1].code = ABS_MT_POSITION_X; oev[1].value = lock_rx;
+        oev[2].type = EV_ABS; oev[2].code = ABS_MT_POSITION_Y; oev[2].value = lock_ry;
+        oev[3].type = EV_SYN; oev[3].code = SYN_REPORT;        oev[3].value = 0;
+        const ssize_t wr = ::write(fd, oev, 4U * sizeof(struct input_event));
+        if (wr > 0) {
+            slots[s_idx].last_inj_rx = lock_rx;
+            slots[s_idx].last_inj_ry = lock_ry;
+            slots[s_idx].last_inj_us = now_us;
+            slots[s_idx].redirected  = true;
+        }
+    };
+
+    auto process_active_skills = [&](bool from_timer) {
+        OverlayConfig cfg;
+        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
+        const float sw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
+        const float sh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
+        const int rot  = get_rot();
+        const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+
+        LiveAimTargetCache cache{};
+        const bool want_live_aim = cfg.aim_enabled && cfg.aim_live_skills &&
+                                   !cfg.menu_open && !cfg.aim_calib_drag && !cfg.retri_calib_drag;
+        if (want_live_aim) {
+            std::lock_guard<std::mutex> lk(g_eng.aim_live_mtx);
+            cache = g_eng.aim_targets;
+        }
+
+        int any_active_skill = -1;
+        bool any_redirected = false;
+        uint64_t any_lock_ptr = 0ULL;
+
+        const bool  en_sk[4]  = { cfg.aim_use_s1, cfg.aim_use_s2, cfg.aim_use_s3, cfg.aim_use_spell };
+        const float btn_x[4]  = { cfg.aim_s1_x_norm * sw, cfg.aim_s2_x_norm * sw, cfg.aim_s3_x_norm * sw, cfg.aim_sp_x_norm * sw };
+        const float btn_y[4]  = { cfg.aim_s1_y_norm * sh, cfg.aim_s2_y_norm * sh, cfg.aim_s3_y_norm * sh, cfg.aim_sp_y_norm * sh };
+        const float hit_r     = 0.068f * sh; // ~83px hit radius on 1220p
+
+        for (int s = 0; s < 8; ++s) {
+            auto& sl = slots[s];
+            if (!sl.down) {
+                if (sl.just_up) {
+                    sl.active_skill = -1;
+                    sl.redirected   = false;
+                    sl.just_up      = false;
+                }
+                continue;
+            }
+            // Detect fresh finger touchdown on ANY enabled skill button (S1 / S2 / ULT / Spell)
+            if (sl.just_down && want_live_aim && cache.valid) {
+                int best_sk = -1;
+                float best_d = hit_r;
+                for (int k = 0; k < 4; ++k) {
+                    if (!en_sk[k]) continue;
+                    const float d = std::hypot(sl.sx - btn_x[k], sl.sy - btn_y[k]);
+                    if (d <= best_d) { best_d = d; best_sk = k; }
+                }
+                if (best_sk >= 0) {
+                    sl.active_skill = best_sk;
+                    sl.btn_sx = btn_x[best_sk];
+                    sl.btn_sy = btn_y[best_sk];
+                    sl.redirected = false;
+                }
+            }
+            sl.just_down = false;
+
+            if (sl.active_skill >= 0 && want_live_aim && cache.valid) {
+                any_active_skill = sl.active_skill;
+                // Respect MLBB's top-right Cancel Skill zone!
+                const bool in_cancel = (sl.sx > sw * 0.84f && sl.sy < sh * 0.28f);
+                if (in_cancel) {
+                    sl.redirected = false;
+                    continue;
+                }
+                const float dx = sl.sx - sl.btn_sx;
+                const float dy = sl.sy - sl.btn_sy;
+                const float dl = std::hypot(dx, dy);
+                bool has_user_dir = false;
+                float u_sx = 1.0f, u_sy = 0.0f;
+                if (dl >= 12.0f) {
+                    u_sx = dx / dl; u_sy = dy / dl;
+                    has_user_dir = true;
+                    g_eng.skill_aim_dir_sx.store(u_sx, std::memory_order_relaxed);
+                    g_eng.skill_aim_dir_sy.store(u_sy, std::memory_order_relaxed);
+                    g_eng.skill_drag_has_dir.store(true, std::memory_order_relaxed);
+                }
+
+                LiveAimTargetEntry locked{};
+                float locked_ang = 0.0f;
+                if (PickAimTargetForSkillDir(cache, cfg, u_sx, u_sy, has_user_dir, locked, locked_ang)) {
+                    const float drag_r = static_cast<float>(std::clamp(cfg.aim_drag_px, 60, 210));
+                    const float target_sx = sl.btn_sx + locked.dir_sx * drag_r;
+                    const float target_sy = sl.btn_sy + locked.dir_sy * drag_r;
+                    int lrx = 0, lry = 0;
+                    scr_to_raw(target_sx, target_sy, sw, sh, rot, lrx, lry);
+                    const bool moved_enough = !sl.redirected ||
+                                              (std::abs(lrx - sl.last_inj_rx) >= 2 || std::abs(lry - sl.last_inj_ry) >= 2);
+                    if (!from_timer || moved_enough) {
+                        if (!sl.redirected) g_eng.live_skill_locks.fetch_add(1, std::memory_order_relaxed);
+                        inject_skill_pos(s, lrx, lry, now_us);
+                    }
+                    any_redirected = true;
+                    any_lock_ptr   = locked.hero_ptr;
+                } else {
+                    sl.redirected = false;
+                }
+            } else if (!want_live_aim) {
+                sl.active_skill = -1;
+                sl.redirected   = false;
+            }
+        }
+
+        g_eng.skill_drag_slot.store(any_active_skill, std::memory_order_relaxed);
+        g_eng.skill_redirect_active.store(any_redirected, std::memory_order_relaxed);
+        g_eng.skill_lock_ptr.store(any_lock_ptr, std::memory_order_relaxed);
+        if (any_active_skill < 0) {
+            g_eng.skill_drag_has_dir.store(false, std::memory_order_relaxed);
+        }
+    };
+
     while (g_eng.running.load(std::memory_order_relaxed)) {
+        const bool holding_skill = (g_eng.skill_drag_slot.load(std::memory_order_relaxed) >= 0);
         struct pollfd pfd{ fd, POLLIN, 0 };
-        if (poll(&pfd, 1, 50) <= 0) continue;
-        struct input_event evs[64];
-        ssize_t n = read(fd, evs, sizeof(evs));
+        const int pr = poll(&pfd, 1, holding_skill ? 10 : 40);
+        if (pr == 0) {
+            if (holding_skill) process_active_skills(true);
+            continue;
+        }
+        if (pr < 0) continue;
+
+        struct input_event evs[96];
+        const ssize_t n = read(fd, evs, sizeof(evs));
         if (n <= 0) continue;
         const size_t cnt = static_cast<size_t>(n) / sizeof(struct input_event);
+        const float sw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
+        const float sh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
+        const int rot  = get_rot();
+        const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+
         for (size_t i = 0; i < cnt; ++i) {
             const auto& e = evs[i];
             if (e.type == EV_ABS) {
@@ -1067,44 +1348,67 @@ static void TouchThreadMain() {
                     cur_slot = e.value;
                     if (cur_slot >= 0 && cur_slot <= 7) g_eng.last_user_slot.store(cur_slot, std::memory_order_relaxed);
                 } else if (cur_slot >= 0 && cur_slot <= 7) {
+                    auto& sl = slots[cur_slot];
                     if (e.code == ABS_MT_TRACKING_ID) {
-                        if (e.value >= 0) slot_mask |= (1U << cur_slot);
-                        else              slot_mask &= ~(1U << cur_slot);
+                        if (e.value >= 0) {
+                            if (!sl.down) sl.just_down = true;
+                            sl.down = true; sl.dirty = true;
+                            slot_mask |= (1U << cur_slot);
+                        } else {
+                            if (sl.down) sl.just_up = true;
+                            sl.down = false; sl.dirty = true;
+                            slot_mask &= ~(1U << cur_slot);
+                        }
                         g_eng.user_slot_mask.store(slot_mask, std::memory_order_release);
-                        if (cur_slot == 0) { slot0_down = (e.value >= 0); dirty = true; }
-                    } else if (cur_slot == 0 && e.code == ABS_MT_POSITION_X) { raw_x = e.value; dirty = true; }
-                    else if (cur_slot == 0 && e.code == ABS_MT_POSITION_Y) { raw_y = e.value; dirty = true; }
+                    } else if (e.code == ABS_MT_POSITION_X) {
+                        sl.raw_x = e.value; sl.dirty = true;
+                    } else if (e.code == ABS_MT_POSITION_Y) {
+                        sl.raw_y = e.value; sl.dirty = true;
+                    }
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
                 if (e.value == 0) {
-                    slot_mask = 0;
+                    for (int s = 0; s < 8; ++s) {
+                        if (slots[s].down) { slots[s].down = false; slots[s].just_up = true; slots[s].dirty = true; }
+                    }
+                    slot_mask = 0U;
                     g_eng.user_slot_mask.store(0U, std::memory_order_release);
-                    slot0_down = false; dirty = true;
-                } else if (cur_slot == 0) {
-                    slot0_down = true; dirty = true;
                 }
-            } else if (e.type == EV_SYN && e.code == SYN_REPORT && dirty) {
-                dirty = false;
-                const float nx = std::clamp(static_cast<float>(raw_x - min_x) / static_cast<float>(std::max(1, max_x - min_x)), 0.0f, 1.0f);
-                const float ny = std::clamp(static_cast<float>(raw_y - min_y) / static_cast<float>(std::max(1, max_y - min_y)), 0.0f, 1.0f);
-                const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
-                const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
-                int rot = g_eng.display_rot.load(std::memory_order_relaxed);
-                const int rot_ov = g_eng.touch_rot_override.load(std::memory_order_relaxed);
-                if (rot_ov >= 0 && rot_ov <= 3) rot = rot_ov;
-                float sx = nx * sw, sy = ny * sh;
-                if (rot == 1)      { sx = ny * sw;        sy = (1.0f - nx) * sh; }
-                else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
-                else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                bool any_real_event = false;
+                for (int s = 0; s < 8; ++s) {
+                    auto& sl = slots[s];
+                    if (!sl.dirty) continue;
+                    sl.dirty = false;
+                    // Self-echo filter: ignore our own injected skill position echoing back from evdev!
+                    if (sl.down && !sl.just_down && sl.redirected &&
+                        std::abs(sl.raw_x - sl.last_inj_rx) <= 2 &&
+                        std::abs(sl.raw_y - sl.last_inj_ry) <= 2 &&
+                        (now_us - sl.last_inj_us) < 15000) {
+                        continue;
+                    }
+                    raw_to_scr(sl.raw_x, sl.raw_y, sw, sh, rot, sl.sx, sl.sy);
+                    any_real_event = true;
 
-                {
-                    std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
-                    if (g_eng.touch_queue.size() < 64) g_eng.touch_queue.push_back(TouchEvent{ sx, sy, slot0_down });
-                    g_eng.touch_active = slot0_down;
-                    g_eng.last_touch_x = sx;
-                    g_eng.last_touch_y = sy;
+                    // Multi-touch UI routing: bind ui_slot to ANY fresh finger so right-thumb taps work while moving!
+                    if (sl.just_down && ui_slot < 0) {
+                        ui_slot = s;
+                    }
+                    if (s == ui_slot) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+                            if (g_eng.touch_queue.size() < 64) g_eng.touch_queue.push_back(TouchEvent{ sl.sx, sl.sy, sl.down });
+                            g_eng.touch_active = sl.down;
+                            g_eng.last_touch_x = sl.sx;
+                            g_eng.last_touch_y = sl.sy;
+                        }
+                        g_eng.touch_dirty.store(true, std::memory_order_release);
+                        if (!sl.down) ui_slot = -1;
+                    }
                 }
-                g_eng.touch_dirty.store(true, std::memory_order_release);
+                if (any_real_event) {
+                    process_active_skills(false);
+                }
             }
         }
     }
@@ -3250,7 +3554,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.8) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.9) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -3570,7 +3874,6 @@ static void ReaderThreadMain() {
     int      same_mob_retries = 0;
     auto     last_aim_cast_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
     int      total_aim_casts  = 0;
-    float    last_face_x = 1.0f, last_face_z = 0.0f;
 
     // Counter-Enemy-Skill 1000Hz Sniper Lock state
     uint64_t sniper_mob_ptr     = 0;
@@ -3653,8 +3956,8 @@ static void ReaderThreadMain() {
                                bot_rt.god_applied || bot_rt.applied_atk > 0;
         const bool want_work = cfg.esp_enabled || cfg.aim_enabled || cfg.radar_enabled || cfg.retri_enabled || want_bots ||
                                (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3 || cfg.active_page == 4)) ||
-                               g_eng.aim_fire_req.load(std::memory_order_relaxed) ||
-                               g_eng.aim_test_req.load(std::memory_order_relaxed) || dump_req;
+                               (g_eng.aim_fire_slot_req.load(std::memory_order_relaxed) >= 0) ||
+                               (g_eng.aim_test_slot_req.load(std::memory_order_relaxed) >= 0) || dump_req;
 
         if (!want_work) {
             if (!was_idle) {
@@ -3671,8 +3974,8 @@ static void ReaderThreadMain() {
                     g_eng.dump_debug_req.load(std::memory_order_relaxed) ||
                     g_eng.rescan_req.load(std::memory_order_relaxed) ||
                     g_eng.test_tap_req.load(std::memory_order_relaxed) ||
-                    g_eng.aim_fire_req.load(std::memory_order_relaxed) ||
-                    g_eng.aim_test_req.load(std::memory_order_relaxed) ||
+                    (g_eng.aim_fire_slot_req.load(std::memory_order_relaxed) >= 0) ||
+                    (g_eng.aim_test_slot_req.load(std::memory_order_relaxed) >= 0) ||
                     (g_eng.bot_add_gold_req.load(std::memory_order_relaxed) > 0) ||
                     g_eng.bot_reprobe_req.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -3813,21 +4116,6 @@ static void ReaderThreadMain() {
             if (need_aim_pred && cached_self_hero_id == 0) {
                 cli.Read<int32_t>(local_player + mlbb::ShowPlayer::kOriginHeroId, cached_self_hero_id);
             }
-            if (need_aim_pred) {
-                byte_mem::Vec3 fdir{};
-                if (cli.Read(local_player + mlbb::ShowEntity::kFaceDir, fdir) &&
-                    std::isfinite(fdir.x) && std::isfinite(fdir.z)) {
-                    const float fl = std::hypot(fdir.x, fdir.z);
-                    if (fl > 0.05f && fl < 10.0f) { last_face_x = fdir.x / fl; last_face_z = fdir.z / fl; }
-                } else {
-                    byte_mem::Vec3 mdir{};
-                    if (cli.Read(local_player + mlbb::ShowEntity::kMoveDir, mdir) &&
-                        std::isfinite(mdir.x) && std::isfinite(mdir.z)) {
-                        const float ml = std::hypot(mdir.x, mdir.z);
-                        if (ml > 0.05f && ml < 10.0f) { last_face_x = mdir.x / ml; last_face_z = mdir.z / ml; }
-                    }
-                }
-            }
             bool self_dead = true;
             cli.Read<bool>(local_player + mlbb::ShowEntity::kDeath, self_dead);
             if (cli.Read<byte_mem::Vec3>(local_player + mlbb::ShowEntity::kCachePosition, ws.self_pos) &&
@@ -3835,9 +4123,7 @@ static void ReaderThreadMain() {
                 ws.has_self = !self_dead;
             }
         }
-        ws.self_face_x = last_face_x;
-        ws.self_face_z = last_face_z;
-        ws.aim_cast_count = total_aim_casts;
+        ws.aim_cast_count = total_aim_casts + g_eng.live_skill_locks.load(std::memory_order_relaxed);
 
         // Resolve active Skill Prediction ballistics ONLY when Auto Aim is enabled
         SkillPredProfile aim_prof{};
@@ -4066,10 +4352,9 @@ static void ReaderThreadMain() {
         const HeroCooldowns self_cds = ((cfg.retri_enabled || (cfg.aim_enabled && cfg.aim_auto_cast)) && IsValidPtr(local_player) && live_frame_ms > 0U)
             ? ReadHeroCooldowns(cli, local_player, ws.self_spell_id, live_frame_ms) : HeroCooldowns{};
         const bool self_retri_ready = (!self_cds.valid || self_cds.spell_sec <= 0.05f);
-        const float sel_skill_cd = (cfg.aim_skill_slot == 0) ? self_cds.s1_sec
-                                 : (cfg.aim_skill_slot == 1) ? self_cds.s2_sec
-                                                             : self_cds.ult_sec;
-        ws.aim_skill_ready = (!self_cds.valid || sel_skill_cd <= 0.08f);
+        ws.aim_s1_ready = (!self_cds.valid || self_cds.s1_sec  <= 0.08f);
+        ws.aim_s2_ready = (!self_cds.valid || self_cds.s2_sec  <= 0.08f);
+        ws.aim_s3_ready = (!self_cds.valid || self_cds.ult_sec <= 0.08f);
 
         // 5. Read Enemy Heroes — ONLY when an enemy-using feature is actually ON!
         const bool need_enemies_esp = cfg.esp_enabled && (cfg.esp_enemy_callout || cfg.esp_snaplines ||
@@ -4172,107 +4457,109 @@ static void ReaderThreadMain() {
             }
         }
 
-        // 5b. Dedicated External Auto-Aim Target Lock (90..360 FOV) + PHYS-MT Directional Skill Drag-Cast
-        if (cfg.aim_enabled && ws.has_self) {
-            const float half_fov_deg = std::clamp(cfg.aim_fov_deg, 90.0f, 360.0f) * 0.5f;
-            const bool  full_360     = (cfg.aim_fov_deg >= 359.0f);
-            const float max_rng      = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
+        // 5b. Skill-Based Auto-Aim Engine (90..360 deg around SKILL Aim Dir + 120Hz Target Cache + All-Skill Cast)
+        if (cfg.aim_enabled && ws.has_self && ws.cam.valid) {
+            LiveAimTargetCache cache{};
+            cache.valid = true;
+            float self_sx0 = 0.0f, self_sy0 = 0.0f, self_w0 = 0.0f;
+            const bool self_proj_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, self_sx0, self_sy0, self_w0);
 
-            const EnemySnap* best_en = nullptr;
-            float best_score = FLT_MAX;
-            float best_ang   = 0.0f;
-
-            for (const auto& en : ws.enemies) {
-                if (en.dist_m > max_rng) continue;
-                const byte_mem::Vec3 aim_pt = en.has_pred ? en.pred_pos : en.world_pos;
-                const float dx = aim_pt.x - ws.self_pos.x;
-                const float dz = aim_pt.z - ws.self_pos.z;
-                const float dl = std::hypot(dx, dz);
-                if (dl < 0.25f) continue;
-
-                const float dotv = std::clamp((dx / dl) * ws.self_face_x + (dz / dl) * ws.self_face_z, -1.0f, 1.0f);
-                const float ang_deg = std::acos(dotv) * 57.2957795f;
-                if (!full_360 && ang_deg > half_fov_deg) continue;
-
-                float score = en.dist_m;
-                if (cfg.aim_priority == 0)      score = full_360 ? en.dist_m : (ang_deg + en.dist_m * 1.4f);
-                else if (cfg.aim_priority == 1) score = en.dist_m;
-                else                            score = static_cast<float>(en.hp) + en.dist_m * 35.0f;
-
-                if (score < best_score) {
-                    best_score = score;
-                    best_en = &en;
-                    best_ang = ang_deg;
-                }
-            }
-
-            if (best_en) {
-                ws.aim_has_target  = true;
-                ws.aim_target_ptr  = best_en->hero_ptr;
-                ws.aim_target_name = best_en->name;
-                ws.aim_target_pos  = best_en->world_pos;
-                ws.aim_pred_pos    = best_en->has_pred ? best_en->pred_pos : best_en->world_pos;
-                ws.aim_target_dist = best_en->dist_m;
-                ws.aim_target_lead = best_en->has_pred ? best_en->pred_lead_s : 0.0f;
-                ws.aim_target_ang  = best_ang;
-            }
-
-            const bool req_test = g_eng.aim_test_req.exchange(false, std::memory_order_acq_rel);
-            const bool req_fire = g_eng.aim_fire_req.exchange(false, std::memory_order_acq_rel);
-            const int64_t since_aim_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_aim_cast_tp).count();
-            const bool want_auto = cfg.aim_auto_cast && !cfg.menu_open && !cfg.aim_calib_drag &&
-                                   ws.aim_has_target && ws.aim_skill_ready && since_aim_ms >= 550;
-
-            if ((req_test || (req_fire && ws.aim_has_target && !cfg.aim_calib_drag) || want_auto) &&
-                (ws.aim_has_target || req_test)) {
-                float b_x = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_x_norm
-                          : (cfg.aim_skill_slot == 1) ? cfg.aim_s2_x_norm
-                                                      : cfg.aim_s3_x_norm;
-                float b_y = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_y_norm
-                          : (cfg.aim_skill_slot == 1) ? cfg.aim_s2_y_norm
-                                                      : cfg.aim_s3_y_norm;
-                float dir_sx = 1.0f, dir_sy = 0.0f;
-                bool dir_ok = false;
-
-                if (ws.aim_has_target && ws.cam.valid) {
-                    const float wdx = ws.aim_pred_pos.x - ws.self_pos.x;
-                    const float wdz = ws.aim_pred_pos.z - ws.self_pos.z;
+            if (self_proj_ok) {
+                for (const auto& en : ws.enemies) {
+                    if (cache.count >= 8) break;
+                    const byte_mem::Vec3 aim_pt = en.has_pred ? en.pred_pos : en.world_pos;
+                    const float wdx = aim_pt.x - ws.self_pos.x;
+                    const float wdz = aim_pt.z - ws.self_pos.z;
                     const float wdl = std::hypot(wdx, wdz);
-                    if (wdl > 0.1f) {
-                        // Project 2.5m step along exact world intercept ray -> immune to offscreen clipping!
-                        const byte_mem::Vec3 step_pt{ ws.self_pos.x + (wdx / wdl) * 2.5f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 2.5f };
-                        float sx0 = 0, sy0 = 0, w0 = 0, sx1 = 0, sy1 = 0, w1 = 0;
-                        if (ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, sx0, sy0, w0) &&
-                            ProjectMat4(ws.cam.vp, ws.cam.row_major, step_pt,    sw, sh, sx1, sy1, w1)) {
-                            const float sl = std::hypot(sx1 - sx0, sy1 - sy0);
-                            if (sl > 1.0f) {
-                                dir_sx = (sx1 - sx0) / sl;
-                                dir_sy = (sy1 - sy0) / sl;
-                                dir_ok = true;
-                            }
-                        }
+                    if (wdl < 0.25f) continue;
+
+                    const byte_mem::Vec3 step_pt{ ws.self_pos.x + (wdx / wdl) * 2.5f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 2.5f };
+                    float sx1 = 0.0f, sy1 = 0.0f, w1 = 0.0f;
+                    if (!ProjectMat4(ws.cam.vp, ws.cam.row_major, step_pt, sw, sh, sx1, sy1, w1)) continue;
+                    const float sl = std::hypot(sx1 - self_sx0, sy1 - self_sy0);
+                    if (sl < 1.0f) continue;
+
+                    auto& dst = cache.items[cache.count++];
+                    dst.hero_ptr  = en.hero_ptr;
+                    dst.hp        = en.hp;
+                    dst.dist_m    = en.dist_m;
+                    dst.dir_sx    = (sx1 - self_sx0) / sl;
+                    dst.dir_sy    = (sy1 - self_sy0) / sl;
+                    dst.lead_s    = en.has_pred ? en.pred_lead_s : 0.0f;
+                    dst.world_pos = en.world_pos;
+                    dst.pred_pos  = aim_pt;
+                    std::snprintf(dst.name, sizeof(dst.name), "%s", en.name.c_str());
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_eng.aim_live_mtx);
+                g_eng.aim_targets = cache;
+            }
+
+            // Pick active target using live skill aim direction (if dragging a skill) OR full 360 preview when idle!
+            const bool drag_has_dir = g_eng.skill_drag_has_dir.load(std::memory_order_relaxed);
+            const float u_sx = g_eng.skill_aim_dir_sx.load(std::memory_order_relaxed);
+            const float u_sy = g_eng.skill_aim_dir_sy.load(std::memory_order_relaxed);
+            LiveAimTargetEntry locked{};
+            float locked_ang = 0.0f;
+            if (PickAimTargetForSkillDir(cache, cfg, u_sx, u_sy, drag_has_dir, locked, locked_ang)) {
+                ws.aim_has_target  = true;
+                ws.aim_target_ptr  = locked.hero_ptr;
+                ws.aim_target_name = locked.name;
+                ws.aim_target_pos  = locked.world_pos;
+                ws.aim_pred_pos    = locked.pred_pos;
+                ws.aim_target_dist = locked.dist_m;
+                ws.aim_target_lead = locked.lead_s;
+                ws.aim_target_ang  = locked_ang;
+            }
+
+            // Handle Quick-Aim Button taps, Test Skill buttons, and optional Multi-Skill Auto-Cast
+            int req_test_slot = g_eng.aim_test_slot_req.exchange(-1, std::memory_order_acq_rel);
+            int req_fire_slot = g_eng.aim_fire_slot_req.exchange(-1, std::memory_order_acq_rel);
+            const int64_t since_aim_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_aim_cast_tp).count();
+
+            int auto_slot = -1;
+            if (cfg.aim_auto_cast && !cfg.menu_open && !cfg.aim_calib_drag &&
+                ws.aim_has_target && since_aim_ms >= 550 &&
+                g_eng.skill_drag_slot.load(std::memory_order_relaxed) < 0) {
+                if (cfg.aim_use_s1 && ws.aim_s1_ready)      auto_slot = 0;
+                else if (cfg.aim_use_s2 && ws.aim_s2_ready) auto_slot = 1;
+                else if (cfg.aim_use_s3 && ws.aim_s3_ready) auto_slot = 2;
+            }
+
+            const int cast_slot = (req_test_slot >= 0) ? req_test_slot
+                                : (req_fire_slot >= 0) ? req_fire_slot
+                                                       : auto_slot;
+            if (cast_slot >= 0 && (ws.aim_has_target || req_test_slot >= 0)) {
+                const float bx_tbl[4] = { cfg.aim_s1_x_norm, cfg.aim_s2_x_norm, cfg.aim_s3_x_norm, cfg.aim_sp_x_norm };
+                const float by_tbl[4] = { cfg.aim_s1_y_norm, cfg.aim_s2_y_norm, cfg.aim_s3_y_norm, cfg.aim_sp_y_norm };
+                const int cs = std::clamp(cast_slot, 0, 3);
+                float d_sx = ws.aim_has_target ? locked.dir_sx : 0.85f;
+                float d_sy = ws.aim_has_target ? locked.dir_sy : -0.52f;
+                last_aim_cast_tp = loop_start;
+                if (tapper.DragCastNormalized(bx_tbl[cs], by_tbl[cs], d_sx, d_sy, static_cast<float>(cfg.aim_drag_px), 8)) {
+                    total_aim_casts++;
+                    ws.aim_cast_count = total_aim_casts + g_eng.live_skill_locks.load(std::memory_order_relaxed);
+                    if (req_test_slot >= 0) {
+                        static const char* kSn[4] = { "S1", "S2", "ULT", "Spell" };
+                        SetToast(ws.aim_has_target ? (std::string(kSn[cs]) + " -> " + ws.aim_target_name)
+                                                   : (std::string("Test ") + kSn[cs] + " drag sent"));
                     }
+                } else if (req_test_slot >= 0) {
+                    SetToast(tapper.Status());
                 }
-                if (!dir_ok && req_test) {
-                    dir_sx = 0.85f; dir_sy = -0.52f; dir_ok = true;
-                }
-                if (dir_ok) {
-                    last_aim_cast_tp = loop_start;
-                    if (tapper.DragCastNormalized(b_x, b_y, dir_sx, dir_sy, static_cast<float>(cfg.aim_drag_px), 8)) {
-                        total_aim_casts++;
-                        ws.aim_cast_count = total_aim_casts;
-                        if (req_test) SetToast(ws.aim_has_target ? ("Aim Drag -> " + ws.aim_target_name) : "Test Aim Drag sent");
-                    } else if (req_test) {
-                        SetToast(tapper.Status());
-                    }
-                    ws.uinput_diag = tapper.Status();
-                }
-            } else if (req_fire && !ws.aim_has_target) {
-                SetToast("No enemy in FOV / range", 1100);
+                ws.uinput_diag = tapper.Status();
+            } else if (req_fire_slot >= 0 && !ws.aim_has_target) {
+                SetToast("No enemy in range", 1100);
             }
         } else {
-            g_eng.aim_fire_req.store(false, std::memory_order_relaxed);
-            if (g_eng.aim_test_req.exchange(false, std::memory_order_acq_rel)) {
+            {
+                std::lock_guard<std::mutex> lk(g_eng.aim_live_mtx);
+                g_eng.aim_targets.valid = false;
+                g_eng.aim_targets.count = 0;
+            }
+            g_eng.aim_fire_slot_req.store(-1, std::memory_order_relaxed);
+            if (g_eng.aim_test_slot_req.exchange(-1, std::memory_order_acq_rel) >= 0) {
                 SetToast("Enable Auto Aim first");
             }
         }
@@ -4994,6 +5281,25 @@ static void DrawDraggableButtonRing(const char* win_id, const char* btn_id, cons
     ImGui::PopStyleVar(2);
 }
 
+static bool ScreenDirToGroundAngle(const Mat4& vp, bool rm, const byte_mem::Vec3& self_pos,
+                                   float sw, float sh, float u_sx, float u_sy, float& out_rad) {
+    float sx0 = 0, sy0 = 0, w0 = 0, sxx = 0, syx = 0, wx = 0, sxz = 0, syz = 0, wz = 0;
+    const byte_mem::Vec3 px{ self_pos.x + 2.0f, self_pos.y, self_pos.z };
+    const byte_mem::Vec3 pz{ self_pos.x, self_pos.y, self_pos.z + 2.0f };
+    if (!ProjectMat4(vp, rm, self_pos, sw, sh, sx0, sy0, w0) ||
+        !ProjectMat4(vp, rm, px,       sw, sh, sxx, syx, wx) ||
+        !ProjectMat4(vp, rm, pz,       sw, sh, sxz, syz, wz)) return false;
+    const float a = (sxx - sx0) * 0.5f, b = (sxz - sx0) * 0.5f;
+    const float c = (syx - sy0) * 0.5f, d = (syz - sy0) * 0.5f;
+    const float det = a * d - b * c;
+    if (std::fabs(det) < 1e-4f) return false;
+    const float gdx = (d * u_sx - b * u_sy) / det;
+    const float gdz = (-c * u_sx + a * u_sy) / det;
+    if (!std::isfinite(gdx) || !std::isfinite(gdz) || std::hypot(gdx, gdz) < 1e-5f) return false;
+    out_rad = std::atan2(gdz, gdx);
+    return true;
+}
+
 static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& cfg, float sw, float sh, float S) {
     if (!cfg.aim_enabled || !ws.in_battle || !ws.has_self || !ws.cam.valid) return;
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
@@ -5002,20 +5308,39 @@ static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& c
     float self_sx = 0.0f, self_sy = 0.0f, self_w = 0.0f;
     const bool has_self_scr = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, self_sx, self_sy, self_w);
 
-    const ImU32 fov_col    = ws.aim_has_target ? IM_COL32(56, 238, 255, 225) : IM_COL32(148, 174, 255, 155);
-    const ImU32 fov_fill   = ws.aim_has_target ? IM_COL32(56, 238, 255, 22)  : IM_COL32(148, 174, 255, 16);
-    const ImU32 line_core  = IM_COL32(64, 246, 255, 250);
-    const ImU32 line_glow  = IM_COL32(56, 238, 255, 72);
+    const int  active_sk   = g_eng.skill_drag_slot.load(std::memory_order_relaxed);
+    const bool skill_redir = g_eng.skill_redirect_active.load(std::memory_order_relaxed);
+    const bool drag_dir_ok = g_eng.skill_drag_has_dir.load(std::memory_order_relaxed);
+    const float u_sx       = g_eng.skill_aim_dir_sx.load(std::memory_order_relaxed);
+    const float u_sy       = g_eng.skill_aim_dir_sy.load(std::memory_order_relaxed);
 
-    // 1. 3D Ground FOV Arc / 360 Circle (90..360 deg, projected directly on MLBB ground plane!)
+    const ImU32 fov_col   = skill_redir     ? IM_COL32(62, 255, 168, 240)
+                          : ws.aim_has_target ? IM_COL32(56, 238, 255, 225)
+                                              : IM_COL32(148, 174, 255, 145);
+    const ImU32 fov_fill  = skill_redir     ? IM_COL32(62, 255, 168, 26)
+                          : ws.aim_has_target ? IM_COL32(56, 238, 255, 20)
+                                              : IM_COL32(148, 174, 255, 14);
+    const ImU32 line_core = skill_redir ? IM_COL32(62, 255, 168, 255) : IM_COL32(64, 246, 255, 250);
+    const ImU32 line_glow = skill_redir ? IM_COL32(62, 255, 168, 78)  : IM_COL32(56, 238, 255, 72);
+
+    // 1. Skill-Centered 3D Ground FOV Arc / 360 Circle (NEVER tied to character body facing!)
     if (cfg.aim_show_fov && has_self_scr) {
         const float fov_deg = std::clamp(cfg.aim_fov_deg, 90.0f, 360.0f);
-        const bool  is_360  = (fov_deg >= 359.0f);
+        const bool  is_360  = (fov_deg >= 359.0f) || (active_sk < 0 && !drag_dir_ok && !ws.aim_has_target);
         const float vis_r   = std::clamp(cfg.aim_max_range, 5.0f, 18.0f);
-        const float base_ang = std::atan2(ws.self_face_z, ws.self_face_x);
-        const float half_rad = (fov_deg * 0.5f) * 0.0174532925f;
-        const int   segs     = is_360 ? 48 : std::max(14, static_cast<int>(fov_deg / 6.0f));
 
+        // Center cone on: (1) live skill aim drag direction if dragging a skill, else (2) locked enemy direction!
+        float base_ang = 0.0f;
+        if (!is_360) {
+            if (drag_dir_ok && ScreenDirToGroundAngle(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, u_sx, u_sy, base_ang)) {
+                // Exact ground-plane angle of user's skill drag
+            } else if (ws.aim_has_target) {
+                base_ang = std::atan2(ws.aim_pred_pos.z - ws.self_pos.z, ws.aim_pred_pos.x - ws.self_pos.x);
+            }
+        }
+
+        const float half_rad = (fov_deg * 0.5f) * 0.0174532925f;
+        const int   segs     = is_360 ? 48 : std::max(16, static_cast<int>(fov_deg / 6.0f));
         std::vector<ImVec2> pts;
         pts.reserve(static_cast<size_t>(segs) + 3U);
         if (!is_360) pts.push_back(ImVec2(self_sx, self_sy));
@@ -5039,16 +5364,19 @@ static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& c
             } else {
                 dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), fov_col, ImDrawFlags_Closed, 2.2f);
             }
-            // Small FOV degree badge on the arc center
             const ImVec2 mid = pts[pts.size() / 2];
-            if (mid.x > 20.0f && mid.x < sw - 20.0f && mid.y > 20.0f && mid.y < sh - 20.0f) {
-                char ftag[24];
-                std::snprintf(ftag, sizeof(ftag), "%.0f° · %.0fm", fov_deg, cfg.aim_max_range);
-                const float fpx = 11.5f * S;
+            if (mid.x > 24.0f && mid.x < sw - 24.0f && mid.y > 24.0f && mid.y < sh - 24.0f) {
+                static const char* kSkTag[4] = { "S1", "S2", "ULT", "SP" };
+                char ftag[36];
+                if (active_sk >= 0 && active_sk <= 3)
+                    std::snprintf(ftag, sizeof(ftag), "%s %.0f° %s", kSkTag[active_sk], fov_deg, skill_redir ? "LOCKED" : "AIM");
+                else
+                    std::snprintf(ftag, sizeof(ftag), "%.0f° · %.0fm", fov_deg, cfg.aim_max_range);
+                const float fpx = 12.0f * S;
                 const ImVec2 fsz = CalcFontSz(ftag, fpx, true);
-                dl->AddRectFilled(ImVec2(mid.x - fsz.x * 0.5f - 6.0f, mid.y - fsz.y * 0.5f - 3.0f),
-                                  ImVec2(mid.x + fsz.x * 0.5f + 6.0f, mid.y + fsz.y * 0.5f + 3.0f),
-                                  IM_COL32(10, 14, 24, 195), 5.0f);
+                dl->AddRectFilled(ImVec2(mid.x - fsz.x * 0.5f - 7.0f, mid.y - fsz.y * 0.5f - 3.0f),
+                                  ImVec2(mid.x + fsz.x * 0.5f + 7.0f, mid.y + fsz.y * 0.5f + 3.0f),
+                                  IM_COL32(10, 14, 24, 205), 6.0f);
                 DrawUiText(dl, ImVec2(mid.x - fsz.x * 0.5f, mid.y - fsz.y * 0.5f), fpx, fov_col, ftag, true);
             }
         }
@@ -5056,14 +5384,13 @@ static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& c
 
     if (!ws.aim_has_target) return;
 
-    // Project target live position + predicted intercept position
     float esx = 0.0f, esy = 0.0f, ew = 0.0f;
     float psx = 0.0f, psy = 0.0f, pw = 0.0f;
     const bool e_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.aim_target_pos, sw, sh, esx, esy, ew);
     const bool p_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.aim_pred_pos,   sw, sh, psx, psy, pw);
     const bool p_on = p_ok && psx >= 0.0f && psx <= sw && psy >= 0.0f && psy <= sh;
 
-    // 2. Crisp Aim Lock Line (works on-screen AND clips ray cleanly for long-range offscreen snipes!)
+    // 2. Crisp Aim Lock Line (on-screen & off-screen clipped ray)
     if (cfg.aim_show_line && has_self_scr) {
         const float lw = std::clamp(cfg.aim_line_width, 1.5f, 6.0f);
         ImVec2 end_pt(psx, psy);
@@ -5088,9 +5415,9 @@ static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& c
             }
         }
         if (have_end) {
-            dl->AddLine(ImVec2(self_sx, self_sy), end_pt, line_glow, lw + 4.5f);
+            dl->AddLine(ImVec2(self_sx, self_sy), end_pt, line_glow, lw + 5.0f);
             dl->AddLine(ImVec2(self_sx, self_sy), end_pt, line_core, lw);
-            dl->AddCircleFilled(ImVec2(self_sx, self_sy), 4.0f * S, line_core, 12);
+            dl->AddCircleFilled(ImVec2(self_sx, self_sy), 4.2f * S, line_core, 12);
         }
     }
 
@@ -5100,24 +5427,24 @@ static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& c
             dl->AddLine(ImVec2(esx, esy), ImVec2(psx, psy), IM_COL32(255, 214, 72, 195), 2.0f);
         }
         const float r = 15.0f * S;
-        dl->AddCircleFilled(ImVec2(psx, psy), r, IM_COL32(56, 238, 255, 36), 24);
-        dl->AddCircle(ImVec2(psx, psy), r, line_core, 24, 2.2f);
-        dl->AddCircleFilled(ImVec2(psx, psy), 3.2f * S, IM_COL32(255, 255, 255, 255), 12);
-        dl->AddLine(ImVec2(psx - r - 6.0f * S, psy), ImVec2(psx - r + 4.0f * S, psy), line_core, 1.8f);
-        dl->AddLine(ImVec2(psx + r - 4.0f * S, psy), ImVec2(psx + r + 6.0f * S, psy), line_core, 1.8f);
-        dl->AddLine(ImVec2(psx, psy - r - 6.0f * S), ImVec2(psx, psy - r + 4.0f * S), line_core, 1.8f);
-        dl->AddLine(ImVec2(psx, psy + r - 4.0f * S), ImVec2(psx, psy + r + 6.0f * S), line_core, 1.8f);
+        dl->AddCircleFilled(ImVec2(psx, psy), r, WithAlphaU32(line_core, 0.16f), 24);
+        dl->AddCircle(ImVec2(psx, psy), r, line_core, 24, 2.3f);
+        dl->AddCircleFilled(ImVec2(psx, psy), 3.4f * S, IM_COL32(255, 255, 255, 255), 12);
+        dl->AddLine(ImVec2(psx - r - 6.0f * S, psy), ImVec2(psx - r + 4.0f * S, psy), line_core, 1.9f);
+        dl->AddLine(ImVec2(psx + r - 4.0f * S, psy), ImVec2(psx + r + 6.0f * S, psy), line_core, 1.9f);
+        dl->AddLine(ImVec2(psx, psy - r - 6.0f * S), ImVec2(psx, psy - r + 4.0f * S), line_core, 1.9f);
+        dl->AddLine(ImVec2(psx, psy + r - 4.0f * S), ImVec2(psx, psy + r + 6.0f * S), line_core, 1.9f);
 
         char ltag[64];
         if (ws.aim_target_lead > 0.01f)
             std::snprintf(ltag, sizeof(ltag), "%s  %.0fm  +%.2fs", ws.aim_target_name.c_str(), ws.aim_target_dist, ws.aim_target_lead);
         else
             std::snprintf(ltag, sizeof(ltag), "%s  %.0fm  LOCK", ws.aim_target_name.c_str(), ws.aim_target_dist);
-        const float lpx = 12.0f * S;
+        const float lpx = 12.2f * S;
         const ImVec2 lsz = CalcFontSz(ltag, lpx, true);
         const float tx = std::clamp(psx - lsz.x * 0.5f, 8.0f, std::max(8.0f, sw - lsz.x - 8.0f));
         const float ty = std::min(sh - lsz.y - 8.0f, psy + r + 5.0f * S);
-        dl->AddRectFilled(ImVec2(tx - 6.0f, ty - 2.0f), ImVec2(tx + lsz.x + 6.0f, ty + lsz.y + 2.0f), IM_COL32(10, 14, 24, 210), 5.0f);
+        dl->AddRectFilled(ImVec2(tx - 6.0f, ty - 2.0f), ImVec2(tx + lsz.x + 6.0f, ty + lsz.y + 2.0f), IM_COL32(10, 14, 24, 215), 5.0f);
         DrawUiText(dl, ImVec2(tx, ty), lpx, line_core, ltag, true);
     }
 }
@@ -5129,49 +5456,80 @@ static void DrawRetriAndAimControls(const WorldSnapshot& ws, OverlayConfig& cfg,
                                 IM_COL32(62, 255, 148, 245), IM_COL32(16, 48, 30, 120), sw, sh, S);
     }
     if (cfg.aim_calib_drag) {
-        const char* stag = (cfg.aim_skill_slot == 0) ? "SKILL 1" : (cfg.aim_skill_slot == 1 ? "SKILL 2" : "ULT");
-        float& sx = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_x_norm : (cfg.aim_skill_slot == 1 ? cfg.aim_s2_x_norm : cfg.aim_s3_x_norm);
-        float& sy = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_y_norm : (cfg.aim_skill_slot == 1 ? cfg.aim_s2_y_norm : cfg.aim_s3_y_norm);
-        DrawDraggableButtonRing("##aim_skill_ring", "##aim_skill_drag_btn", stag, sx, sy,
-                                IM_COL32(56, 238, 255, 248), IM_COL32(12, 42, 54, 130), sw, sh, S);
-        DrawDraggableButtonRing("##aim_fire_ring", "##aim_fire_drag_btn", "FIRE BTN",
-                                cfg.aim_fire_x_norm, cfg.aim_fire_y_norm,
-                                IM_COL32(255, 196, 56, 248), IM_COL32(54, 36, 12, 130), sw, sh, S);
-    }
-    // Floating Combat AIM Fire Trigger Button (instant drag-cast on tap!)
-    if (cfg.aim_enabled && cfg.aim_fire_btn && !cfg.menu_open && !cfg.aim_calib_drag && ws.in_battle) {
-        const float rad  = 34.0f * S;
-        const float winD = rad * 2.0f + 16.0f * S;
-        const float cx   = std::clamp(cfg.aim_fire_x_norm * sw, rad + 8.0f, sw - rad - 8.0f);
-        const float cy   = std::clamp(cfg.aim_fire_y_norm * sh, rad + 8.0f, sh - rad - 8.0f);
-        const ImVec2 wp(cx - winD * 0.5f, cy - winD * 0.5f);
-
-        ImGui::SetNextWindowPos(wp, ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(winD, winD), ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        if (ImGui::Begin("##aim_combat_fire", nullptr,
-                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
-                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-            ImGui::SetCursorScreenPos(wp);
-            ImGui::InvisibleButton("##aim_combat_fire_btn", ImVec2(winD, winD));
-            if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
-                g_eng.aim_fire_req.store(true, std::memory_order_release);
-            }
-            ImDrawList* d = ImGui::GetWindowDrawList();
-            const ImVec2 c(cx, cy);
-            const ImU32 ring = ws.aim_has_target ? IM_COL32(56, 244, 255, 245) : IM_COL32(140, 152, 180, 175);
-            const ImU32 bg   = ws.aim_has_target ? IM_COL32(10, 38, 52, 215)  : IM_COL32(18, 22, 34, 175);
-            d->AddCircleFilled(c, rad, bg, 32);
-            d->AddCircle(c, rad, ring, 32, 2.4f);
-            const char* t1 = (cfg.aim_skill_slot == 0) ? "AIM S1" : (cfg.aim_skill_slot == 1 ? "AIM S2" : "AIM U");
-            const float fpx = 12.5f * S;
-            const ImVec2 ts = CalcFontSz(t1, fpx, true);
-            DrawUiText(d, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), fpx, ring, t1, true);
+        // Show ALL skill calibration rings simultaneously so S1, S2, ULT, and SPELL can be aligned in seconds!
+        DrawDraggableButtonRing("##aim_s1_ring", "##aim_s1_drag", "SKILL 1",
+                                cfg.aim_s1_x_norm, cfg.aim_s1_y_norm,
+                                IM_COL32(56, 238, 255, 248), IM_COL32(12, 42, 54, 125), sw, sh, S);
+        DrawDraggableButtonRing("##aim_s2_ring", "##aim_s2_drag", "SKILL 2",
+                                cfg.aim_s2_x_norm, cfg.aim_s2_y_norm,
+                                IM_COL32(168, 128, 255, 248), IM_COL32(34, 20, 58, 125), sw, sh, S);
+        DrawDraggableButtonRing("##aim_s3_ring", "##aim_s3_drag", "ULT",
+                                cfg.aim_s3_x_norm, cfg.aim_s3_y_norm,
+                                IM_COL32(255, 196, 56, 248), IM_COL32(54, 36, 12, 125), sw, sh, S);
+        if (cfg.aim_use_spell) {
+            DrawDraggableButtonRing("##aim_sp_ring", "##aim_sp_drag", "SPELL",
+                                    cfg.aim_sp_x_norm, cfg.aim_sp_y_norm,
+                                    IM_COL32(246, 98, 128, 248), IM_COL32(54, 16, 28, 125), sw, sh, S);
         }
-        ImGui::End();
-        ImGui::PopStyleVar(2);
+        if (cfg.aim_fire_btn) {
+            DrawDraggableButtonRing("##aim_fire_ring", "##aim_fire_drag", "QUICK BAR",
+                                    cfg.aim_fire_x_norm, cfg.aim_fire_y_norm,
+                                    IM_COL32(92, 246, 168, 248), IM_COL32(14, 48, 32, 125), sw, sh, S);
+        }
+    }
+
+    // Optional Floating Quick-Cast Bar (multi-skill S1 / S2 / U buttons, works with ANY finger slot!)
+    if (cfg.aim_enabled && cfg.aim_fire_btn && !cfg.menu_open && !cfg.aim_calib_drag && ws.in_battle) {
+        int active_slots[4]; int n_btns = 0;
+        if (cfg.aim_use_s1)    active_slots[n_btns++] = 0;
+        if (cfg.aim_use_s2)    active_slots[n_btns++] = 1;
+        if (cfg.aim_use_s3)    active_slots[n_btns++] = 2;
+        if (cfg.aim_use_spell) active_slots[n_btns++] = 3;
+        if (n_btns > 0) {
+            const float btnD = 54.0f * S, gap = 8.0f * S;
+            const float winW = n_btns * btnD + (n_btns - 1) * gap + 12.0f * S;
+            const float winH = btnD + 12.0f * S;
+            const float cx = std::clamp(cfg.aim_fire_x_norm * sw, winW * 0.5f + 6.0f, sw - winW * 0.5f - 6.0f);
+            const float cy = std::clamp(cfg.aim_fire_y_norm * sh, winH * 0.5f + 6.0f, sh - winH * 0.5f - 6.0f);
+            const ImVec2 wp(cx - winW * 0.5f, cy - winH * 0.5f);
+
+            ImGui::SetNextWindowPos(wp, ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(winW, winH), ImGuiCond_Always);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+            if (ImGui::Begin("##aim_quick_bar", nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                ImDrawList* d = ImGui::GetWindowDrawList();
+                static const char* kLbls[4] = { "S1", "S2", "ULT", "SP" };
+                const ImU32 kCols[4] = {
+                    IM_COL32(56, 238, 255, 245), IM_COL32(168, 128, 255, 245),
+                    IM_COL32(255, 196, 56, 245), IM_COL32(246, 98, 128, 245)
+                };
+                for (int bi = 0; bi < n_btns; ++bi) {
+                    const int sk = active_slots[bi];
+                    const float bx = wp.x + 6.0f * S + bi * (btnD + gap);
+                    const float by = wp.y + 6.0f * S;
+                    char bid[32];
+                    std::snprintf(bid, sizeof(bid), "##aim_qbtn_%d", sk);
+                    ImGui::SetCursorScreenPos(ImVec2(bx, by));
+                    ImGui::InvisibleButton(bid, ImVec2(btnD, btnD));
+                    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+                        g_eng.aim_fire_slot_req.store(sk, std::memory_order_release);
+                    }
+                    const ImVec2 c(bx + btnD * 0.5f, by + btnD * 0.5f);
+                    const ImU32 ring = ws.aim_has_target ? kCols[sk] : IM_COL32(140, 152, 180, 170);
+                    d->AddCircleFilled(c, btnD * 0.5f, IM_COL32(14, 18, 30, 215), 28);
+                    d->AddCircle(c, btnD * 0.5f, ring, 28, 2.2f);
+                    const float fpx = 13.0f * S;
+                    const ImVec2 ts = CalcFontSz(kLbls[sk], fpx, true);
+                    DrawUiText(d, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), fpx, ring, kLbls[sk], true);
+                }
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+        }
     }
 }
 
@@ -5547,7 +5905,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.8";
+        const char* brand = "STUDIO · MLBB 2.9";
         DrawUiText(d, ImVec2(s_pos.x + 18.0f * S, s_pos.y + 11.0f * S), 16.5f * S, WithAlphaU32(acc, op), brand, true);
         const ImU32 stCol = ws.in_battle ? IM_COL32(64, 232, 146, 255) : IM_COL32(252, 194, 52, 255);
         d->AddCircleFilled(ImVec2(s_pos.x + 23.0f * S, s_pos.y + 42.0f * S), 4.2f * S, WithAlphaU32(stCol, op), 12);
@@ -5611,10 +5969,11 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     cfg.retri_enabled = true; cfg.retri_uinput_tap = true; cfg.retri_show_banner = true;
                     SetToast("Jungler preset ON");
                 }
-                if (DrawActionButtonRow("##pre_aim", "Skillshot Sniper Preset", "Auto Aim (180° FOV + Line + FIRE Btn) + ESP", IM_COL32(56, 238, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
-                    cfg.esp_enabled = true; cfg.aim_enabled = true; cfg.aim_show_line = true;
-                    cfg.aim_show_fov = true; cfg.aim_show_reticle = true; cfg.aim_fire_btn = true;
-                    SetToast("Sniper preset ON");
+                if (DrawActionButtonRow("##pre_aim", "All-Skill Auto Aim Preset", "Live S1/S2/ULT Aim Lock (180° FOV + Line) + ESP", IM_COL32(56, 238, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
+                    cfg.esp_enabled = true; cfg.aim_enabled = true; cfg.aim_live_skills = true;
+                    cfg.aim_use_s1 = true; cfg.aim_use_s2 = true; cfg.aim_use_s3 = true;
+                    cfg.aim_show_line = true; cfg.aim_show_fov = true; cfg.aim_show_reticle = true;
+                    SetToast("All-Skill Aim ON");
                 }
                 if (DrawActionButtonRow("##pre_off", "Turn All Off", "Zero background kernel reads", IM_COL32(238, 62, 88, 255), lw, S, cfg, g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.aim_enabled = false; cfg.radar_enabled = false;
@@ -5632,15 +5991,20 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##v_360", "360 Hero Ring", "Nearby enemy compass ring", &cfg.esp_360_ring, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##v_cd",  "Enemy Cooldowns", "Live S1 / S2 / ULT / Spell CD", &cfg.esp_cooldowns, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
-                DrawSectionHeader("EXTERNAL AUTO AIM (SOLE TAB)", lw, S, cfg);
-                DrawToggleRow("##a_en",   "Enable Auto Aim", "Locks moving & stationary enemies", &cfg.aim_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_line", "Show Aim Lock Line", "Glowing ray from hero to target", &cfg.aim_show_line, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_fov",  "Show 3D FOV Cone", "Draws 90°..360° ground arc", &cfg.aim_show_fov, lw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("SKILL AUTO AIM (ALL BUTTONS)", lw, S, cfg);
+                DrawToggleRow("##a_en",   "Enable Auto Aim", "Skill-based 90°..360° lock", &cfg.aim_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_live", "Live Skill Aim Lock", "Locks YOUR real S1/S2/ULT drags!", &cfg.aim_live_skills, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_s1",   "Aim Skill 1 (S1)", "Lock on Skill 1 button", &cfg.aim_use_s1, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_s2",   "Aim Skill 2 (S2)", "Lock on Skill 2 button", &cfg.aim_use_s2, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_s3",   "Aim Ultimate (ULT)", "Lock on Ultimate button", &cfg.aim_use_s3, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_sp",   "Aim Battle Spell", "For Flameshot/Flicker (OFF=Retri)", &cfg.aim_use_spell, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_line", "Show Aim Lock Line", "Glowing ray to predicted enemy", &cfg.aim_show_line, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_fov",  "Show Skill FOV Cone", "90°..360° arc on skill aim", &cfg.aim_show_fov, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##a_ret",  "Show Target Reticle", "Predicted intercept crosshair", &cfg.aim_show_reticle, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_fbtn", "Floating AIM Button", "Tap on screen to drag-cast skill", &cfg.aim_fire_btn, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_auto", "Auto-Cast in FOV", "Auto drag-cast when skill ready", &cfg.aim_auto_cast, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_cal",  "Drag SKILL & FIRE", "Align cyan SKILL & amber FIRE rings", &cfg.aim_calib_drag, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_hero", "Auto Hero Ballistics", "Novaria/Franco/Selena/Xavier/etc.", &cfg.aim_auto_hero, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_cal",  "Drag All Skill Rings", "Align S1, S2, ULT & Spell rings", &cfg.aim_calib_drag, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_fbtn", "Floating S1/S2/U Bar", "Optional 1-tap quick-cast buttons", &cfg.aim_fire_btn, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_auto", "Auto-Cast in FOV", "Hands-free cast for enabled skills", &cfg.aim_auto_cast, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_hero", "Auto Hero Ballistics", "Gusion/Novaria/Franco/Selena/etc.", &cfg.aim_auto_hero, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 3) {
                 DrawSectionHeader("EXTERNAL AUTO RETRIBUTION", lw, S, cfg);
                 DrawToggleRow("##r_en",  "Enable Auto Retri", "100% auto damage + Lord hitbox fix", &cfg.retri_enabled, lw, S, cfg, g_eng.scroll_l);
@@ -5714,8 +6078,8 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 rd->AddRectFilled(p0, ImVec2(p0.x + rw, p0.y + gh), cardBg, 14.0f * S);
                 rd->AddRect(p0, ImVec2(p0.x + rw, p0.y + gh), WithAlphaU32(acc, 0.34f * op), 14.0f * S, 0, 1.1f);
                 DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S),  13.2f * S, ink, "1. Aim Tab -> Enable Auto Aim + set 90°..360° FOV", false);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 42.0f * S),  13.2f * S, ink, "2. Aim Tab -> Drag SKILL ring onto S1/S2/ULT button", false);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 72.0f * S),  13.2f * S, ink, "3. Tap floating AIM button in match to drag-cast!", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 42.0f * S),  13.2f * S, ink, "2. Aim Tab -> Drag S1/S2/ULT rings onto your buttons", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 72.0f * S),  13.2f * S, ink, "3. Aim ANY skill (S1/S2/ULT) -> auto-locks inside FOV!", false);
                 DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 102.0f * S), 13.2f * S, ink, "4. Retri Tab -> align green ring on Retribution", false);
                 DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 132.0f * S), 13.5f * S, WithAlphaU32(acc, op), "5. Settings -> Save Config (keeps all positions)", true);
                 ImGui::Dummy(ImVec2(rw, gh + 10.0f * S));
@@ -5730,35 +6094,43 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##v_jg",  "Jungle Callouts", "Real creeps/buffs + RETRI!", &cfg.esp_jungle_callout, rw, S, cfg, g_eng.scroll_r);
                 DrawToggleRow("##v_bo",  "Boss & Buffs Only", "Lord / Turtle / Orange / Purple", &cfg.esp_boss_only, rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
-                DrawSectionHeader("FOV (90°..360°), LINE & SKILL TUNING", rw, S, cfg);
-                DrawSliderFloatRow("##a_fovs", "FOV Angle (90° - 360°)", &cfg.aim_fov_deg, 90.0f, 360.0f, "%.0f deg", rw, S, cfg, g_eng.scroll_r);
+                DrawSectionHeader("AIM DEGREE (90°..360°) & LINE TUNING", rw, S, cfg);
+                DrawSliderFloatRow("##a_fovs", "Skill Aim Degree (90° - 360°)", &cfg.aim_fov_deg, 90.0f, 360.0f, "%.0f deg", rw, S, cfg, g_eng.scroll_r);
                 int fov_preset = (cfg.aim_fov_deg <= 105.0f) ? 0
                                : (cfg.aim_fov_deg <= 200.0f) ? 1
                                : (cfg.aim_fov_deg <= 300.0f) ? 2 : 3;
                 static const char* kFovChips[4] = { "90°", "180°", "270°", "360°" };
-                if (DrawChipSelectorRow("##a_fovp", "Quick FOV Presets", &fov_preset, kFovChips, 4, rw, S, cfg, g_eng.scroll_r)) {
+                if (DrawChipSelectorRow("##a_fovp", "Quick Degree Presets (360° = Any Dir)", &fov_preset, kFovChips, 4, rw, S, cfg, g_eng.scroll_r)) {
                     const float kAngles[4] = { 90.0f, 180.0f, 270.0f, 360.0f };
                     cfg.aim_fov_deg = kAngles[fov_preset];
                 }
                 DrawSliderFloatRow("##a_rngs", "Aim Line & Lock Range", &cfg.aim_max_range, 6.0f, 30.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
                 DrawSliderFloatRow("##a_lw",   "Aim Line Thickness", &cfg.aim_line_width, 1.5f, 6.0f, "%.1f px", rw, S, cfg, g_eng.scroll_r);
-                static const char* kSkillChips[3] = { "Skill 1", "Skill 2", "Ultimate" };
-                DrawChipSelectorRow("##a_slot", "Target Skill Button", &cfg.aim_skill_slot, kSkillChips, 3, rw, S, cfg, g_eng.scroll_r);
                 static const char* kPrioChips[3] = { "FOV Center", "Nearest", "Lowest HP" };
                 DrawChipSelectorRow("##a_prio", "Target Priority", &cfg.aim_priority, kPrioChips, 3, rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##a_dpx",   "Drag Radius (px)", &cfg.aim_drag_px, 60, 200, "%d px", rw, S, cfg, g_eng.scroll_r);
+                DrawSliderIntRow("##a_dpx",   "Skill Drag Radius (px)", &cfg.aim_drag_px, 60, 200, "%d px", rw, S, cfg, g_eng.scroll_r);
                 if (!cfg.aim_auto_hero) {
                     DrawSliderFloatRow("##a_ps", "Manual Proj Speed", &cfg.aim_proj_speed, 6.0f, 35.0f, "%.1f m/s", rw, S, cfg, g_eng.scroll_r);
                     DrawSliderIntRow("##a_wu",   "Manual Windup (ms)", &cfg.aim_windup_ms, 0, 850, "%d ms", rw, S, cfg, g_eng.scroll_r);
                 }
-                if (DrawActionButtonRow("##a_test", "Test Aim Drag Now", "Drags calibrated skill toward locked target", IM_COL32(56, 238, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
-                    g_eng.aim_test_req.store(true, std::memory_order_release);
+                int test_sel = -1;
+                static const char* kTestChips[4] = { "Test S1", "Test S2", "Test ULT", "Test SP" };
+                if (DrawChipSelectorRow("##a_tbtn", "Test Drag-Cast Any Skill Button", &test_sel, kTestChips, 4, rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.aim_test_slot_req.store(test_sel, std::memory_order_release);
+                }
+                if (DrawActionButtonRow("##a_rst", "Reset Skill Positions", "Restores exact S1 / S2 / ULT / Spell centers", IM_COL32(72, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                    cfg.aim_s1_x_norm = 0.713f; cfg.aim_s1_y_norm = 0.876f;
+                    cfg.aim_s2_x_norm = 0.760f; cfg.aim_s2_y_norm = 0.694f;
+                    cfg.aim_s3_x_norm = 0.841f; cfg.aim_s3_y_norm = 0.588f;
+                    cfg.aim_sp_x_norm = 0.634f; cfg.aim_sp_y_norm = 0.893f;
+                    SetToast("Skill button positions reset");
                 }
                 char at[128];
-                std::snprintf(at, sizeof(at), "Profile: %s | Lock: %s (%.1fm) | Casts: %d",
+                std::snprintf(at, sizeof(at), "Profile:%s | Lock:%s (%.1fm) | Live:%s",
                               ws.aim_profile_txt.c_str(),
                               ws.aim_has_target ? ws.aim_target_name.c_str() : "NONE",
-                              ws.aim_target_dist, ws.aim_cast_count);
+                              ws.aim_target_dist,
+                              g_eng.touch_can_redirect.load(std::memory_order_relaxed) ? "READY" : "RO");
                 DrawUiText(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), 12.6f * S, muted, at, false);
                 ImGui::Dummy(ImVec2(rw, 24.0f * S));
             } else if (cfg.active_page == 3) {
@@ -6047,6 +6419,10 @@ static void RenderThreadMain() {
                                 const float dx = live_en[i].x - ws.enemies[i].world_pos.x;
                                 const float dz = live_en[i].z - ws.enemies[i].world_pos.z;
                                 ws.enemies[i].world_pos = live_en[i];
+                                if (ws.enemies[i].has_pred) {
+                                    ws.enemies[i].pred_pos.x += dx;
+                                    ws.enemies[i].pred_pos.z += dz;
+                                }
                                 if (ws.aim_has_target && ws.enemies[i].hero_ptr == ws.aim_target_ptr) {
                                     ws.aim_target_pos = live_en[i];
                                     ws.aim_pred_pos.x += dx;
@@ -6065,6 +6441,39 @@ static void RenderThreadMain() {
                             }
                         }
                         if (pos_ok > 0) g_eng.rt_batch_pos_ok.fetch_add(1U, std::memory_order_relaxed);
+                        // Refresh 120Hz LiveAimTargetCache for TouchThreadMain live skill-button lock!
+                        if (cfg.aim_enabled && ws.has_self && cam_ok) {
+                            float s0x = 0.0f, s0y = 0.0f, s0w = 0.0f;
+                            const float fsw = static_cast<float>(w), fsh = static_cast<float>(h);
+                            if (ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, fsw, fsh, s0x, s0y, s0w)) {
+                                LiveAimTargetCache rt_cache{};
+                                rt_cache.valid = true;
+                                for (const auto& en : ws.enemies) {
+                                    if (rt_cache.count >= 8) break;
+                                    const byte_mem::Vec3 ap = en.has_pred ? en.pred_pos : en.world_pos;
+                                    const float wdx = ap.x - ws.self_pos.x, wdz = ap.z - ws.self_pos.z;
+                                    const float wdl = std::hypot(wdx, wdz);
+                                    if (wdl < 0.25f) continue;
+                                    const byte_mem::Vec3 sp{ ws.self_pos.x + (wdx / wdl) * 2.5f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 2.5f };
+                                    float s1x = 0.0f, s1y = 0.0f, s1w = 0.0f;
+                                    if (!ProjectMat4(ws.cam.vp, ws.cam.row_major, sp, fsw, fsh, s1x, s1y, s1w)) continue;
+                                    const float sl = std::hypot(s1x - s0x, s1y - s0y);
+                                    if (sl < 1.0f) continue;
+                                    auto& dst = rt_cache.items[rt_cache.count++];
+                                    dst.hero_ptr  = en.hero_ptr;
+                                    dst.hp        = en.hp;
+                                    dst.dist_m    = DistXZ(ws.self_pos, en.world_pos);
+                                    dst.dir_sx    = (s1x - s0x) / sl;
+                                    dst.dir_sy    = (s1y - s0y) / sl;
+                                    dst.lead_s    = en.has_pred ? en.pred_lead_s : 0.0f;
+                                    dst.world_pos = en.world_pos;
+                                    dst.pred_pos  = ap;
+                                    std::snprintf(dst.name, sizeof(dst.name), "%s", en.name.c_str());
+                                }
+                                std::lock_guard<std::mutex> lk(g_eng.aim_live_mtx);
+                                g_eng.aim_targets = rt_cache;
+                            }
+                        }
                     } else {
                         g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed);
                     }
