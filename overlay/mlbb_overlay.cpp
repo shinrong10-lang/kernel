@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.6 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.7 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -136,8 +136,6 @@ struct OverlayConfig {
     float retri_btn_x_norm   = 0.634f; // Normalized screen X [0..1] of MLBB Retri skill button
     float retri_btn_y_norm   = 0.896f; // Normalized screen Y [0..1] of MLBB Retri skill button
     float retri_max_range    = 6.8f;  // Base cast range (+1.6m auto hitbox allowance on Lord, +0.8m on Turtle)
-    int   retri_dmg_adjust   = 0;
-    int   retri_manual_dmg   = 0;
     // Counter-Enemy-Skill Retri (1000Hz Sniper Lock + Enemy Cast Reaction + Contest HUD)
     bool  retri_sniper_mode  = true;  // 1000Hz (1ms) dedicated HP lock when Lord/Turtle enters contest range
     bool  retri_contest_hud  = true;  // Live enemy stealer RT/S2/ULT + Skill+Retri danger threshold HUD
@@ -174,8 +172,7 @@ struct OverlayConfig {
                retri_enemy_radius == o.retri_enemy_radius && retri_humanize == o.retri_humanize &&
                retri_show_banner == o.retri_show_banner && retri_calib_drag == o.retri_calib_drag &&
                retri_btn_x_norm == o.retri_btn_x_norm && retri_btn_y_norm == o.retri_btn_y_norm &&
-               retri_max_range == o.retri_max_range && retri_dmg_adjust == o.retri_dmg_adjust &&
-               retri_manual_dmg == o.retri_manual_dmg && retri_sniper_mode == o.retri_sniper_mode &&
+               retri_max_range == o.retri_max_range && retri_sniper_mode == o.retri_sniper_mode &&
                retri_contest_hud == o.retri_contest_hud && retri_contest_lead == o.retri_contest_lead &&
                retri_ping_ms == o.retri_ping_ms &&
                bot_one_hit == o.bot_one_hit && bot_atk_boost == o.bot_atk_boost &&
@@ -262,6 +259,7 @@ struct WorldSnapshot {
     // Live Auto-Retri telemetry
     int      computed_retri_dmg = 0;
     int      hunt_cache_dmg     = 0;
+    int      time_formula_dmg   = 0;
     int      wild_mobs_visible  = 0;
     int      total_mobs_list    = 0;
     int      nearest_mob_hp     = 0;
@@ -360,6 +358,8 @@ struct EngineState {
     std::mutex snap_mtx;
     WorldSnapshot snap;
 
+    std::atomic<uint32_t> user_slot_mask{0}; // Bitmask of active user fingers on slots 0..8
+    std::atomic<int>      last_user_slot{0}; // Last physical MT slot touched by user (0..8)
     std::mutex touch_mtx;
     std::vector<TouchEvent> touch_queue;
     std::string touch_dev_name = "scanning...";
@@ -507,8 +507,6 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "retri_btn_x_norm=%.4f\n", c.retri_btn_x_norm);
     std::fprintf(f, "retri_btn_y_norm=%.4f\n", c.retri_btn_y_norm);
     std::fprintf(f, "retri_max_range=%.2f\n", c.retri_max_range);
-    std::fprintf(f, "retri_dmg_adjust=%d\n", c.retri_dmg_adjust);
-    std::fprintf(f, "retri_manual_dmg=%d\n", c.retri_manual_dmg);
     std::fprintf(f, "retri_skip_wanderer=%d\n", c.retri_skip_wanderer ? 1 : 0);
     std::fprintf(f, "retri_sniper_mode=%d\n", c.retri_sniper_mode ? 1 : 0);
     std::fprintf(f, "retri_contest_hud=%d\n", c.retri_contest_hud ? 1 : 0);
@@ -581,8 +579,6 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "retri_btn_x_norm") c.retri_btn_x_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "retri_btn_y_norm") c.retri_btn_y_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "retri_max_range") c.retri_max_range = std::clamp(fv, 3.5f, 10.5f);
-        else if (k == "retri_dmg_adjust") c.retri_dmg_adjust = std::clamp(iv, -300, 300);
-        else if (k == "retri_manual_dmg") c.retri_manual_dmg = std::clamp(iv, 0, 5000);
         else if (k == "retri_skip_wanderer") c.retri_skip_wanderer = (iv != 0);
         else if (k == "retri_sniper_mode") c.retri_sniper_mode = (iv != 0);
         else if (k == "retri_contest_hud") c.retri_contest_hud = (iv != 0);
@@ -692,15 +688,19 @@ public:
 
     bool is_phys_ = false;
     static int OpenPhysTouchWrite(int& mn_x, int& mx_x, int& mn_y, int& mx_y) {
-        DIR* dir = opendir("/dev/input");
+        const std::string in_dir = DC_STR("/dev/input");
+        DIR* dir = opendir(in_dir.c_str());
         if (!dir) return -1;
-        int best = -1;
+        int best = -1, best_area = 0;
         struct dirent* ent = nullptr;
         while ((ent = readdir(dir)) != nullptr) {
             if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
-            std::string path = std::string("/dev/input/") + ent->d_name;
+            std::string path = in_dir + "/" + ent->d_name;
             int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK);
             if (fd < 0) continue;
+            char nm[128] = {};
+            ioctl(fd, EVIOCGNAME(sizeof(nm) - 1), nm);
+            if (std::strstr(nm, "virtual_touch_input") != nullptr) { ::close(fd); continue; }
             unsigned long ab[(ABS_MAX + 63) / 64] = {};
             if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(ab)), ab) >= 0) {
                 auto has = [&](int c) { return (ab[c / 64] & (1UL << (c % 64))) != 0UL; };
@@ -709,8 +709,13 @@ public:
                     if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 &&
                         ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 &&
                         ax.maximum > ax.minimum + 100 && ay.maximum > ay.minimum + 100) {
-                        mn_x = ax.minimum; mx_x = ax.maximum; mn_y = ay.minimum; mx_y = ay.maximum;
-                        best = fd; break;
+                        const int area = (ax.maximum - ax.minimum) + (ay.maximum - ay.minimum);
+                        if (area > best_area) {
+                            if (best >= 0) ::close(best);
+                            best = fd; best_area = area;
+                            mn_x = ax.minimum; mx_x = ax.maximum; mn_y = ay.minimum; mx_y = ay.maximum;
+                            continue;
+                        }
                     }
                 }
             }
@@ -754,47 +759,51 @@ public:
         if (track_id_ > 60000) track_id_ = 100;
 
         const int slot = is_phys_ ? std::clamp(mt_slot, 7, 9) : 0;
-        bool udown = false;
-        if (is_phys_) { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); udown = g_eng.touch_active; }
-        Emit(EV_ABS, ABS_MT_SLOT, slot);
-        Emit(EV_ABS, ABS_MT_TRACKING_ID, tid);
-        Emit(EV_ABS, ABS_MT_POSITION_X, rx);
-        Emit(EV_ABS, ABS_MT_POSITION_Y, ry);
-        Emit(EV_ABS, ABS_MT_TOUCH_MAJOR, 18);
-        Emit(EV_ABS, ABS_MT_PRESSURE, 110);
-        if (!udown) {
-            Emit(EV_ABS, ABS_X, rx);
-            Emit(EV_ABS, ABS_Y, ry);
-            Emit(EV_KEY, BTN_TOUCH, 1);
-        }
-        Emit(EV_SYN, SYN_REPORT, 0);
+        const bool udown = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
 
+        // Atomic single-write DOWN packet (eliminates interleaving with hardware touchscreen IRQ!)
+        struct input_event evs[12]{};
+        int n = 0;
+        auto push_ev = [&](uint16_t t, uint16_t c, int32_t v) {
+            evs[n].type = t; evs[n].code = c; evs[n].value = v; ++n;
+        };
+        push_ev(EV_ABS, ABS_MT_SLOT, slot);
+        push_ev(EV_ABS, ABS_MT_TRACKING_ID, tid);
+        push_ev(EV_ABS, ABS_MT_POSITION_X, rx);
+        push_ev(EV_ABS, ABS_MT_POSITION_Y, ry);
+        push_ev(EV_ABS, ABS_MT_TOUCH_MAJOR, 20);
+        push_ev(EV_ABS, ABS_MT_PRESSURE, 110);
+        if (!udown) {
+            push_ev(EV_ABS, ABS_X, rx);
+            push_ev(EV_ABS, ABS_Y, ry);
+            push_ev(EV_KEY, BTN_TOUCH, 1);
+        }
+        push_ev(EV_SYN, SYN_REPORT, 0);
+        if (::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event)) <= 0) return false;
+
+        // 15-19ms frame-safe hold so Unity/NGUI ALWAYS registers DOWN + UP across a 60Hz/90Hz/120Hz tick!
         const useconds_t hold_us = fast_mode
-            ? static_cast<useconds_t>(3500 + (std::rand() % 1500))   // ~3.5-5.0ms ultra-fast ACTION_UP trigger!
-            : static_cast<useconds_t>(18000 + (std::rand() % 14000));
+            ? static_cast<useconds_t>(15000 + (std::rand() % 4000))
+            : static_cast<useconds_t>(22000 + (std::rand() % 14000));
         ::usleep(hold_us);
 
-        bool sdown = false;
-        if (is_phys_) { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); sdown = g_eng.touch_active; }
-        Emit(EV_ABS, ABS_MT_SLOT, slot);
-        Emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
-        if (!sdown) Emit(EV_KEY, BTN_TOUCH, 0);
-        if (is_phys_) Emit(EV_ABS, ABS_MT_SLOT, 0);
-        Emit(EV_SYN, SYN_REPORT, 0);
-        return true;
+        // Atomic single-write UP packet (preserves active user fingers on slots 0..8!)
+        const bool sdown = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const int restore_slot = std::clamp(g_eng.last_user_slot.load(std::memory_order_relaxed), 0, 8);
+        n = 0;
+        std::memset(evs, 0, sizeof(evs));
+        push_ev(EV_ABS, ABS_MT_SLOT, slot);
+        push_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        if (!sdown) push_ev(EV_KEY, BTN_TOUCH, 0);
+        if (is_phys_) push_ev(EV_ABS, ABS_MT_SLOT, restore_slot);
+        push_ev(EV_SYN, SYN_REPORT, 0);
+        const ssize_t wr = ::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event));
+        return wr > 0;
     }
 
     const std::string& Status() const { return status_; }
 
 private:
-    void Emit(uint16_t type, uint16_t code, int32_t value) {
-        struct input_event ev{};
-        ev.type = type;
-        ev.code = code;
-        ev.value = value;
-        const ssize_t r = ::write(fd_, &ev, sizeof(ev));
-        (void)r;
-    }
 
     int fd_ = -1;
     bool failed_once_ = false;
@@ -867,6 +876,7 @@ static void TouchThreadMain() {
     g_eng.panel.ready.store(true, std::memory_order_release);
 
     int cur_slot = 0, raw_x = 0, raw_y = 0;
+    uint32_t slot_mask = 0;
     bool slot0_down = false, dirty = false;
     while (g_eng.running.load(std::memory_order_relaxed)) {
         struct pollfd pfd{ fd, POLLIN, 0 };
@@ -878,14 +888,26 @@ static void TouchThreadMain() {
         for (size_t i = 0; i < cnt; ++i) {
             const auto& e = evs[i];
             if (e.type == EV_ABS) {
-                if (e.code == ABS_MT_SLOT) cur_slot = e.value;
-                else if (cur_slot == 0) {
-                    if (e.code == ABS_MT_TRACKING_ID) { slot0_down = (e.value >= 0); dirty = true; }
-                    else if (e.code == ABS_MT_POSITION_X) { raw_x = e.value; dirty = true; }
-                    else if (e.code == ABS_MT_POSITION_Y) { raw_y = e.value; dirty = true; }
+                if (e.code == ABS_MT_SLOT) {
+                    cur_slot = e.value;
+                    if (cur_slot >= 0 && cur_slot <= 8) g_eng.last_user_slot.store(cur_slot, std::memory_order_relaxed);
+                } else if (cur_slot >= 0 && cur_slot <= 8) {
+                    if (e.code == ABS_MT_TRACKING_ID) {
+                        if (e.value >= 0) slot_mask |= (1U << cur_slot);
+                        else              slot_mask &= ~(1U << cur_slot);
+                        g_eng.user_slot_mask.store(slot_mask, std::memory_order_release);
+                        if (cur_slot == 0) { slot0_down = (e.value >= 0); dirty = true; }
+                    } else if (cur_slot == 0 && e.code == ABS_MT_POSITION_X) { raw_x = e.value; dirty = true; }
+                    else if (cur_slot == 0 && e.code == ABS_MT_POSITION_Y) { raw_y = e.value; dirty = true; }
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
-                slot0_down = (e.value != 0); dirty = true;
+                if (e.value == 0) {
+                    slot_mask = 0;
+                    g_eng.user_slot_mask.store(0U, std::memory_order_release);
+                    slot0_down = false; dirty = true;
+                } else if (cur_slot == 0) {
+                    slot0_down = true; dirty = true;
+                }
             } else if (e.type == EV_SYN && e.code == SYN_REPORT && dirty) {
                 dirty = false;
                 const float nx = std::clamp(static_cast<float>(raw_x - min_x) / static_cast<float>(std::max(1, max_x - min_x)), 0.0f, 1.0f);
@@ -3044,7 +3066,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.6) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.7) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -3062,12 +3084,12 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                  static_cast<unsigned long long>(tc.cls_sysdata),
                  static_cast<unsigned long long>(tc.static_off),
                  tc.static_verified ? 1 : 0, tc.ptrs_checked);
-    std::fprintf(f, "Instances: BM=0x%llx LBM=0x%llx SBC=0x%llx | InBattle=%d LocalCamp=%d Lv=%d Spell=%d RetriDmg=%d (HuntCache=%d)\n",
+    std::fprintf(f, "Instances: BM=0x%llx LBM=0x%llx SBC=0x%llx | InBattle=%d LocalCamp=%d Lv=%d Spell=%d RetriDmg=%d (HuntCache=%d TimeDmg=%d)\n",
                  static_cast<unsigned long long>(ws.bm_inst),
                  static_cast<unsigned long long>(ws.lbm_inst),
                  static_cast<unsigned long long>(ws.sbc_inst),
                  ws.in_battle ? 1 : 0, ws.local_camp, ws.self_level, ws.self_spell_id,
-                 ws.computed_retri_dmg, ws.hunt_cache_dmg);
+                 ws.computed_retri_dmg, ws.hunt_cache_dmg, ws.time_formula_dmg);
     std::fprintf(f, "SelfPos=(%.2f,%.2f,%.2f) Radar=(%.3f,%.3f) | Cam: valid=%d native=0x%llx mat_off=+0x%llX rm=%d (%s) | Uinput=%s\n",
                  ws.self_pos.x, ws.self_pos.y, ws.self_pos.z,
                  ws.self_radar_u, ws.self_radar_v,
@@ -3360,6 +3382,8 @@ static void ReaderThreadMain() {
     int      pending_delay_ms = 0;
     auto     pending_since_tp = std::chrono::steady_clock::now();
     int      total_tap_count  = 0;
+    uint64_t last_tap_mob_ptr = 0;
+    int      same_mob_retries = 0;
 
     // Counter-Enemy-Skill 1000Hz Sniper Lock state
     uint64_t sniper_mob_ptr     = 0;
@@ -3615,38 +3639,34 @@ static void ReaderThreadMain() {
             g_vel_tracks.clear();
         }
 
-        // 2. Exact Retribution Damage — ONLY runs when Retri enabled, Home/Retri tab open, or Diag!
+        // 2. 100% Automatic Exact Retribution Damage (LogicPlayer::kHuntDamageCache -> live match-time formula)
         if (need_retri_info) {
             int retri_dmg = 0;
-            if (cfg.retri_manual_dmg > 0) {
-                retri_dmg = cfg.retri_manual_dmg;
-            } else {
-                if (IsValidPtr(lbm)) {
-                    uint64_t self_logic = 0;
-                    if (cli.Read<uint64_t>(lbm + mlbb::LogicBattleManager::kRealSelfPlayer, self_logic) && IsValidPtr(self_logic)) {
-                        uint32_t hcache = 0;
-                        if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(self_logic) + mlbb::LogicPlayer::kHuntDamageCache, hcache) &&
-                            hcache >= 400U && hcache <= 10000U) {
-                            ws.hunt_cache_dmg = static_cast<int>(hcache);
-                            retri_dmg = ws.hunt_cache_dmg + cfg.retri_dmg_adjust;
-                        }
-                    }
-                    if (retri_dmg == 0) {
-                        uint32_t frame_ms = 0;
-                        if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(lbm) + 0x13CULL, frame_ms) && frame_ms <= 7200000U) {
-                            const uint32_t safe_ms = (frame_ms > 500U) ? (frame_ms - 500U) : 0U;
-                            const uint32_t mins = std::min<uint32_t>(safe_ms / 60000U, 15U);
-                            ws.hunt_cache_dmg = static_cast<int>(1000U + mins * 200U);
-                            retri_dmg = ws.hunt_cache_dmg + cfg.retri_dmg_adjust;
-                        }
+            if (IsValidPtr(lbm)) {
+                uint32_t frame_ms = 0;
+                if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(lbm) + 0x13CULL, frame_ms) && frame_ms <= 7200000U) {
+                    const uint32_t mins = std::min<uint32_t>(frame_ms / 60000U, 15U);
+                    ws.time_formula_dmg = static_cast<int>(1000U + mins * 200U);
+                }
+                uint64_t self_logic = 0;
+                if (cli.Read<uint64_t>(lbm + mlbb::LogicBattleManager::kRealSelfPlayer, self_logic) && IsValidPtr(self_logic)) {
+                    uint32_t hcache = 0;
+                    if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(self_logic) + mlbb::LogicPlayer::kHuntDamageCache, hcache) &&
+                        hcache >= 400U && hcache <= 10000U) {
+                        ws.hunt_cache_dmg = static_cast<int>(hcache);
+                        retri_dmg = ws.hunt_cache_dmg;
                     }
                 }
-                if (retri_dmg <= 0) {
-                    const int lv = std::clamp(ws.self_level, 1, 15);
-                    retri_dmg = 1000 + 140 * (lv - 1) + cfg.retri_dmg_adjust;
+                // Live cross-check: if match minute just ticked over and kHuntDamageCache lags by 200, take the higher verified value;
+                // if kHuntDamageCache hasn't populated yet (0), use exact match-time formula!
+                if (retri_dmg == 0 && ws.time_formula_dmg >= 1000) {
+                    retri_dmg = ws.time_formula_dmg;
+                } else if (ws.time_formula_dmg > retri_dmg && (ws.time_formula_dmg - retri_dmg) <= 200) {
+                    retri_dmg = ws.time_formula_dmg;
                 }
             }
-            ws.computed_retri_dmg = std::max(0, retri_dmg);
+            if (retri_dmg <= 0) retri_dmg = 1000;
+            ws.computed_retri_dmg = retri_dmg;
         }
 
         // 2b. Bot-Match-Only External Tools (Strictly locked OFF in PvP; skipped when all bot toggles OFF!)
@@ -4181,7 +4201,8 @@ static void ReaderThreadMain() {
                     !cfg.retri_calib_drag && !cfg.menu_open && best_retri_mob == 0ULL &&
                     sniper_mob_ptr != 0ULL && self_retri_ready && ws.has_self && ws.computed_retri_dmg > 0) {
                     const int64_t since_tap0 = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_retri_tap_tp).count();
-                    if (since_tap0 >= 650) {
+                    const int64_t min_cd0 = (sniper_mob_ptr == last_tap_mob_ptr && same_mob_retries < 3) ? 110 : 380;
+                    if (since_tap0 >= min_cd0) {
                         const float eff_rng = cfg.retri_max_range + ((sniper_mob_wt == 4) ? 1.6f : (sniper_mob_wt == 3 ? 0.8f : 0.0f));
                         const int32_t s_thresh = ws.computed_retri_dmg + best_sniper_lead;
                         // Poll up to 14ms at 1ms cadence using a SINGLE 5-item atomic kernel BatchRead (~0.02ms each!)
@@ -4217,9 +4238,11 @@ static void ReaderThreadMain() {
 
                     const auto now_fire = std::chrono::steady_clock::now();
                     const int64_t since_tap = std::chrono::duration_cast<std::chrono::milliseconds>(now_fire - last_retri_tap_tp).count();
-                    if (cfg.retri_uinput_tap && !cfg.retri_calib_drag && !cfg.menu_open && since_tap >= 650) {
+                    // Fast 110ms self-healing retry if tap was dropped/interrupted and Retri is STILL ready on the same mob!
+                    const int64_t min_cd = (best_retri_mob == last_tap_mob_ptr && same_mob_retries < 3) ? 110 : 380;
+                    if (cfg.retri_uinput_tap && !cfg.retri_calib_drag && !cfg.menu_open && since_tap >= min_cd) {
                         bool fire_now = true;
-                        if (cfg.retri_humanize) {
+                        if (cfg.retri_humanize && best_retri_mob != last_tap_mob_ptr) {
                             if (pending_mob_ptr != best_retri_mob) {
                                 pending_mob_ptr = best_retri_mob;
                                 pending_delay_ms = 20 + (std::rand() % 36);
@@ -4232,6 +4255,8 @@ static void ReaderThreadMain() {
                         if (fire_now) {
                             pending_mob_ptr = 0;
                             last_retri_tap_tp = now_fire;
+                            if (best_retri_mob == last_tap_mob_ptr) same_mob_retries++;
+                            else { last_tap_mob_ptr = best_retri_mob; same_mob_retries = 1; }
                             if (tapper.TapScreenNormalized(cfg.retri_btn_x_norm, cfg.retri_btn_y_norm, !cfg.retri_humanize, 9)) {
                                 total_tap_count++;
                                 ws.retri_tap_count = total_tap_count;
@@ -4241,6 +4266,7 @@ static void ReaderThreadMain() {
                     }
                 } else {
                     pending_mob_ptr = 0;
+                    if (!self_retri_ready) { last_tap_mob_ptr = 0; same_mob_retries = 0; }
                 }
             }
         }
@@ -4996,7 +5022,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.6";
+        const char* brand = "STUDIO · MLBB 2.7";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 6; ++i) {
@@ -5083,7 +5109,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##r_skw", "Skip Wanderer & Crabs", "Blocks Litho/Crab even if Boss OFF", &cfg.retri_skip_wanderer, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_eo",  "Enemy Nearby Only", "Hold Retri if uncontested", &cfg.retri_enemy_only, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_cld", "Contest Ping-Lead", "OFF=exact; ON=lead ONLY vs enemy", &cfg.retri_contest_lead, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##r_hum", "Humanized Jitter", "OFF = ultra-fast 3.5ms tap", &cfg.retri_humanize, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_hum", "Humanized Jitter", "OFF = atomic 16ms frame-safe tap", &cfg.retri_humanize, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_ban", "Top RETRI! Banner", "Big green execute alert", &cfg.retri_show_banner, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_cal", "Drag RETRI Ring", "Align green ring on Retri", &cfg.retri_calib_drag, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 3) {
@@ -5174,19 +5200,17 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawSliderFloatRow("##r_rng", "Base Range (+1.6m Lord)", &cfg.retri_max_range, 4.0f, 10.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
                 DrawSliderFloatRow("##r_rad", "Enemy Contest Radius", &cfg.retri_enemy_radius, 6.0f, 24.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
                 DrawSliderIntRow("##r_png",   "Contest Ping Lead (ms)", &cfg.retri_ping_ms, 0, 160, "%d ms", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##r_adj",   "Damage Adjust", &cfg.retri_dmg_adjust, -300, 300, "%d", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##r_man",   "Manual Dmg (0=Auto)", &cfg.retri_manual_dmg, 0, 4000, "%d", rw, S, cfg, g_eng.scroll_r);
-                if (DrawActionButtonRow("##r_test", "Test Retri Tap Now", "Fires 1 fast tap at green RETRI ring", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
+                if (DrawActionButtonRow("##r_test", "Test Retri Tap Now", "Fires 1 atomic tap at green RETRI ring", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
                     g_eng.test_tap_req.store(true, std::memory_order_release);
                 }
-                if (DrawActionButtonRow("##r_rst", "Reset Retri Tuning", "Exact execute, Boss+Buffs, Skip Wanderer", IM_COL32(72, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                if (DrawActionButtonRow("##r_rst", "Reset Retri Defaults", "100% Auto Dmg, Boss+Buffs, Skip Wanderer", IM_COL32(72, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
                     cfg.retri_boss_only = true; cfg.retri_skip_wanderer = true;
                     cfg.retri_contest_lead = false; cfg.retri_sniper_mode = true;
-                    cfg.retri_dmg_adjust = 0; cfg.retri_manual_dmg = 0; cfg.retri_max_range = 6.8f;
-                    SetToast("Retri tuning reset");
+                    cfg.retri_max_range = 6.8f; cfg.retri_enemy_radius = 14.0f; cfg.retri_ping_ms = 45;
+                    SetToast("Retri defaults restored");
                 }
-                char rt[112];
-                std::snprintf(rt, sizeof(rt), "Retri=%d | %s | DPS=%d/s | Near=%dHP @ %.1fm",
+                char rt[120];
+                std::snprintf(rt, sizeof(rt), "Auto Dmg=%d | %s | DPS=%d/s | Near=%dHP @ %.1fm",
                               ws.computed_retri_dmg, ws.retri_sniper_lock ? "1000Hz LOCK" : "STANDBY",
                               ws.retri_live_dps, ws.nearest_mob_hp, ws.nearest_mob_dist);
                 ImDrawList* rd = ImGui::GetWindowDrawList();
