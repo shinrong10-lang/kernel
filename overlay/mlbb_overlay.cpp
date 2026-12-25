@@ -1,5 +1,5 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.0 External Display Host Module
-// ZERO game hooks, ZERO MLBB memory writes — External kernel reads + optional /dev/uinput Auto-Retri tap
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.1 External Display Host Module
+// ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
 #include <EGL/egl.h>
@@ -76,12 +76,16 @@ struct RuntimeProfile {
     uint64_t static_fields_off   = 0; // 0 = auto-calibrate (0xB8, 0xB0, 0xC0, ...)
     uint64_t cam_matrix_off      = 0; // 0 = auto-probe inside native Unity Camera
     int      cam_matrix_row_maj  = -1; // -1 = auto, 0 = col-major, 1 = row-major
+    uint64_t attr_arr_off        = 0; // Optional pinned LogicAttrComp container offset (0 = auto-probe)
+    int      attr_mode           = 0; // 0 = auto, 1 = int32[], 2 = obj*[]/int32[][], 3 = Dict<int,int>, 4 = Dict<int,obj*>
+    uint32_t attr_sub_off        = 0; // Sub-offset inside AttrItem/int32[] when attr_mode == 2 or 4
+    int32_t  attr_scale          = 0; // 0 = auto (1 / 100 / 1000 / 10000)
     bool     loaded_ini          = false;
 };
 
 struct OverlayConfig {
     bool  menu_open          = false;
-    int   active_page        = 0; // 0=Home, 1=Visuals, 2=Auto Retri, 3=Radar, 4=Settings
+    int   active_page        = 0; // 0=Home, 1=Visuals, 2=Retri, 3=Bots, 4=Radar, 5=Settings
     int   theme_id           = THEME_FRIEREN_NIGHT;
     float ui_alpha           = 0.96f;
     bool  streamproof        = true; // Protected Layer ON by default
@@ -132,6 +136,13 @@ struct OverlayConfig {
     int   retri_dmg_adjust   = 0;
     int   retri_manual_dmg   = 0;
 
+    // Bot-Match-Only Tools (Strictly locked OFF in PvP — ported from jni/MLBB_BotTools.h)
+    bool  bot_one_hit        = false; // 1-Hit Attack Boost (+Phy/Mag Att & Pen via LogicAttrComp)
+    int   bot_atk_boost      = 8000;  // Sane lethal default (2000..25000, avoids 0 DMG/Min overflow)
+    bool  bot_god_mode       = false; // Invincible (LogicFighter::kCantBeHurt +0x760)
+    bool  bot_keep_gold      = false; // Auto keep gold >= 9999 (PlayerData::kGold +0x60)
+    bool  bot_allow_warm_rank= false; // Safety lock: OFF by default so Ranked stats aren't polluted
+
     bool SameAs(const OverlayConfig& o) const {
         return menu_open == o.menu_open && active_page == o.active_page &&
                theme_id == o.theme_id && ui_alpha == o.ui_alpha &&
@@ -152,7 +163,10 @@ struct OverlayConfig {
                retri_humanize == o.retri_humanize && retri_show_banner == o.retri_show_banner &&
                retri_calib_drag == o.retri_calib_drag && retri_btn_x_norm == o.retri_btn_x_norm &&
                retri_btn_y_norm == o.retri_btn_y_norm && retri_max_range == o.retri_max_range &&
-               retri_dmg_adjust == o.retri_dmg_adjust && retri_manual_dmg == o.retri_manual_dmg;
+               retri_dmg_adjust == o.retri_dmg_adjust && retri_manual_dmg == o.retri_manual_dmg &&
+               bot_one_hit == o.bot_one_hit && bot_atk_boost == o.bot_atk_boost &&
+               bot_god_mode == o.bot_god_mode && bot_keep_gold == o.bot_keep_gold &&
+               bot_allow_warm_rank == o.bot_allow_warm_rank;
     }
 };
 
@@ -238,6 +252,19 @@ struct WorldSnapshot {
     std::string status_diag     = "WAIT MLBB";
     std::string cam_diag        = "SCAN";
     std::string uinput_diag     = "INIT";
+
+    // Bot-Match-Only Tools live telemetry
+    bool     bot_is_bot_match   = false;
+    bool     bot_is_warm_rank   = false;
+    int      bot_real_players   = 0;
+    int      bot_count          = 0;
+    int      bot_other_humans   = 0;
+    int32_t  bot_current_gold   = 0;
+    int      bot_applied_atk    = 0;
+    bool     bot_god_active     = false;
+    uint64_t bot_self_logic     = 0;
+    uint64_t bot_attr_comp      = 0;
+    std::string bot_attr_diag   = "IDLE";
 
     std::vector<EnemySnap>    enemies;
     std::vector<JungleSnap>   jungles;
@@ -332,6 +359,8 @@ struct EngineState {
     std::atomic<bool> dump_debug_req{false};
     std::atomic<bool> rescan_req{false};
     std::atomic<bool> test_tap_req{false};
+    std::atomic<int>  bot_add_gold_req{0};
+    std::atomic<bool> bot_reprobe_req{false};
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -388,6 +417,10 @@ static RuntimeProfile LoadRuntimeProfile() {
         else if (k == "static_fields_off" && uv >= 0x80ULL && uv <= 0x120ULL) { p.static_fields_off = uv; applied++; }
         else if (k == "cam_matrix_off" && uv >= 0x40ULL && uv <= 0x600ULL) { p.cam_matrix_off = uv; applied++; }
         else if (k == "cam_matrix_row_maj") { p.cam_matrix_row_maj = std::atoi(v.c_str()); }
+        else if (k == "attr_arr_off" && uv >= 0x10ULL && uv <= 0x400ULL) { p.attr_arr_off = uv; applied++; }
+        else if (k == "attr_mode") { p.attr_mode = std::clamp(std::atoi(v.c_str()), 0, 4); applied++; }
+        else if (k == "attr_sub_off" && uv <= 0x100ULL) { p.attr_sub_off = static_cast<uint32_t>(uv); }
+        else if (k == "attr_scale") { p.attr_scale = std::clamp(std::atoi(v.c_str()), 0, 100000); }
     }
     p.loaded_ini = (applied > 0);
     return p;
@@ -439,6 +472,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "retri_max_range=%.2f\n", c.retri_max_range);
     std::fprintf(f, "retri_dmg_adjust=%d\n", c.retri_dmg_adjust);
     std::fprintf(f, "retri_manual_dmg=%d\n", c.retri_manual_dmg);
+    std::fprintf(f, "bot_atk_boost=%d\n", c.bot_atk_boost);
+    std::fprintf(f, "bot_allow_warm_rank=%d\n", c.bot_allow_warm_rank ? 1 : 0);
     std::fclose(f);
     SetToast("Config saved");
 }
@@ -504,9 +539,15 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "retri_max_range") c.retri_max_range = std::clamp(fv, 3.5f, 10.5f);
         else if (k == "retri_dmg_adjust") c.retri_dmg_adjust = std::clamp(iv, -300, 300);
         else if (k == "retri_manual_dmg") c.retri_manual_dmg = std::clamp(iv, 0, 5000);
+        else if (k == "bot_atk_boost") c.bot_atk_boost = std::clamp(iv, 2000, 25000);
+        else if (k == "bot_allow_warm_rank") c.bot_allow_warm_rank = (iv != 0);
     }
     c.menu_open = false;
     c.retri_calib_drag = false;
+    // Safety-first: never auto-arm memory-write bot tools on cold boot
+    c.bot_one_hit = false;
+    c.bot_god_mode = false;
+    c.bot_keep_gold = false;
 }
 
 // =========================================================================
@@ -1767,6 +1808,538 @@ static float DistXZ(const byte_mem::Vec3& a, const byte_mem::Vec3& b) {
     return std::sqrt(dx * dx + dz * dz);
 }
 
+
+// =========================================================================
+// External Bot-Match-Only Tools (Strictly Locked OFF in PvP!)
+// Ported from jni/MLBB_BotTools.h using kernel Read/WriteRaw (zero hooks)
+// =========================================================================
+struct BotAttrSlot {
+    uint64_t addr = 0;
+    int32_t  applied_delta = 0;
+    int32_t  last_written = 0;
+    bool     active = false;
+};
+
+struct BotToolsRuntime {
+    uint64_t last_self_logic = 0;
+    uint64_t last_attr_comp  = 0;
+    bool     attr_probed     = false;
+    bool     attr_locked     = false;
+    int      attr_mode       = 0; // 1=int32[], 2=obj*[]/int32[][], 3=Dict<int,int>, 4=Dict<int,obj*>
+    uint64_t attr_container  = 0;
+    uint32_t attr_sub_off    = 0;
+    int32_t  attr_scale      = 1;
+    BotAttrSlot phy_att{};
+    BotAttrSlot mag_att{};
+    BotAttrSlot phy_pen{};
+    BotAttrSlot mag_pen{};
+    bool     god_applied     = false;
+    int      applied_atk     = 0;
+    std::string diag         = "IDLE";
+
+    void ResetTargetsOnly() {
+        attr_probed = false;
+        attr_locked = false;
+        attr_mode = 0;
+        attr_container = 0;
+        attr_sub_off = 0;
+        attr_scale = 1;
+        phy_att = BotAttrSlot{};
+        mag_att = BotAttrSlot{};
+        phy_pen = BotAttrSlot{};
+        mag_pen = BotAttrSlot{};
+        applied_atk = 0;
+        diag = "IDLE";
+    }
+
+    void ResetAll() {
+        last_self_logic = 0;
+        last_attr_comp = 0;
+        god_applied = false;
+        ResetTargetsOnly();
+    }
+};
+
+static std::string ReadObjClassName(const byte_mem::Client& cli, uint64_t obj) {
+    if (!IsValidPtr(obj)) return "";
+    uint64_t k = 0, np = 0;
+    if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(obj), k) || !IsValidPtr(k)) return "";
+    if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(k) + mlbb::Il2Cpp::kClassNameOff, np)) return "";
+    return ReadCString(cli, np, 36);
+}
+
+static int32_t ReadRefMoveSpeed(const byte_mem::Client& cli, uint64_t local_show_player) {
+    if (!IsValidPtr(local_show_player)) return 0;
+    uint8_t raw[4] = {};
+    if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(local_show_player) + mlbb::ShowEntity::kMoveSpeed, raw, 4)) return 0;
+    int32_t vi = 0;
+    float vf = 0.0f;
+    std::memcpy(&vi, raw, 4);
+    std::memcpy(&vf, raw, 4);
+    if (vi >= 150 && vi <= 650) return vi;
+    if (std::isfinite(vf)) {
+        if (vf >= 150.0f && vf <= 650.0f) return static_cast<int32_t>(std::lround(vf));
+        if (vf >= 1.50f && vf <= 6.50f) return static_cast<int32_t>(std::lround(vf * 100.0f));
+    }
+    return 0;
+}
+
+static bool MatchMoveSpeedScale(int32_t val, int32_t ref_ms, int32_t& out_scale) {
+    const int32_t scales[4] = { 1, 100, 1000, 10000 };
+    for (int32_t sc : scales) {
+        if (ref_ms > 0) {
+            const int64_t target = static_cast<int64_t>(ref_ms) * static_cast<int64_t>(sc);
+            const int64_t tol    = std::max<int64_t>(18LL * sc, target / 8LL);
+            if (std::llabs(static_cast<int64_t>(val) - target) <= tol) {
+                out_scale = sc;
+                return true;
+            }
+        } else {
+            const int64_t lo = 210LL * sc;
+            const int64_t hi = 390LL * sc;
+            if (val >= lo && val <= hi) {
+                out_scale = sc;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool SaneAttackVal(int32_t val, int32_t sc) {
+    if (sc <= 0) return false;
+    const int64_t unscaled = static_cast<int64_t>(val) / static_cast<int64_t>(sc);
+    return unscaled >= 40 && unscaled <= 2500;
+}
+
+static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
+                               int32_t ref_ms, const RuntimeProfile& rp, BotToolsRuntime& rt) {
+    rt.ResetTargetsOnly();
+    rt.attr_probed = true;
+    rt.last_attr_comp = attr_comp;
+    if (!IsValidPtr(attr_comp)) { rt.diag = "NO ATTRCOMP"; return false; }
+    attr_comp = byte_mem::Client::UntagUserPtr(attr_comp);
+
+    auto try_slot = [&](uint64_t field_off, int forced_mode, uint32_t forced_sub, int32_t forced_sc) -> bool {
+        uint64_t cand = 0;
+        if (!cli.Read<uint64_t>(attr_comp + field_off, cand) || !IsValidPtr(cand)) return false;
+        cand = byte_mem::Client::UntagUserPtr(cand);
+
+        // Unwrap Mono List<T> wrapper if present (items at +0x10, size at +0x18)
+        uint64_t arr_ptr = cand;
+        uint32_t arr_len = 0;
+        {
+            uint64_t maybe_items = 0;
+            int32_t maybe_sz = 0;
+            if (cli.Read<uint64_t>(cand + mlbb::MonoList::kItems, maybe_items) && IsValidPtr(maybe_items) &&
+                cli.Read<int32_t>(cand + mlbb::MonoList::kSize, maybe_sz) && maybe_sz >= 106 && maybe_sz <= 1024) {
+                arr_ptr = byte_mem::Client::UntagUserPtr(maybe_items);
+                arr_len = static_cast<uint32_t>(maybe_sz);
+            } else {
+                uint32_t raw_len = 0;
+                if (cli.Read<uint32_t>(cand + 0x18ULL, raw_len) && raw_len >= 106U && raw_len <= 1024U) {
+                    arr_ptr = cand;
+                    arr_len = raw_len;
+                }
+            }
+        }
+
+        // Mode 1: Flat int32_t[] indexed directly by AttrKind (102=PhyAtt, 103=MagAtt, 105=MovSpeed, 12/13=Pen)
+        if (arr_len >= 106U && (forced_mode == 0 || forced_mode == 1)) {
+            int32_t v102 = 0, v103 = 0, v105 = 0;
+            if (cli.Read<int32_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 102ULL * 4ULL, v102) &&
+                cli.Read<int32_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 103ULL * 4ULL, v103) &&
+                cli.Read<int32_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 105ULL * 4ULL, v105)) {
+                int32_t sc = forced_sc;
+                const bool ms_ok = (forced_sc > 0) ? true : MatchMoveSpeedScale(v105, ref_ms, sc);
+                if (ms_ok && SaneAttackVal(v102, sc) && v103 >= 0) {
+                    rt.attr_locked = true;
+                    rt.attr_mode = 1;
+                    rt.attr_container = arr_ptr;
+                    rt.attr_scale = sc;
+                    rt.phy_att.addr = arr_ptr + mlbb::MonoList::kArrayFirstElement + static_cast<uint64_t>(mlbb::AttrKind::kPhyAtt) * 4ULL;
+                    rt.mag_att.addr = arr_ptr + mlbb::MonoList::kArrayFirstElement + static_cast<uint64_t>(mlbb::AttrKind::kMagAtt) * 4ULL;
+                    rt.phy_pen.addr = arr_ptr + mlbb::MonoList::kArrayFirstElement + static_cast<uint64_t>(mlbb::AttrKind::kPhyThrough) * 4ULL;
+                    rt.mag_pen.addr = arr_ptr + mlbb::MonoList::kArrayFirstElement + static_cast<uint64_t>(mlbb::AttrKind::kMagThrough) * 4ULL;
+                    char db[64];
+                    std::snprintf(db, sizeof(db), "OK M1 +0x%llX x%d", static_cast<unsigned long long>(field_off), sc);
+                    rt.diag = db;
+                    return true;
+                }
+            }
+        }
+
+        // Mode 2: Pointer array AttrUnit*[] or int32_t[][] indexed by AttrKind
+        if (arr_len >= 106U && (forced_mode == 0 || forced_mode == 2)) {
+            uint64_t p102 = 0, p103 = 0, p105 = 0, p12 = 0, p13 = 0;
+            if (cli.Read<uint64_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 102ULL * 8ULL, p102) &&
+                cli.Read<uint64_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 105ULL * 8ULL, p105) &&
+                IsValidPtr(p102) && IsValidPtr(p105)) {
+                p102 = byte_mem::Client::UntagUserPtr(p102);
+                p105 = byte_mem::Client::UntagUserPtr(p105);
+                cli.Read<uint64_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 103ULL * 8ULL, p103);
+                cli.Read<uint64_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 12ULL * 8ULL, p12);
+                cli.Read<uint64_t>(arr_ptr + mlbb::MonoList::kArrayFirstElement + 13ULL * 8ULL, p13);
+                p103 = byte_mem::Client::UntagUserPtr(p103);
+                p12  = byte_mem::Client::UntagUserPtr(p12);
+                p13  = byte_mem::Client::UntagUserPtr(p13);
+
+                if (forced_sub != 0U) {
+                    const int32_t sc = (forced_sc > 0) ? forced_sc : 1;
+                    rt.attr_locked = true;
+                    rt.attr_mode = 2;
+                    rt.attr_container = arr_ptr;
+                    rt.attr_sub_off = forced_sub;
+                    rt.attr_scale = sc;
+                    rt.phy_att.addr = p102 + forced_sub;
+                    rt.mag_att.addr = IsValidPtr(p103) ? (p103 + forced_sub) : 0ULL;
+                    rt.phy_pen.addr = IsValidPtr(p12)  ? (p12  + forced_sub) : 0ULL;
+                    rt.mag_pen.addr = IsValidPtr(p13)  ? (p13  + forced_sub) : 0ULL;
+                    char db[64];
+                    std::snprintf(db, sizeof(db), "OK M2 +0x%llX/+0x%X x%d", static_cast<unsigned long long>(field_off), forced_sub, sc);
+                    rt.diag = db;
+                    return true;
+                }
+
+                // Scan candidate int32 sub-offsets inside p105 & p102 (e.g. Base/Add/Final at +0x10..+0x40)
+                int32_t b105[16] = {}, b102[16] = {};
+                if (cli.ReadRaw(p105 + 0x10ULL, b105, sizeof(b105)) &&
+                    cli.ReadRaw(p102 + 0x10ULL, b102, sizeof(b102))) {
+                    // Prefer the highest matching slot (Final/Total or Base if identical)
+                    uint32_t best_sub = 0;
+                    int32_t best_sc = 1;
+                    for (int k = 0; k < 16; ++k) {
+                        int32_t sc = 1;
+                        if (MatchMoveSpeedScale(b105[k], ref_ms, sc) && SaneAttackVal(b102[k], sc)) {
+                            best_sub = 0x10U + static_cast<uint32_t>(k) * 4U;
+                            best_sc = sc;
+                        }
+                    }
+                    if (best_sub != 0U) {
+                        rt.attr_locked = true;
+                        rt.attr_mode = 2;
+                        rt.attr_container = arr_ptr;
+                        rt.attr_sub_off = best_sub;
+                        rt.attr_scale = best_sc;
+                        rt.phy_att.addr = p102 + best_sub;
+                        rt.mag_att.addr = IsValidPtr(p103) ? (p103 + best_sub) : 0ULL;
+                        rt.phy_pen.addr = IsValidPtr(p12)  ? (p12  + best_sub) : 0ULL;
+                        rt.mag_pen.addr = IsValidPtr(p13)  ? (p13  + best_sub) : 0ULL;
+                        char db[64];
+                        std::snprintf(db, sizeof(db), "OK M2 +0x%llX/+0x%X x%d", static_cast<unsigned long long>(field_off), best_sub, best_sc);
+                        rt.diag = db;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Mode 3 / 4: Mono Dictionary<int32_t, int32_t> (16B entries) or Dictionary<int32_t, Obj*> (24B entries)
+        if (forced_mode == 0 || forced_mode == 3 || forced_mode == 4) {
+            uint64_t ents = 0;
+            int32_t cnt = 0;
+            if (cli.Read<uint64_t>(cand + 0x18ULL, ents) && IsValidPtr(ents) &&
+                cli.Read<int32_t>(cand + 0x20ULL, cnt) && cnt >= 6 && cnt <= 256) {
+                ents = byte_mem::Client::UntagUserPtr(ents);
+                const int n = std::min<int>(cnt, 160);
+
+                // Mode 3: 16B entries { int32 hc, next, key, val }
+                if (forced_mode == 0 || forced_mode == 3) {
+                    struct Ent16 { int32_t hc; int32_t next; int32_t key; int32_t val; };
+                    std::vector<Ent16> e16(static_cast<size_t>(n));
+                    if (cli.ReadRaw(ents + 0x20ULL, e16.data(), static_cast<uint32_t>(n * 16))) {
+                        int i102 = -1, i103 = -1, i105 = -1, i12 = -1, i13 = -1;
+                        for (int i = 0; i < n; ++i) {
+                            if (e16[i].hc < 0) continue;
+                            if (e16[i].key == mlbb::AttrKind::kPhyAtt) i102 = i;
+                            else if (e16[i].key == mlbb::AttrKind::kMagAtt) i103 = i;
+                            else if (e16[i].key == mlbb::AttrKind::kMovSpeed) i105 = i;
+                            else if (e16[i].key == mlbb::AttrKind::kPhyThrough) i12 = i;
+                            else if (e16[i].key == mlbb::AttrKind::kMagThrough) i13 = i;
+                        }
+                        if (i102 >= 0 && i105 >= 0) {
+                            int32_t sc = forced_sc;
+                            const bool ms_ok = (forced_sc > 0) ? true : MatchMoveSpeedScale(e16[i105].val, ref_ms, sc);
+                            if (ms_ok && SaneAttackVal(e16[i102].val, sc)) {
+                                rt.attr_locked = true;
+                                rt.attr_mode = 3;
+                                rt.attr_container = cand;
+                                rt.attr_scale = sc;
+                                rt.phy_att.addr = ents + 0x20ULL + static_cast<uint64_t>(i102) * 16ULL + 12ULL;
+                                rt.mag_att.addr = (i103 >= 0) ? (ents + 0x20ULL + static_cast<uint64_t>(i103) * 16ULL + 12ULL) : 0ULL;
+                                rt.phy_pen.addr = (i12  >= 0) ? (ents + 0x20ULL + static_cast<uint64_t>(i12)  * 16ULL + 12ULL) : 0ULL;
+                                rt.mag_pen.addr = (i13  >= 0) ? (ents + 0x20ULL + static_cast<uint64_t>(i13)  * 16ULL + 12ULL) : 0ULL;
+                                char db[64];
+                                std::snprintf(db, sizeof(db), "OK M3 +0x%llX x%d", static_cast<unsigned long long>(field_off), sc);
+                                rt.diag = db;
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                // Mode 4: 24B entries { int32 hc, next, key, pad; uint64 val_ptr }
+                if (forced_mode == 0 || forced_mode == 4) {
+                    struct Ent24 { int32_t hc; int32_t next; int32_t key; int32_t pad; uint64_t val; };
+                    std::vector<Ent24> e24(static_cast<size_t>(n));
+                    if (cli.ReadRaw(ents + 0x20ULL, e24.data(), static_cast<uint32_t>(n * 24))) {
+                        uint64_t p102 = 0, p103 = 0, p105 = 0, p12 = 0, p13 = 0;
+                        for (int i = 0; i < n; ++i) {
+                            if (e24[i].hc < 0 || !IsValidPtr(e24[i].val)) continue;
+                            const uint64_t vp = byte_mem::Client::UntagUserPtr(e24[i].val);
+                            if (e24[i].key == mlbb::AttrKind::kPhyAtt) p102 = vp;
+                            else if (e24[i].key == mlbb::AttrKind::kMagAtt) p103 = vp;
+                            else if (e24[i].key == mlbb::AttrKind::kMovSpeed) p105 = vp;
+                            else if (e24[i].key == mlbb::AttrKind::kPhyThrough) p12 = vp;
+                            else if (e24[i].key == mlbb::AttrKind::kMagThrough) p13 = vp;
+                        }
+                        if (p102 && p105) {
+                            int32_t b105[16] = {}, b102[16] = {};
+                            if (cli.ReadRaw(p105 + 0x10ULL, b105, sizeof(b105)) &&
+                                cli.ReadRaw(p102 + 0x10ULL, b102, sizeof(b102))) {
+                                uint32_t best_sub = forced_sub;
+                                int32_t best_sc = (forced_sc > 0) ? forced_sc : 1;
+                                if (best_sub == 0U) {
+                                    for (int k = 0; k < 16; ++k) {
+                                        int32_t sc = 1;
+                                        if (MatchMoveSpeedScale(b105[k], ref_ms, sc) && SaneAttackVal(b102[k], sc)) {
+                                            best_sub = 0x10U + static_cast<uint32_t>(k) * 4U;
+                                            best_sc = sc;
+                                        }
+                                    }
+                                }
+                                if (best_sub != 0U) {
+                                    rt.attr_locked = true;
+                                    rt.attr_mode = 4;
+                                    rt.attr_container = cand;
+                                    rt.attr_sub_off = best_sub;
+                                    rt.attr_scale = best_sc;
+                                    rt.phy_att.addr = p102 + best_sub;
+                                    rt.mag_att.addr = p103 ? (p103 + best_sub) : 0ULL;
+                                    rt.phy_pen.addr = p12  ? (p12  + best_sub) : 0ULL;
+                                    rt.mag_pen.addr = p13  ? (p13  + best_sub) : 0ULL;
+                                    char db[64];
+                                    std::snprintf(db, sizeof(db), "OK M4 +0x%llX/+0x%X x%d", static_cast<unsigned long long>(field_off), best_sub, best_sc);
+                                    rt.diag = db;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    if (rp.attr_arr_off != 0ULL) {
+        if (try_slot(rp.attr_arr_off, rp.attr_mode, rp.attr_sub_off, rp.attr_scale)) return true;
+    }
+    for (uint64_t off = 0x10ULL; off <= 0x140ULL; off += 8ULL) {
+        if (try_slot(off, 0, 0, 0)) return true;
+    }
+    rt.diag = "PROBE NEEDED (DUMP DIAG)";
+    return false;
+}
+
+static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t want_delta) {
+    if (!IsValidPtr(s.addr)) return;
+    int32_t cur = 0;
+    if (!cli.Read<int32_t>(s.addr, cur)) return;
+    if (want_delta <= 0) {
+        if (s.active && s.applied_delta > 0) {
+            const int32_t restored = std::max<int32_t>(0, cur - s.applied_delta);
+            cli.WriteRaw(s.addr, &restored, sizeof(restored));
+            s.applied_delta = 0;
+            s.last_written = restored;
+            s.active = false;
+        }
+        return;
+    }
+    if (!s.active) {
+        const int64_t nv = std::min<int64_t>(2000000000LL, static_cast<int64_t>(cur) + static_cast<int64_t>(want_delta));
+        const int32_t nv32 = static_cast<int32_t>(nv);
+        if (cli.WriteRaw(s.addr, &nv32, sizeof(nv32))) {
+            s.applied_delta = nv32 - cur;
+            s.last_written = nv32;
+            s.active = true;
+        }
+    } else if (cur != s.last_written || s.applied_delta != want_delta) {
+        // Rebase cleanly if game recalculated stat (level up / item buy) or user moved boost slider
+        const int64_t base_est = (cur + 250 < s.last_written) ? static_cast<int64_t>(cur)
+                                                              : std::max<int64_t>(0LL, static_cast<int64_t>(cur) - static_cast<int64_t>(s.applied_delta));
+        const int64_t nv = std::min<int64_t>(2000000000LL, base_est + static_cast<int64_t>(want_delta));
+        const int32_t nv32 = static_cast<int32_t>(nv);
+        if (cli.WriteRaw(s.addr, &nv32, sizeof(nv32))) {
+            s.applied_delta = static_cast<int32_t>(nv - base_est);
+            s.last_written = nv32;
+        }
+    }
+}
+
+static void RestoreBotToolsIfApplied(const byte_mem::Client& cli, BotToolsRuntime& rt) {
+    if (rt.attr_locked) {
+        SyncBotAttrSlot(cli, rt.phy_att, 0);
+        SyncBotAttrSlot(cli, rt.mag_att, 0);
+        SyncBotAttrSlot(cli, rt.phy_pen, 0);
+        SyncBotAttrSlot(cli, rt.mag_pen, 0);
+    }
+    if (rt.god_applied && IsValidPtr(rt.last_self_logic)) {
+        const uint8_t z = 0U;
+        cli.WriteRaw(rt.last_self_logic + mlbb::LogicFighter::kCantBeHurt, &z, 1U);
+        rt.god_applied = false;
+    }
+    rt.applied_atk = 0;
+}
+
+static void UpdateExternalBotTools(const byte_mem::Client& cli, uint64_t lbm,
+                                   uint64_t local_show_player, const OverlayConfig& cfg,
+                                   const RuntimeProfile& rp, BotToolsRuntime& rt,
+                                   WorldSnapshot& ws) {
+    if (!IsValidPtr(lbm)) {
+        RestoreBotToolsIfApplied(cli, rt);
+        rt.ResetAll();
+        ws.bot_attr_diag = "NO LBM";
+        return;
+    }
+    lbm = byte_mem::Client::UntagUserPtr(lbm);
+
+    uint64_t self_logic = 0;
+    if (!cli.Read<uint64_t>(lbm + mlbb::LogicBattleManager::kRealSelfPlayer, self_logic) || !IsValidPtr(self_logic)) {
+        RestoreBotToolsIfApplied(cli, rt);
+        rt.ResetAll();
+        ws.bot_attr_diag = "NO SELF LOGIC";
+        return;
+    }
+    self_logic = byte_mem::Client::UntagUserPtr(self_logic);
+    ws.bot_self_logic = self_logic;
+
+    if (self_logic != rt.last_self_logic) {
+        rt.ResetAll();
+        rt.last_self_logic = self_logic;
+    }
+
+    // 1. Bot-Match Safety Inspection (exact port of jni/MLBB_BotTools.h InspectPlayers)
+    int32_t real_cnt = 99;
+    cli.Read<int32_t>(lbm + mlbb::LogicBattleManager::kRealPlayerCount, real_cnt);
+    ws.bot_real_players = real_cnt;
+
+    int bots = 0, other_humans = 0, warm_bots = 0;
+    const uint64_t list_offs[2] = {
+        mlbb::LogicBattleManager::kCampAPlayerList,
+        mlbb::LogicBattleManager::kCampBPlayerList
+    };
+    std::vector<uint64_t> lplayers;
+    for (uint64_t loff : list_offs) {
+        uint64_t lp_list = 0;
+        if (!cli.Read<uint64_t>(lbm + loff, lp_list) || !IsValidPtr(lp_list)) continue;
+        ReadMonoPointerList(cli, lp_list, lplayers, 24);
+        for (uint64_t lp : lplayers) {
+            if (!IsValidPtr(lp) || lp == self_logic) continue;
+            bool is_bot = false;
+            cli.Read<bool>(lp + mlbb::LogicPlayer::kIsRobotPlayer, is_bot);
+            uint64_t fpd = 0;
+            if (cli.Read<uint64_t>(lp + mlbb::LogicPlayer::kSynFightData, fpd) && IsValidPtr(fpd)) {
+                fpd = byte_mem::Client::UntagUserPtr(fpd);
+                bool f_rob = false, f_warm = false, f_fake = false;
+                cli.Read<bool>(fpd + mlbb::FightPlayerData::kIsRobotPlayer, f_rob);
+                cli.Read<bool>(fpd + mlbb::FightPlayerData::kWarmBattleAIRobot, f_warm);
+                cli.Read<bool>(fpd + mlbb::FightPlayerData::kFakeRole, f_fake);
+                if (f_warm) warm_bots++;
+                if (f_rob || f_warm || f_fake) is_bot = true;
+            }
+            if (is_bot) ++bots;
+            else ++other_humans;
+        }
+    }
+    ws.bot_count        = bots;
+    ws.bot_other_humans = other_humans;
+    ws.bot_is_warm_rank = (warm_bots > 0);
+    const bool solo_bot_lobby = (real_cnt == 1) || (bots > 0 && other_humans == 0);
+    ws.bot_is_bot_match = solo_bot_lobby && (!ws.bot_is_warm_rank || cfg.bot_allow_warm_rank);
+
+    // Read live gold + AttrComp pointer (read-only telemetry)
+    uint64_t self_pdata = 0;
+    if (cli.Read<uint64_t>(self_logic + mlbb::LogicPlayer::kPlayerData, self_pdata) && IsValidPtr(self_pdata)) {
+        self_pdata = byte_mem::Client::UntagUserPtr(self_pdata);
+        cli.Read<int32_t>(self_pdata + mlbb::PlayerData::kGold, ws.bot_current_gold);
+    }
+    uint64_t attr_comp = 0;
+    if (cli.Read<uint64_t>(self_logic + mlbb::LogicFighter::kAttrComp, attr_comp) && IsValidPtr(attr_comp)) {
+        attr_comp = byte_mem::Client::UntagUserPtr(attr_comp);
+        ws.bot_attr_comp = attr_comp;
+    }
+
+    // HARD SAFETY GATE: ZERO kernel writes in PvP or locked Warm-Rank!
+    if (!ws.bot_is_bot_match) {
+        RestoreBotToolsIfApplied(cli, rt);
+        g_eng.bot_add_gold_req.store(0, std::memory_order_relaxed);
+        ws.bot_applied_atk = 0;
+        ws.bot_god_active = false;
+        ws.bot_attr_diag = ws.bot_is_warm_rank ? "WARM-RANK LOCKED" : "PVP SAFE LOCKED";
+        return;
+    }
+
+    if (g_eng.bot_reprobe_req.exchange(false, std::memory_order_acq_rel)) {
+        RestoreBotToolsIfApplied(cli, rt);
+        rt.ResetTargetsOnly();
+    }
+
+    // 2. External 1-Hit Attack Boost via auto-probed LogicAttrComp
+    if (cfg.bot_one_hit) {
+        if (attr_comp != 0ULL && (!rt.attr_probed || attr_comp != rt.last_attr_comp)) {
+            const int32_t ref_ms = ReadRefMoveSpeed(cli, local_show_player);
+            ProbeLogicAttrComp(cli, attr_comp, ref_ms, rp, rt);
+        }
+        if (rt.attr_locked) {
+            const int32_t want_atk = std::clamp(cfg.bot_atk_boost, 1000, 25000);
+            const int32_t scaled_atk = want_atk * rt.attr_scale;
+            const int32_t scaled_pen = 500 * rt.attr_scale;
+            SyncBotAttrSlot(cli, rt.phy_att, scaled_atk);
+            SyncBotAttrSlot(cli, rt.mag_att, scaled_atk);
+            SyncBotAttrSlot(cli, rt.phy_pen, scaled_pen);
+            SyncBotAttrSlot(cli, rt.mag_pen, scaled_pen);
+            rt.applied_atk = want_atk;
+        }
+    } else {
+        if (rt.attr_locked && (rt.phy_att.active || rt.mag_att.active || rt.phy_pen.active || rt.mag_pen.active)) {
+            SyncBotAttrSlot(cli, rt.phy_att, 0);
+            SyncBotAttrSlot(cli, rt.mag_att, 0);
+            SyncBotAttrSlot(cli, rt.phy_pen, 0);
+            SyncBotAttrSlot(cli, rt.mag_pen, 0);
+        }
+        rt.applied_atk = 0;
+    }
+
+    // 3. External God Mode (LogicFighter::kCantBeHurt +0x760)
+    if (cfg.bot_god_mode) {
+        const uint8_t one = 1U;
+        if (cli.WriteRaw(self_logic + mlbb::LogicFighter::kCantBeHurt, &one, 1U)) {
+            rt.god_applied = true;
+        }
+    } else if (rt.god_applied) {
+        const uint8_t zero = 0U;
+        cli.WriteRaw(self_logic + mlbb::LogicFighter::kCantBeHurt, &zero, 1U);
+        rt.god_applied = false;
+    }
+
+    // 4. External Gold (Auto Keep 9999 + Manual Add +9999)
+    int add_gold = g_eng.bot_add_gold_req.exchange(0, std::memory_order_acq_rel);
+    if (cfg.bot_keep_gold && ws.bot_current_gold < 9999) {
+        add_gold = std::max(add_gold, 9999 - ws.bot_current_gold);
+    }
+    if (add_gold > 0 && IsValidPtr(self_pdata)) {
+        const int32_t target_gold = std::min<int32_t>(999999, std::max<int32_t>(0, ws.bot_current_gold) + add_gold);
+        if (cli.WriteRaw(self_pdata + mlbb::PlayerData::kGold, &target_gold, sizeof(target_gold))) {
+            ws.bot_current_gold = target_gold;
+        }
+    }
+
+    ws.bot_applied_atk = rt.applied_atk;
+    ws.bot_god_active  = rt.god_applied;
+    ws.bot_attr_diag   = rt.diag;
+}
+
 // =========================================================================
 // Practice-Mode Diagnostic Dumper (Manual Trigger Only)
 // =========================================================================
@@ -1777,7 +2350,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.0) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.1) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -1868,6 +2441,99 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
         }
     }
 
+    std::fprintf(f, "\n--- Camera Recovery & BotTools Telemetry ---\n");
+    std::fprintf(f, "CamRecovery: rescan_cnt=%u fallback_reject=%u\n",
+                 g_eng.cam_rescan_count, g_eng.fallback_reject_count);
+    std::fprintf(f, "BotTools   : isBot=%d warmRank=%d realCnt=%d bots=%d otherHumans=%d gold=%d atkApplied=%d god=%d diag='%s'\n",
+                 ws.bot_is_bot_match ? 1 : 0, ws.bot_is_warm_rank ? 1 : 0,
+                 ws.bot_real_players, ws.bot_count, ws.bot_other_humans,
+                 ws.bot_current_gold, ws.bot_applied_atk, ws.bot_god_active ? 1 : 0,
+                 ws.bot_attr_diag.c_str());
+
+    if (IsValidPtr(ws.bm_inst)) {
+        uint64_t lp_show = 0;
+        if (cli.Read<uint64_t>(ws.bm_inst + mlbb::BattleManager::kLocalPlayerShow, lp_show) && IsValidPtr(lp_show)) {
+            uint8_t ms_raw[4] = {};
+            if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(lp_show) + mlbb::ShowEntity::kMoveSpeed, ms_raw, 4)) {
+                int32_t msi = 0; float msf = 0.0f;
+                std::memcpy(&msi, ms_raw, 4); std::memcpy(&msf, ms_raw, 4);
+                std::fprintf(f, "ShowMoveSpeed(+0x238): i32=%d f32=%.3f ref=%d\n",
+                             msi, std::isfinite(msf) ? msf : -1.0f, ReadRefMoveSpeed(cli, lp_show));
+            }
+        }
+    }
+
+    if (IsValidPtr(ws.bot_self_logic)) {
+        const std::string sl_cls = ReadObjClassName(cli, ws.bot_self_logic);
+        std::fprintf(f, "SelfLogic=0x%llx Class='%s' AttrComp=0x%llx\n",
+                     static_cast<unsigned long long>(ws.bot_self_logic), sl_cls.c_str(),
+                     static_cast<unsigned long long>(ws.bot_attr_comp));
+        if (IsValidPtr(ws.bot_attr_comp)) {
+            const std::string ac_cls = ReadObjClassName(cli, ws.bot_attr_comp);
+            std::fprintf(f, "\n--- LogicAttrComp @0x%llx Class='%s' (+0x10..+0x140) ---\n",
+                         static_cast<unsigned long long>(ws.bot_attr_comp), ac_cls.c_str());
+            uint64_t raw[38] = {};
+            if (cli.ReadRaw(ws.bot_attr_comp + 0x10ULL, raw, sizeof(raw))) {
+                for (int i = 0; i < 38; ++i) {
+                    const uint32_t off = 0x10U + static_cast<uint32_t>(i) * 8U;
+                    const uint64_t v = raw[i];
+                    if (IsValidPtr(v)) {
+                        const uint64_t uv = byte_mem::Client::UntagUserPtr(v);
+                        const std::string cn = ReadObjClassName(cli, uv);
+                        uint32_t alen = 0;
+                        cli.Read<uint32_t>(uv + 0x18ULL, alen);
+                        int32_t dc = 0;
+                        cli.Read<int32_t>(uv + 0x20ULL, dc);
+                        std::fprintf(f, "  +0x%03X: ptr=0x%llx Class='%s' u32[+0x18]=%u i32[+0x20]=%d",
+                                     off, static_cast<unsigned long long>(uv), cn.c_str(), alen, dc);
+                        if (alen >= 106U && alen <= 1024U) {
+                            int32_t a102 = 0, a103 = 0, a105 = 0;
+                            uint64_t p102 = 0, p105 = 0;
+                            cli.Read<int32_t>(uv + 0x20ULL + 102ULL * 4ULL, a102);
+                            cli.Read<int32_t>(uv + 0x20ULL + 103ULL * 4ULL, a103);
+                            cli.Read<int32_t>(uv + 0x20ULL + 105ULL * 4ULL, a105);
+                            cli.Read<uint64_t>(uv + 0x20ULL + 102ULL * 8ULL, p102);
+                            cli.Read<uint64_t>(uv + 0x20ULL + 105ULL * 8ULL, p105);
+                            std::fprintf(f, " | i32[102,103,105]=(%d,%d,%d) p[102]=0x%llx p[105]=0x%llx",
+                                         a102, a103, a105,
+                                         static_cast<unsigned long long>(p102), static_cast<unsigned long long>(p105));
+                            if (IsValidPtr(p102) && IsValidPtr(p105)) {
+                                int32_t s102[6] = {}, s105[6] = {};
+                                cli.ReadRaw(byte_mem::Client::UntagUserPtr(p102) + 0x10ULL, s102, sizeof(s102));
+                                cli.ReadRaw(byte_mem::Client::UntagUserPtr(p105) + 0x10ULL, s105, sizeof(s105));
+                                std::fprintf(f, " | sub102=(%d,%d,%d,%d,%d,%d) sub105=(%d,%d,%d,%d,%d,%d)",
+                                             s102[0], s102[1], s102[2], s102[3], s102[4], s102[5],
+                                             s105[0], s105[1], s105[2], s105[3], s105[4], s105[5]);
+                            }
+                        }
+                        std::fprintf(f, "\n");
+                    } else if (v != 0ULL) {
+                        int32_t lo = static_cast<int32_t>(v & 0xFFFFFFFFULL);
+                        int32_t hi = static_cast<int32_t>((v >> 32) & 0xFFFFFFFFULL);
+                        std::fprintf(f, "  +0x%03X: raw=%016llx (lo=%d hi=%d)\n",
+                                     off, static_cast<unsigned long long>(v), lo, hi);
+                    }
+                }
+            }
+        }
+        uint64_t lsc = 0, lcd = 0;
+        if (cli.Read<uint64_t>(ws.bot_self_logic + mlbb::LogicFighter::kSkillComp, lsc) && IsValidPtr(lsc) &&
+            cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lsc) + mlbb::LogicSkillComp::kCoolDownComp, lcd) && IsValidPtr(lcd)) {
+            lcd = byte_mem::Client::UntagUserPtr(lcd);
+            std::fprintf(f, "\n--- LogicCoolDownComp @0x%llx Class='%s' (+0x10..+0x70) ---\n",
+                         static_cast<unsigned long long>(lcd), ReadObjClassName(cli, lcd).c_str());
+            uint64_t raw[12] = {};
+            if (cli.ReadRaw(lcd + 0x10ULL, raw, sizeof(raw))) {
+                for (int i = 0; i < 12; i += 2) {
+                    std::fprintf(f, "  +0x%02X: %016llx %016llx\n",
+                                 0x10 + i * 8,
+                                 static_cast<unsigned long long>(raw[i]),
+                                 static_cast<unsigned long long>(raw[i + 1]));
+                }
+            }
+        }
+    }
+
     std::fclose(f);
     SetToast("Saved MLBB diag");
 }
@@ -1907,6 +2573,7 @@ static void ReaderThreadMain() {
     ModuleMaps logic_maps{}, csharp_maps{}, unity_maps{};
     MlbbTypeCache tc{};
     CameraState cam_state{};
+    BotToolsRuntime bot_rt{};
 
     bool was_idle = false;
     auto last_pid_poll_tp  = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -1948,8 +2615,12 @@ static void ReaderThreadMain() {
         }
 
         const bool dump_req = g_eng.dump_debug_req.load(std::memory_order_relaxed);
-        const bool want_work = cfg.esp_enabled || cfg.radar_enabled || cfg.retri_enabled ||
-                               (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2)) || dump_req;
+        const bool want_bots = cfg.bot_one_hit || cfg.bot_god_mode || cfg.bot_keep_gold ||
+                               (g_eng.bot_add_gold_req.load(std::memory_order_relaxed) > 0) ||
+                               g_eng.bot_reprobe_req.load(std::memory_order_relaxed) ||
+                               bot_rt.god_applied || bot_rt.applied_atk > 0;
+        const bool want_work = cfg.esp_enabled || cfg.radar_enabled || cfg.retri_enabled || want_bots ||
+                               (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3)) || dump_req;
 
         if (!want_work) {
             if (!was_idle) {
@@ -1965,7 +2636,9 @@ static void ReaderThreadMain() {
                     g_eng.seal_hook_req.load(std::memory_order_relaxed) ||
                     g_eng.dump_debug_req.load(std::memory_order_relaxed) ||
                     g_eng.rescan_req.load(std::memory_order_relaxed) ||
-                    g_eng.test_tap_req.load(std::memory_order_relaxed)) break;
+                    g_eng.test_tap_req.load(std::memory_order_relaxed) ||
+                    (g_eng.bot_add_gold_req.load(std::memory_order_relaxed) > 0) ||
+                    g_eng.bot_reprobe_req.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
             }
             continue;
@@ -1984,6 +2657,7 @@ static void ReaderThreadMain() {
                 unity_maps = ModuleMaps{};
                 tc.Reset();
                 cam_state = CameraState{};
+                bot_rt.ResetAll();
                 g_eng.live_native_cam.store(0ULL, std::memory_order_release);
             }
             if (cached_pid > 0) {
@@ -2054,6 +2728,7 @@ static void ReaderThreadMain() {
             cam_state.valid = false;
             g_ncam.native_cam = 0; g_ncam.go_name.clear(); g_ncam.last_scan_ms = 0;
             g_vel_tracks.clear();
+            bot_rt.ResetAll();
             g_eng.live_native_cam.store(0ULL, std::memory_order_release);
             if (g_eng.dump_debug_req.exchange(false, std::memory_order_acq_rel)) {
                 DumpMlbbDiagnostics(cli, ws, tc, logic_maps, csharp_maps, unity_maps);
@@ -2116,6 +2791,11 @@ static void ReaderThreadMain() {
             }
         }
         ws.computed_retri_dmg = std::max(0, retri_dmg);
+
+        // 2b. Bot-Match-Only External Tools (Strictly locked OFF in PvP!)
+        if (want_bots || (cfg.menu_open && cfg.active_page == 3) || dump_req) {
+            UpdateExternalBotTools(cli, lbm, local_player, cfg, rp, bot_rt, ws);
+        }
 
         // 3. 45-Degree Fountain-Basis Minimap Projection (Exact port of MLBB_ESP.h!)
         uint64_t fA = 0, fB = 0;
@@ -2641,7 +3321,7 @@ static void RenderMlbbEspAndRadar(const WorldSnapshot& ws, const OverlayConfig& 
         const float bs = static_cast<float>(std::clamp(cfg.radar_box_size, 80, 600));
         const float ir = static_cast<float>(std::clamp(cfg.radar_icon_size, 10, 40)) * 0.5f;
 
-        const bool show_frame = cfg.radar_align_box || (cfg.menu_open && cfg.active_page == 3);
+        const bool show_frame = cfg.radar_align_box || (cfg.menu_open && cfg.active_page == 4);
         if (show_frame) {
             dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bs, by + bs), IM_COL32(10, 14, 22, 42), 4.0f);
             dl->AddRect(ImVec2(bx, by), ImVec2(bx + bs, by + bs), IM_COL32(64, 232, 142, 230), 4.0f, 0, 1.5f);
@@ -3175,11 +3855,11 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         d->AddRectFilled(s_pos, wEnd, winBg, 22.0f * S);
         d->AddRect(s_pos, wEnd, WithAlphaU32(acc, 0.62f * op), 22.0f * S, 0, 1.4f);
 
-        // Top tab bar + drag handle (non-overlapping with the 5 tabs!)
+        // Top tab bar + drag handle (non-overlapping with the 6 tabs!)
         const float topH = 48.0f * S;
-        static const char* kTabs[5] = { "Home", "Visuals", "Auto Retri", "Radar", "Settings" };
-        const float tabW = 92.0f * S, tabH = 30.0f * S, tabGap = 6.0f * S;
-        const float tabsTotal = 5.0f * tabW + 4.0f * tabGap;
+        static const char* kTabs[6] = { "Home", "Visuals", "Retri", "Bots", "Radar", "Settings" };
+        const float tabW = 76.0f * S, tabH = 30.0f * S, tabGap = 5.0f * S;
+        const float tabsTotal = 6.0f * tabW + 5.0f * tabGap;
         float tx = wEnd.x - tabsTotal - 14.0f * S;
 
         const float dragW = std::max(80.0f * S, (tx - s_pos.x) - 10.0f * S);
@@ -3190,10 +3870,10 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.0";
+        const char* brand = "STUDIO · MLBB 2.1";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             char tid[24];
             std::snprintf(tid, sizeof(tid), "##mtab_%d", i);
             ImGui::SetCursorScreenPos(ImVec2(tx, ty));
@@ -3233,7 +3913,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 std::snprintf(l1, sizeof(l1), "PID: %d  |  Status: %s", ws.pid, ws.status_diag.c_str());
                 std::snprintf(l2, sizeof(l2), "BM: 0x%llx  |  Cam: %s", static_cast<unsigned long long>(ws.bm_inst), ws.cam_diag.c_str());
                 std::snprintf(l3, sizeof(l3), "Retri Dmg: %d (Cache:%d)  |  Uinput: %s", ws.computed_retri_dmg, ws.hunt_cache_dmg, ws.uinput_diag.c_str());
-                std::snprintf(l4, sizeof(l4), "Enemies: %zu  |  Jungle: %d/%d  |  Taps: %d", ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count);
+                std::snprintf(l4, sizeof(l4), "En:%zu Jg:%d/%d Taps:%d | CamR:%u FbRej:%u", ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count, g_eng.cam_rescan_count, g_eng.fallback_reject_count);
                 DrawUiText(ld, ImVec2(p0.x + 10.0f * S, p0.y + 10.0f * S), 12.2f * S, WithAlphaU32(acc, op), l1, true);
                 DrawUiText(ld, ImVec2(p0.x + 10.0f * S, p0.y + 33.0f * S), 11.5f * S, ink, l2, false);
                 DrawUiText(ld, ImVec2(p0.x + 10.0f * S, p0.y + 56.0f * S), 11.5f * S, ink, l3, false);
@@ -3253,6 +3933,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 }
                 if (DrawActionButtonRow("##pre_off", "Turn All Off", "Zero background kernel reads", IM_COL32(238, 62, 88, 255), lw, S, cfg, g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.radar_enabled = false; cfg.retri_enabled = false; cfg.retri_calib_drag = false;
+                    cfg.bot_one_hit = false; cfg.bot_god_mode = false; cfg.bot_keep_gold = false;
                     SetToast("All features OFF");
                 }
             } else if (cfg.active_page == 1) {
@@ -3275,6 +3956,31 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##r_ban", "Top RETRI! Banner", "Big green execute alert", &cfg.retri_show_banner, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_cal", "Drag Retri Crosshair", "Align ring on Retri icon", &cfg.retri_calib_drag, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 3) {
+                DrawSectionHeader("BOT-MATCH ONLY (PVP SAFE LOCKED)", lw, S, cfg);
+                ImDrawList* ld = ImGui::GetWindowDrawList();
+                const ImVec2 bp0 = ImGui::GetCursorScreenPos();
+                const float bch = 84.0f * S;
+                const ImU32 bcol = ws.bot_is_bot_match ? IM_COL32(64, 214, 146, 255) : IM_COL32(238, 68, 92, 255);
+                ld->AddRectFilled(bp0, ImVec2(bp0.x + lw, bp0.y + bch), cardBg, 12.0f * S);
+                ld->AddRect(bp0, ImVec2(bp0.x + lw, bp0.y + bch), WithAlphaU32(bcol, 0.72f * op), 12.0f * S, 0, 1.2f);
+                const char* bstatus = ws.bot_is_bot_match
+                    ? (ws.bot_is_warm_rank ? "WARM-RANK BOTS - UNLOCKED" : "SOLO BOT / PRACTICE - UNLOCKED")
+                    : (ws.bot_is_warm_rank ? "WARM-RANK MATCH - SAFE LOCKED" : "PVP / IDLE - SAFE LOCKED");
+                char bl2[96], bl3[96];
+                std::snprintf(bl2, sizeof(bl2), "Real:%d  Bots:%d  Humans:%d  Gold:%d",
+                              ws.bot_real_players, ws.bot_count, ws.bot_other_humans, ws.bot_current_gold);
+                std::snprintf(bl3, sizeof(bl3), "Attr: %s  |  Boost: +%d",
+                              ws.bot_attr_diag.c_str(), ws.bot_applied_atk);
+                DrawUiText(ld, ImVec2(bp0.x + 10.0f * S, bp0.y + 9.0f * S),  12.0f * S, WithAlphaU32(bcol, op), bstatus, true);
+                DrawUiText(ld, ImVec2(bp0.x + 10.0f * S, bp0.y + 33.0f * S), 11.2f * S, ink, bl2, false);
+                DrawUiText(ld, ImVec2(bp0.x + 10.0f * S, bp0.y + 56.0f * S), 11.0f * S, muted, bl3, false);
+                ImGui::Dummy(ImVec2(lw, bch + 8.0f * S));
+
+                DrawToggleRow("##b_1h",   "1-Hit Attack Boost", "Auto-probed LogicAttrComp (+Phy/Mag)", &cfg.bot_one_hit, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##b_god",  "God Mode (Invincible)", "LogicFighter::kCantBeHurt (+0x760)", &cfg.bot_god_mode, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##b_gld",  "Auto Keep 9999 Gold", "PlayerData::kGold (+0x60)", &cfg.bot_keep_gold, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##b_warm", "Allow Warm-Rank Bots", "OFF by default (Ranked safety)", &cfg.bot_allow_warm_rank, lw, S, cfg, g_eng.scroll_l);
+            } else if (cfg.active_page == 4) {
                 DrawSectionHeader("45-DEG FOUNTAIN MINIMAP MAPHACK", lw, S, cfg);
                 DrawToggleRow("##m_en",  "Enable Minimap Radar", "Works without 3D cam", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##m_box", "Keep Align Frame", "Green calibration border", &cfg.radar_align_box, lw, S, cfg, g_eng.scroll_l);
@@ -3345,6 +4051,20 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawUiText(rd, tp, 11.2f * S, muted, rt, false);
                 ImGui::Dummy(ImVec2(rw, 22.0f * S));
             } else if (cfg.active_page == 3) {
+                DrawSectionHeader("BOT TOOLS TUNING & ACTIONS", rw, S, cfg);
+                DrawSliderIntRow("##b_atk", "1-Hit Atk Boost (+)", &cfg.bot_atk_boost, 2000, 25000, "%d", rw, S, cfg, g_eng.scroll_r);
+                if (DrawActionButtonRow("##b_addg", "Add +9999 Gold Now", "Writes PlayerData::kGold in bot lobby", IM_COL32(242, 184, 56, 255), rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.bot_add_gold_req.fetch_add(9999, std::memory_order_relaxed);
+                    SetToast("Queued +9999 Gold");
+                }
+                if (DrawActionButtonRow("##b_prob", "Re-Probe LogicAttrComp", "Re-scan AttrKind 102/103/105 layout", IM_COL32(158, 122, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.bot_reprobe_req.store(true, std::memory_order_release);
+                    SetToast("Re-probing LogicAttrComp...");
+                }
+                if (DrawActionButtonRow("##b_diag", "Dump Practice Diag", "Dumps LogicAttrComp to .dc_m_diag.txt", IM_COL32(92, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.dump_debug_req.store(true, std::memory_order_release);
+                }
+            } else if (cfg.active_page == 4) {
                 DrawSectionHeader("MINIMAP ALIGNMENT SLIDERS", rw, S, cfg);
                 DrawSliderIntRow("##m_x",   "Map Position X", &cfg.radar_pos_x, -40, 450, "%d px", rw, S, cfg, g_eng.scroll_r);
                 DrawSliderIntRow("##m_y",   "Map Position Y", &cfg.radar_pos_y, -40, 320, "%d px", rw, S, cfg, g_eng.scroll_r);

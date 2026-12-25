@@ -5,7 +5,7 @@
 // MLBB Global (64-bit ARM64) External Kernel Offset Definitions
 // Target Process: com.mobile.legends:UnityKillsMe (fallback: com.mobile.legends)
 // Modules: liblogic.so, libcsharp.so, libunity.so
-// 100% Read-Only Offset Table (Zero Hooks / Zero Game Memory Writes)
+// Stage 2.1 Offset Table (Read-Only in PvP; Bot-Match-Only BotTools Offsets from jni/MLBB_Offsets.h)
 // ============================================================================
 
 namespace mlbb {
@@ -158,9 +158,24 @@ namespace MonsterConfig {
     inline constexpr uint64_t kIsPerformance       = 0x138ULL;
 }
 
+namespace AttrKind {
+    inline constexpr int32_t  kPhyThrough          = 12;
+    inline constexpr int32_t  kMagThrough          = 13;
+    inline constexpr int32_t  kPhyAtt              = 102;
+    inline constexpr int32_t  kMagAtt              = 103;
+    inline constexpr int32_t  kAttSpeed            = 104;
+    inline constexpr int32_t  kMovSpeed            = 105;
+}
+
+namespace AttrIndex {
+    inline constexpr int32_t  kBase                = 0;
+    inline constexpr int32_t  kAdd                 = 2;
+}
+
 namespace LogicFighter {
     inline constexpr uint64_t kAttrComp            = 0x510ULL;
     inline constexpr uint64_t kSkillComp           = 0x518ULL;
+    inline constexpr uint64_t kCantBeHurt          = 0x760ULL;
 }
 
 namespace LogicSkillComp {
@@ -170,7 +185,19 @@ namespace LogicSkillComp {
 namespace LogicPlayer {
     inline constexpr uint64_t kIsRobotPlayer       = 0xC8AULL;
     inline constexpr uint64_t kHuntDamageCache     = 0xCC0ULL;
+    inline constexpr uint64_t kSynFightData        = 0xCF0ULL;
+    inline constexpr uint64_t kPlayerData          = 0xD90ULL;
     inline constexpr uint64_t kHuntSkill           = 0xDF9ULL;
+}
+
+namespace PlayerData {
+    inline constexpr uint64_t kGold                = 0x60ULL;
+}
+
+namespace FightPlayerData {
+    inline constexpr uint64_t kIsRobotPlayer       = 0x12CULL;
+    inline constexpr uint64_t kWarmBattleAIRobot   = 0x1B8ULL;
+    inline constexpr uint64_t kFakeRole            = 0x1F8ULL;
 }
 
 namespace VirtualButton {
