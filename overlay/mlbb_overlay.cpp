@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.3 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.4 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -94,7 +94,7 @@ namespace mlbb_ext {
     }
 }
 
-static constexpr int kConfigVersion = 208;
+static constexpr int kConfigVersion = 210;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -127,7 +127,7 @@ struct RuntimeProfile {
 
 struct OverlayConfig {
     bool  menu_open          = false;
-    int   active_page        = 0; // 0=Home, 1=Visuals, 2=Aim, 3=Retri, 4=Room, 5=Bots, 6=Radar, 7=Settings
+    int   active_page        = 0; // 0=Home, 1=Visuals, 2=Ling, 3=Retri, 4=Room, 5=Bots, 6=Radar, 7=Settings
     int   theme_id           = THEME_FRIEREN_NIGHT;
     float ui_alpha           = 0.96f;
     bool  streamproof        = true; // Protected Layer ON by default
@@ -148,42 +148,24 @@ struct OverlayConfig {
     bool  esp_jungle_callout = true;
     bool  esp_boss_only      = false;
 
-    // Dedicated JNI Aim Prediction Tab (Exact port of jni/MLBB_AutoSkill.h — Zero EVIOCGRAB!)
-    bool  aim_enabled        = false; // Master Aim Prediction toggle (independent of 3D ESP)
-    bool  aim_target_nearest = false; // Exact JNI target mode: ON = Nearest | OFF = Lowest HP%
-    bool  aim_near_circle    = false; // Floating on-screen NEAR ON/OFF quick-toggle circle (from jni/Main.cpp)
-    bool  aim_visible_only   = false; // Optional JNI visibility filter (OFF by default so targets never vanish!)
-    bool  aim_all_enemies    = false; // OFF = JNI primary target reticle; ON = show reticles on all in-range enemies
-    bool  aim_show_line      = true;  // Glowing 3D Aim Lock Line from hero -> predicted intercept
-    bool  aim_show_fov       = true;  // 3D ground range / FOV ring (90..360 deg, default 360)
-    bool  aim_show_reticle   = true;  // Exact JNI crosshair reticle + lead bridge + +ms badge
-    float aim_fov_deg        = 360.0f;// Draggable Aim Degree: 90 .. 360 deg (360 = full JNI all-around)
-    float aim_max_range      = 16.0f; // Draggable lock & aim line range (6..30 m)
-    float aim_line_width     = 3.0f;  // Draggable Aim Line thickness (1.5..6.0 px)
-    int   aim_skill_slot     = 0;     // Active ballistics profile slot: 0=S1, 1=S2, 2=ULT
-    bool  aim_use_s1         = true;  // Optional Quick-Cast Bar S1
-    bool  aim_use_s2         = true;  // Optional Quick-Cast Bar S2
-    bool  aim_use_s3         = true;  // Optional Quick-Cast Bar ULT
-    bool  aim_use_spell      = false; // Optional Quick-Cast Bar Spell (Flameshot)
-    bool  aim_fire_btn       = false; // Floating 1-tap PHYS-MT quick-cast bar (S1/S2/ULT)
-    bool  aim_auto_s1        = false; // Hands-free Auto Skill 1 via PHYS-MT (skips dashes)
-    bool  aim_auto_s2        = false; // Hands-free Auto Skill 2 via PHYS-MT (skips dashes)
-    bool  aim_auto_s3        = false; // Hands-free Auto Ult (S3) via PHYS-MT (skips dashes)
-    bool  aim_calib_drag     = false; // Draggable S1/S2/ULT/QuickBar calibration rings
-    float aim_s1_x_norm      = 0.713f;// Measured MLBB S1 button center (2712x1220)
-    float aim_s1_y_norm      = 0.876f;
-    float aim_s2_x_norm      = 0.760f;// Measured MLBB S2 button center (2712x1220)
-    float aim_s2_y_norm      = 0.694f;
-    float aim_s3_x_norm      = 0.841f;// Measured MLBB ULT button center (2712x1220)
-    float aim_s3_y_norm      = 0.588f;
-    float aim_sp_x_norm      = 0.634f;// Measured MLBB Battle Spell center
-    float aim_sp_y_norm      = 0.893f;
-    float aim_fire_x_norm    = 0.560f;// Floating Quick-Aim bar anchor (clear of Retri/Skills)
-    float aim_fire_y_norm    = 0.520f;
-    int   aim_drag_px        = 105;   // Directional drag radius for optional quick-cast (px)
-    bool  aim_auto_hero      = true;  // Exact JNI hero ballistics (Xavier/Selena/Kimmy/Franco/Novaria/Moskov/Layla/etc.)
-    float aim_proj_speed     = 18.0f; // Manual skillshot projectile speed (m/s)
-    int   aim_windup_ms      = 160;   // Manual skill cast windup (ms)
+    // Auto Ling Sword (Tempest of Blades 4-Sword Auto-Dash — Zero Hooks / Zero EVIOCGRAB!)
+    bool  ling_enabled       = false; // Master Auto Ling Sword toggle
+    bool  ling_auto_dash     = true;  // Automatically S2-dash through active swords when S2 is ready
+    bool  ling_show_esp      = true;  // Draw 3D sword markers + numbered 1->2->3->4 dash chain
+    bool  ling_only_ling     = true;  // Arm only when playing Ling (heroId == 84); OFF to test on any hero
+    bool  ling_geo_fallback  = true;  // Ult-triggered 4-sword geometric fallback if memory swords not found
+    bool  ling_trigger_btn   = false; // Optional floating 1-tap SWORD trigger button (manual chain)
+    bool  ling_calib_drag    = false; // Draggable purple SKILL 2 calibration ring
+    float ling_s2_x_norm     = 0.760f;// Measured MLBB Skill 2 (Defiant Sword) center (2712x1220)
+    float ling_s2_y_norm     = 0.694f;
+    float ling_btn_x_norm    = 0.560f;// Floating 1-tap SWORD button anchor
+    float ling_btn_y_norm    = 0.520f;
+    int   ling_drag_px       = 110;   // S2 directional drag radius (px)
+    int   ling_dash_delay_ms = 110;   // Minimum delay between S2 dashes (ms)
+    float ling_max_range     = 6.8f;  // Max S2 reach to a sword (m)
+    int   ling_ult_delay_ms  = 1450;  // Geo fallback: airborne time after Ult before swords land (ms)
+    float ling_geo_radius    = 4.15f; // Geo fallback: 4-sword spawn radius around landing point (m)
+    float ling_geo_angle_deg = 45.0f; // Geo fallback: world XZ cross orientation offset (0..90 deg)
 
     // External Room Info (Ported from jni/MLBB_RoomInfo.h — Draft/Loading + Live Battle)
     bool  room_show_badge    = false; // Floating compact top lobby verdict badge (Bots / Humans / WarmRank)
@@ -237,25 +219,15 @@ struct OverlayConfig {
                esp_snaplines == o.esp_snaplines && esp_snap_from_self == o.esp_snap_from_self &&
                esp_offscreen == o.esp_offscreen && esp_360_ring == o.esp_360_ring && esp_cooldowns == o.esp_cooldowns &&
                esp_jungle_callout == o.esp_jungle_callout && esp_boss_only == o.esp_boss_only &&
-               aim_enabled == o.aim_enabled && aim_target_nearest == o.aim_target_nearest &&
-               aim_near_circle == o.aim_near_circle && aim_visible_only == o.aim_visible_only &&
-               aim_all_enemies == o.aim_all_enemies && aim_skill_slot == o.aim_skill_slot &&
-               aim_use_s1 == o.aim_use_s1 && aim_use_s2 == o.aim_use_s2 &&
-               aim_use_s3 == o.aim_use_s3 && aim_use_spell == o.aim_use_spell &&
-               aim_show_line == o.aim_show_line && aim_show_fov == o.aim_show_fov &&
-               aim_show_reticle == o.aim_show_reticle && aim_fov_deg == o.aim_fov_deg &&
-               aim_max_range == o.aim_max_range && aim_line_width == o.aim_line_width &&
-               aim_fire_btn == o.aim_fire_btn && aim_auto_s1 == o.aim_auto_s1 &&
-               aim_auto_s2 == o.aim_auto_s2 && aim_auto_s3 == o.aim_auto_s3 &&
-               aim_calib_drag == o.aim_calib_drag &&
-               room_show_badge == o.room_show_badge &&
-               aim_s1_x_norm == o.aim_s1_x_norm && aim_s1_y_norm == o.aim_s1_y_norm &&
-               aim_s2_x_norm == o.aim_s2_x_norm && aim_s2_y_norm == o.aim_s2_y_norm &&
-               aim_s3_x_norm == o.aim_s3_x_norm && aim_s3_y_norm == o.aim_s3_y_norm &&
-               aim_sp_x_norm == o.aim_sp_x_norm && aim_sp_y_norm == o.aim_sp_y_norm &&
-               aim_fire_x_norm == o.aim_fire_x_norm && aim_fire_y_norm == o.aim_fire_y_norm &&
-               aim_drag_px == o.aim_drag_px && aim_auto_hero == o.aim_auto_hero &&
-               aim_proj_speed == o.aim_proj_speed && aim_windup_ms == o.aim_windup_ms &&
+               ling_enabled == o.ling_enabled && ling_auto_dash == o.ling_auto_dash &&
+               ling_show_esp == o.ling_show_esp && ling_only_ling == o.ling_only_ling &&
+               ling_geo_fallback == o.ling_geo_fallback && ling_trigger_btn == o.ling_trigger_btn &&
+               ling_calib_drag == o.ling_calib_drag && ling_s2_x_norm == o.ling_s2_x_norm &&
+               ling_s2_y_norm == o.ling_s2_y_norm && ling_btn_x_norm == o.ling_btn_x_norm &&
+               ling_btn_y_norm == o.ling_btn_y_norm && ling_drag_px == o.ling_drag_px &&
+               ling_dash_delay_ms == o.ling_dash_delay_ms && ling_max_range == o.ling_max_range &&
+               ling_ult_delay_ms == o.ling_ult_delay_ms && ling_geo_radius == o.ling_geo_radius &&
+               ling_geo_angle_deg == o.ling_geo_angle_deg && room_show_badge == o.room_show_badge &&
                radar_enabled == o.radar_enabled && radar_align_box == o.radar_align_box &&
                radar_self_dot == o.radar_self_dot && radar_show_names == o.radar_show_names &&
                radar_show_minions == o.radar_show_minions && radar_flip_axis == o.radar_flip_axis &&
@@ -307,15 +279,15 @@ struct EnemySnap {
     int32_t     spell_id     = 0;
     bool        has_retri    = false;
     int32_t     hero_id      = 0;
-    bool        visible      = true;
-    bool        vis_blood    = false;
-    bool        vis_sight    = false;
-    bool        vis_rend     = false;
-    float       speed_mps    = 0.0f;
-    byte_mem::Vec3 pred_pos{};
-    float       pred_lead_s  = 0.0f;
-    bool        pred_in_rng  = false;
-    bool        has_pred     = false;
+};
+
+struct LingSwordSnap {
+    uint64_t       ent_ptr  = 0;
+    byte_mem::Vec3 world_pos{};
+    float          dist_m   = 0.0f;
+    int            order    = 0;     // 1..4 optimal traversal rank
+    bool           from_mem = false; // true=live memory entity, false=Ult geometric fallback
+    bool           in_range = false;
 };
 
 struct RoomPlayerSnap {
@@ -414,22 +386,16 @@ struct WorldSnapshot {
     bool     retri_contest_warn = false;
     bool     retri_contest_rdy  = false;
     std::string retri_contest_txt;
-    // Live JNI Aim Prediction snapshot
-    bool        aim_has_target  = false;
-    bool        aim_has_lead    = false;
-    uint64_t    aim_target_ptr  = 0;
-    std::string aim_target_name;
+    // Live Auto Ling Sword snapshot
+    int32_t     self_hero_id    = 0;
     std::string self_hero_name;
-    byte_mem::Vec3 aim_target_pos{};
-    byte_mem::Vec3 aim_pred_pos{};
-    float       aim_target_dist = 0.0f;
-    float       aim_target_lead = 0.0f;
-    float       aim_target_spd  = 0.0f;
-    int         aim_cast_count  = 0;
-    bool        aim_s1_ready    = true;
-    bool        aim_s2_ready    = true;
-    bool        aim_s3_ready    = true;
-    std::string aim_profile_txt = "SKILL";
+    bool        is_ling_hero    = false;
+    bool        ling_s2_ready   = true;
+    float       ling_s2_cd      = 0.0f;
+    float       ling_ult_cd     = 0.0f;
+    int         ling_dash_count = 0;
+    std::string ling_source_txt = "STANDBY";
+    std::vector<LingSwordSnap> ling_swords;
 
     // External Room Info snapshot (Draft/Loading + Live Battle)
     RoomInfoSnap room{};
@@ -472,18 +438,12 @@ struct DragCastTrace {
     int      used_slot = 8;
 };
 
-struct AimCastLogEntry {
+struct LingDashLogEntry {
     int32_t        seq       = 0;
-    int            slot      = 0;
-    char           src[8]    = "";
-    char           prof[20]  = "";
-    char           tgt[24]   = "";
+    char           src[10]   = "";
     byte_mem::Vec3 self_pos{};
-    byte_mem::Vec3 tgt_pos{};
-    byte_mem::Vec3 pred_pos{};
+    byte_mem::Vec3 sword_pos{};
     float          dist_m    = 0.0f;
-    float          vel_spd   = 0.0f;
-    float          lead_ms   = 0.0f;
     float          joy_x     = 0.0f;
     float          joy_y     = 0.0f;
     float          btn_x     = 0.0f;
@@ -583,19 +543,17 @@ struct EngineState {
     std::atomic<bool> dump_debug_req{false};
     std::atomic<bool> rescan_req{false};
     std::atomic<bool> test_tap_req{false};
-    std::atomic<int>  aim_fire_slot_req{-1}; // -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
-    std::atomic<int>  aim_test_slot_req{-1}; // -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
+    std::atomic<bool> ling_trigger_req{false}; // Manual 1-tap SWORD trigger or test geo spawn
+    std::atomic<bool> ling_test_s2_req{false}; // Test 1 S2 drag dash
     std::atomic<int>  bot_add_gold_req{0};
-
-
     std::atomic<bool> bot_reprobe_req{false};
 
-    // Non-blocking cast worker telemetry + Last-8-Casts Ring Buffer (for dc_m_diag.txt)
-    std::atomic<int>  aim_cast_total{0};
-    std::atomic<bool> aim_cast_busy{false};
+    // Non-blocking Ling S2 cast worker telemetry + Last-8-Dashes Ring Buffer
+    std::atomic<int>  ling_dash_total{0};
+    std::atomic<bool> ling_cast_busy{false};
     std::atomic<int>  tapper_max_slot{9};
     std::mutex        cast_log_mtx;
-    AimCastLogEntry   cast_log[8]{};
+    LingDashLogEntry  cast_log[8]{};
     int               cast_log_head  = 0;
     int               cast_log_count = 0;
 
@@ -686,41 +644,23 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "esp_offscreen=%d\n", c.esp_offscreen ? 1 : 0);
     std::fprintf(f, "esp_360_ring=%d\n", c.esp_360_ring ? 1 : 0);
     std::fprintf(f, "esp_cooldowns=%d\n", c.esp_cooldowns ? 1 : 0);
-    std::fprintf(f, "aim_enabled=%d\n", c.aim_enabled ? 1 : 0);
-    std::fprintf(f, "aim_target_nearest=%d\n", c.aim_target_nearest ? 1 : 0);
-    std::fprintf(f, "aim_near_circle=%d\n", c.aim_near_circle ? 1 : 0);
-    std::fprintf(f, "aim_visible_only=%d\n", c.aim_visible_only ? 1 : 0);
-    std::fprintf(f, "aim_all_enemies=%d\n", c.aim_all_enemies ? 1 : 0);
-    std::fprintf(f, "aim_skill_slot=%d\n", c.aim_skill_slot);
-    std::fprintf(f, "aim_use_s1=%d\n", c.aim_use_s1 ? 1 : 0);
-    std::fprintf(f, "aim_use_s2=%d\n", c.aim_use_s2 ? 1 : 0);
-    std::fprintf(f, "aim_use_s3=%d\n", c.aim_use_s3 ? 1 : 0);
-    std::fprintf(f, "aim_use_spell=%d\n", c.aim_use_spell ? 1 : 0);
-    std::fprintf(f, "aim_show_line=%d\n", c.aim_show_line ? 1 : 0);
-    std::fprintf(f, "aim_show_fov=%d\n", c.aim_show_fov ? 1 : 0);
-    std::fprintf(f, "aim_show_reticle=%d\n", c.aim_show_reticle ? 1 : 0);
-    std::fprintf(f, "aim_fov_deg=%.1f\n", c.aim_fov_deg);
-    std::fprintf(f, "aim_max_range=%.2f\n", c.aim_max_range);
-    std::fprintf(f, "aim_line_width=%.2f\n", c.aim_line_width);
-    std::fprintf(f, "aim_fire_btn=%d\n", c.aim_fire_btn ? 1 : 0);
-    std::fprintf(f, "aim_auto_s1=%d\n", c.aim_auto_s1 ? 1 : 0);
-    std::fprintf(f, "aim_auto_s2=%d\n", c.aim_auto_s2 ? 1 : 0);
-    std::fprintf(f, "aim_auto_s3=%d\n", c.aim_auto_s3 ? 1 : 0);
+    std::fprintf(f, "ling_enabled=%d\n", c.ling_enabled ? 1 : 0);
+    std::fprintf(f, "ling_auto_dash=%d\n", c.ling_auto_dash ? 1 : 0);
+    std::fprintf(f, "ling_show_esp=%d\n", c.ling_show_esp ? 1 : 0);
+    std::fprintf(f, "ling_only_ling=%d\n", c.ling_only_ling ? 1 : 0);
+    std::fprintf(f, "ling_geo_fallback=%d\n", c.ling_geo_fallback ? 1 : 0);
+    std::fprintf(f, "ling_trigger_btn=%d\n", c.ling_trigger_btn ? 1 : 0);
+    std::fprintf(f, "ling_s2_x_norm=%.4f\n", c.ling_s2_x_norm);
+    std::fprintf(f, "ling_s2_y_norm=%.4f\n", c.ling_s2_y_norm);
+    std::fprintf(f, "ling_btn_x_norm=%.4f\n", c.ling_btn_x_norm);
+    std::fprintf(f, "ling_btn_y_norm=%.4f\n", c.ling_btn_y_norm);
+    std::fprintf(f, "ling_drag_px=%d\n", c.ling_drag_px);
+    std::fprintf(f, "ling_dash_delay_ms=%d\n", c.ling_dash_delay_ms);
+    std::fprintf(f, "ling_max_range=%.2f\n", c.ling_max_range);
+    std::fprintf(f, "ling_ult_delay_ms=%d\n", c.ling_ult_delay_ms);
+    std::fprintf(f, "ling_geo_radius=%.2f\n", c.ling_geo_radius);
+    std::fprintf(f, "ling_geo_angle_deg=%.1f\n", c.ling_geo_angle_deg);
     std::fprintf(f, "room_show_badge=%d\n", c.room_show_badge ? 1 : 0);
-    std::fprintf(f, "aim_s1_x_norm=%.4f\n", c.aim_s1_x_norm);
-    std::fprintf(f, "aim_s1_y_norm=%.4f\n", c.aim_s1_y_norm);
-    std::fprintf(f, "aim_s2_x_norm=%.4f\n", c.aim_s2_x_norm);
-    std::fprintf(f, "aim_s2_y_norm=%.4f\n", c.aim_s2_y_norm);
-    std::fprintf(f, "aim_s3_x_norm=%.4f\n", c.aim_s3_x_norm);
-    std::fprintf(f, "aim_s3_y_norm=%.4f\n", c.aim_s3_y_norm);
-    std::fprintf(f, "aim_sp_x_norm=%.4f\n", c.aim_sp_x_norm);
-    std::fprintf(f, "aim_sp_y_norm=%.4f\n", c.aim_sp_y_norm);
-    std::fprintf(f, "aim_fire_x_norm=%.4f\n", c.aim_fire_x_norm);
-    std::fprintf(f, "aim_fire_y_norm=%.4f\n", c.aim_fire_y_norm);
-    std::fprintf(f, "aim_drag_px=%d\n", c.aim_drag_px);
-    std::fprintf(f, "aim_auto_hero=%d\n", c.aim_auto_hero ? 1 : 0);
-    std::fprintf(f, "aim_proj_speed=%.2f\n", c.aim_proj_speed);
-    std::fprintf(f, "aim_windup_ms=%d\n", c.aim_windup_ms);
     std::fprintf(f, "esp_jungle_callout=%d\n", c.esp_jungle_callout ? 1 : 0);
     std::fprintf(f, "esp_boss_only=%d\n", c.esp_boss_only ? 1 : 0);
     std::fprintf(f, "radar_enabled=%d\n", c.radar_enabled ? 1 : 0);
@@ -789,41 +729,23 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "esp_offscreen") c.esp_offscreen = (iv != 0);
         else if (k == "esp_360_ring") c.esp_360_ring = (iv != 0);
         else if (k == "esp_cooldowns") c.esp_cooldowns = (iv != 0);
-        else if (k == "aim_enabled") c.aim_enabled = (iv != 0);
-        else if (k == "aim_target_nearest") c.aim_target_nearest = (iv != 0);
-        else if (k == "aim_near_circle") c.aim_near_circle = (iv != 0);
-        else if (k == "aim_visible_only" && ver >= 208) c.aim_visible_only = (iv != 0);
-        else if (k == "aim_all_enemies") c.aim_all_enemies = (iv != 0);
-        else if (k == "aim_skill_slot") c.aim_skill_slot = std::clamp(iv, 0, 2);
-        else if (k == "aim_use_s1") c.aim_use_s1 = (iv != 0);
-        else if (k == "aim_use_s2") c.aim_use_s2 = (iv != 0);
-        else if (k == "aim_use_s3") c.aim_use_s3 = (iv != 0);
-        else if (k == "aim_use_spell") c.aim_use_spell = (iv != 0);
-        else if (k == "aim_show_line") c.aim_show_line = (iv != 0);
-        else if (k == "aim_show_fov") c.aim_show_fov = (iv != 0);
-        else if (k == "aim_show_reticle") c.aim_show_reticle = (iv != 0);
-        else if (k == "aim_fov_deg" && ver >= 207) c.aim_fov_deg = std::clamp(fv, 90.0f, 360.0f);
-        else if (k == "aim_max_range") c.aim_max_range = std::clamp(fv, 6.0f, 30.0f);
-        else if (k == "aim_line_width") c.aim_line_width = std::clamp(fv, 1.5f, 6.0f);
-        else if (k == "aim_fire_btn" && ver >= 205) c.aim_fire_btn = (iv != 0);
-        else if (k == "aim_auto_s1") c.aim_auto_s1 = (iv != 0);
-        else if (k == "aim_auto_s2") c.aim_auto_s2 = (iv != 0);
-        else if (k == "aim_auto_s3") c.aim_auto_s3 = (iv != 0);
+        else if (k == "ling_enabled") c.ling_enabled = (iv != 0);
+        else if (k == "ling_auto_dash") c.ling_auto_dash = (iv != 0);
+        else if (k == "ling_show_esp") c.ling_show_esp = (iv != 0);
+        else if (k == "ling_only_ling") c.ling_only_ling = (iv != 0);
+        else if (k == "ling_geo_fallback") c.ling_geo_fallback = (iv != 0);
+        else if (k == "ling_trigger_btn") c.ling_trigger_btn = (iv != 0);
+        else if (k == "ling_s2_x_norm") c.ling_s2_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "ling_s2_y_norm") c.ling_s2_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "ling_btn_x_norm") c.ling_btn_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "ling_btn_y_norm") c.ling_btn_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "ling_drag_px") c.ling_drag_px = std::clamp(iv, 60, 180);
+        else if (k == "ling_dash_delay_ms") c.ling_dash_delay_ms = std::clamp(iv, 40, 300);
+        else if (k == "ling_max_range") c.ling_max_range = std::clamp(fv, 4.0f, 9.5f);
+        else if (k == "ling_ult_delay_ms") c.ling_ult_delay_ms = std::clamp(iv, 1000, 2000);
+        else if (k == "ling_geo_radius") c.ling_geo_radius = std::clamp(fv, 3.2f, 5.5f);
+        else if (k == "ling_geo_angle_deg") c.ling_geo_angle_deg = std::clamp(fv, 0.0f, 90.0f);
         else if (k == "room_show_badge") c.room_show_badge = (iv != 0);
-        else if (k == "aim_s1_x_norm" && ver >= 205) c.aim_s1_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s1_y_norm" && ver >= 205) c.aim_s1_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s2_x_norm" && ver >= 205) c.aim_s2_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s2_y_norm" && ver >= 205) c.aim_s2_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s3_x_norm" && ver >= 205) c.aim_s3_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_s3_y_norm" && ver >= 205) c.aim_s3_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_sp_x_norm" && ver >= 205) c.aim_sp_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_sp_y_norm" && ver >= 205) c.aim_sp_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_fire_x_norm" && ver >= 205) c.aim_fire_x_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_fire_y_norm" && ver >= 205) c.aim_fire_y_norm = std::clamp(fv, 0.05f, 0.98f);
-        else if (k == "aim_drag_px") c.aim_drag_px = std::clamp(iv, 60, 200);
-        else if (k == "aim_auto_hero") c.aim_auto_hero = (iv != 0);
-        else if (k == "aim_proj_speed") c.aim_proj_speed = std::clamp(fv, 6.0f, 35.0f);
-        else if (k == "aim_windup_ms") c.aim_windup_ms = std::clamp(iv, 0, 850);
         else if (k == "esp_jungle_callout") c.esp_jungle_callout = (iv != 0);
         else if (k == "esp_boss_only") c.esp_boss_only = (iv != 0);
         else if (k == "radar_enabled") c.radar_enabled = (iv != 0);
@@ -857,7 +779,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     }
     c.menu_open = false;
     c.retri_calib_drag = false;
-    c.aim_calib_drag = false;
+    c.ling_calib_drag = false;
     // Safety-first: never auto-arm memory-write bot tools on cold boot
     c.bot_one_hit = false;
     c.bot_god_mode = false;
@@ -1086,7 +1008,7 @@ public:
     // Smooth atomic directional drag-cast for MLBB skillshots (Press -> 4-step drag -> Release)
     bool DragCastNormalized(float btn_x_norm, float btn_y_norm,
                             float dir_sx, float dir_sy, float drag_px, int mt_slot = 8,
-                            DragCastTrace* out_trace = nullptr) {
+                            DragCastTrace* out_trace = nullptr, bool fast_ling = false) {
         if (!EnsureOpen()) return false;
         const float sw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
         const float sh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
@@ -1157,7 +1079,7 @@ public:
         push_ev(EV_SYN, SYN_REPORT, 0);
         if (!write_pkt(evs, n)) return false;
 
-        ::usleep(16000);
+        ::usleep(fast_ling ? 12000 : 16000);
 
         // Clamp drag radius so DragCast NEVER enters MLBB's top-right X Cancel circle (y < 0.32)!
         float eff_drag = std::clamp(drag_px, 55.0f, 180.0f);
@@ -1166,11 +1088,15 @@ public:
             eff_drag = std::min(eff_drag, max_up / (-uy_dir));
         }
 
-        // 2. Smooth 4-step directional drag outward along exact isotropic aim vector
+        // 2. Smooth directional drag outward along exact isotropic aim vector
         const float dx_norm = (ux_dir * eff_drag) / sw;
         const float dy_norm = (uy_dir * eff_drag) / sh;
-        const float steps[4] = { 0.30f, 0.62f, 0.88f, 1.00f };
-        for (float t : steps) {
+        const float steps_fast[2] = { 0.52f, 1.00f };
+        const float steps_norm[4] = { 0.30f, 0.62f, 0.88f, 1.00f };
+        const float* sp = fast_ling ? steps_fast : steps_norm;
+        const int    sc = fast_ling ? 2 : 4;
+        for (int si = 0; si < sc; ++si) {
+            const float t = sp[si];
             int rxt = 0, ryt = 0;
             scr_to_raw(btn_x_norm + dx_norm * t, btn_y_norm + dy_norm * t, rxt, ryt);
             if (out_trace) { out_trace->raw1_x = rxt; out_trace->raw1_y = ryt; }
@@ -1181,9 +1107,9 @@ public:
             if (is_phys_) push_ev(EV_ABS, ABS_MT_SLOT, std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7));
             push_ev(EV_SYN, SYN_REPORT, 0);
             write_pkt(evs, n);
-            ::usleep(10000);
+            ::usleep(fast_ling ? 6000 : 10000);
         }
-        ::usleep(12000);
+        ::usleep(fast_ling ? 8000 : 12000);
 
         // 3. Atomic UP (fires skillshot!)
         const bool sdown = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
@@ -2083,19 +2009,8 @@ static HeroCooldowns ReadHeroCooldowns(const byte_mem::Client& cli, uint64_t her
 }
 
 // =========================================================================
-// Exact Port of jni/MLBB_AutoSkill.h Aim Prediction Logic (External Read-Only)
+// Hero/Spell Tables + Smooth Pos + Auto Ling Sword Tracker (Zero Hooks!)
 // =========================================================================
-struct SkillPredProfile {
-    float       speed      = 18.0f;
-    float       windup_sec = 0.14f;
-    float       max_range  = 16.0f;
-    float       max_lead   = 0.90f;
-    bool        instant    = false;
-    bool        is_global  = false;
-    bool        skip_dash  = false;
-    const char* label      = "SKILL";
-};
-
 static const char* LookupHeroNameById(uint32_t id) {
     switch (id) {
         case 1: return "Miya";        case 2: return "Balmond";      case 3: return "Saber";
@@ -2163,72 +2078,6 @@ static const char* GetBattleSpellShortName(int32_t spell_id) {
     }
 }
 
-// Exact port of jni/MLBB_AutoSkill.h::ClassifySkill (per-hero + per-skill slot ballistics)
-static SkillPredProfile ResolveJniSkillProfile(int32_t hero_id, int skill_slot, int32_t self_spell,
-                                               const OverlayConfig& cfg) {
-    if (!cfg.aim_auto_hero) {
-        SkillPredProfile m{};
-        m.speed      = std::clamp(cfg.aim_proj_speed, 6.0f, 35.0f);
-        m.windup_sec = std::clamp(static_cast<float>(cfg.aim_windup_ms) * 0.001f, 0.0f, 0.85f);
-        m.max_range  = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
-        m.max_lead   = 1.60f;
-        m.label      = "MANUAL";
-        return m;
-    }
-    if (skill_slot == 3) {
-        if (self_spell == 20160) return { 22.0f, 0.16f, 160.0f, 2.20f, false, true,  false, "FLAMESHOT" };
-        if (self_spell == 20010) return { 99.0f, 0.05f,   4.6f, 0.10f, true,  false, false, "EXECUTE"   };
-        return { 20.0f, 0.12f, std::clamp(cfg.aim_max_range, 6.0f, 30.0f), 0.75f, false, false, false, "SPELL" };
-    }
-    const bool isS1 = (skill_slot == 0);
-    const bool isS2 = (skill_slot == 1);
-    const bool isS3 = (skill_slot == 2);
-
-    if (hero_id == 115) { // Xavier
-        if (isS3) return { 120.0f, 0.82f, 160.0f, 1.35f, true,  true,  false, "XAVIER-ULT" };
-        if (isS2) return {  40.0f, 0.22f,   9.5f, 0.65f, false, false, false, "XAVIER-S2"  };
-        return           {  18.0f, 0.18f,  11.5f, 0.90f, false, false, false, "XAVIER-S1"  };
-    }
-    if (hero_id == 63) { // Selena
-        return           {  12.5f, 0.22f,  24.0f, 1.65f, false, false, false, "SELENA-ARROW" };
-    }
-    if (hero_id == 71) { // Kimmy
-        if (isS2) return {  24.0f, 0.16f,  10.5f, 0.75f, false, false, false, "KIMMY-S2"  };
-        if (isS3) return {  16.0f, 0.26f,  14.5f, 1.10f, false, false, false, "KIMMY-ULT" };
-        return           {  20.0f, 0.04f,   8.2f, 0.55f, false, false, false, "KIMMY-GUN" };
-    }
-    if (hero_id == 10 && isS1)  return { 14.5f, 0.20f, 11.0f, 1.05f, false, false, false, "FRANCO-HOOK" };
-    if (hero_id == 31 && isS3)  return { 20.0f, 0.28f,160.0f, 2.40f, false, true,  false, "MOSKOV-ULT"  };
-    if (hero_id == 18 && isS3)  return { 80.0f, 0.45f, 16.5f, 0.85f, true,  false, false, "LAYLA-ULT"   };
-    if (hero_id == 120) { // Novaria
-        if (isS3) return {  18.0f, 0.24f,  22.0f, 1.30f, false, false, false, "NOVARIA-ULT" };
-        return           {  21.0f, 0.18f,  19.0f, 1.25f, false, false, false, "NOVARIA-S2"  };
-    }
-    if (hero_id == 56)  return { 21.0f, 0.12f, 10.5f, 0.80f, false, false, false, "GUSION-S1"  };
-    if (hero_id == 79)  return { 22.0f, 0.10f, 10.5f, 0.70f, false, false, false, "GRANGER-S1" };
-    if (hero_id == 105) return { 24.0f, 0.12f, 13.5f, 0.85f, false, false, false, "BEATRIX"    };
-    if (hero_id == 25)  return { 17.5f, 0.12f,  9.5f, 0.75f, false, false, false, "KAGURA-S1"  };
-    if (hero_id == 23)  return { 16.0f, 0.18f, 11.5f, 0.90f, false, false, false, "GORD-S1"    };
-    if (hero_id == 5)   return { 17.5f, 0.16f, 10.5f, 0.80f, false, false, false, "NANA-S1"    };
-    if (hero_id == 91)  return { 22.0f, 0.24f, 11.5f, 0.85f, false, false, false, "CECILION"   };
-    if (hero_id == 13)  return { 22.0f, 0.14f, 11.0f, 0.75f, false, false, false, "CLINT"      };
-    if (hero_id == 57)  return { 18.0f, 0.16f, 11.5f, 0.85f, false, false, false, "VALIR-S1"   };
-    if (hero_id == 61)  return { 20.0f, 0.14f, 12.0f, 0.85f, false, false, false, "CHANGE"     };
-    if (self_spell == 20160 && isS3) return { 22.0f, 0.16f, 160.0f, 2.20f, false, true, false, "FLAMESHOT" };
-
-    // Exact JNI dash-skip list so Auto-Skill never dashes you into towers/enemies
-    if ((hero_id == 32 && isS3) || (hero_id == 63 && isS3) || (hero_id == 71 && isS1) ||
-        (hero_id == 31 && isS1) || (hero_id == 79 && isS2) || (hero_id == 65 && isS2) ||
-        (hero_id == 105 && isS2) || (hero_id == 73 && isS2) || (hero_id == 47 && isS1) ||
-        (hero_id == 26 && isS2) || (hero_id == 21 && isS2) || (hero_id == 17 && isS2) ||
-        (hero_id == 84 && (isS1 || isS2))) {
-        return { 18.0f, 0.14f, std::clamp(cfg.aim_max_range, 6.0f, 30.0f), 0.75f, false, false, true, "DASH-SKIP" };
-    }
-
-    return { 18.0f, 0.14f, std::clamp(cfg.aim_max_range, 6.0f, 30.0f), 0.90f, false, false, false, "SKILL" };
-}
-
-// Exact port of jni/MLBB_AutoSkill.h::ReadSmoothEntityPos
 static bool ReadSmoothEntityPos(const byte_mem::Client& cli, uint64_t ent, byte_mem::Vec3& out_pos) {
     byte_mem::Vec3 cache_pos{}, unity_pos{};
     if (!cli.Read(ent + mlbb::ShowEntity::kCachePosition, cache_pos) ||
@@ -2246,159 +2095,237 @@ static bool ReadSmoothEntityPos(const byte_mem::Client& cli, uint64_t ent, byte_
     return true;
 }
 
-// Exact port of jni/MLBB_AutoSkill.h::IsEntityVisible
-static bool IsJniEntityVisible(const byte_mem::Client& cli, uint64_t ent,
-                               bool& out_blood, bool& out_sight, bool& out_rend) {
-    out_blood = out_sight = out_rend = false;
-    cli.Read<bool>(ent + mlbb_ext::kUnityBloodVisible, out_blood);
-    cli.Read<bool>(ent + mlbb::ShowEntity::kCanSight, out_sight);
-    cli.Read<bool>(ent + mlbb::ShowEntity::kRendererVisible, out_rend);
-    return out_blood || out_sight || out_rend;
-}
+struct LingSwordTracker {
+    bool    ult_was_ready   = false;
+    bool    ult_inited      = false;
+    bool    ult_pending_lnd = false;
+    int64_t ult_cast_ms     = 0;
+    int64_t geo_expire_ms   = 0;
+    struct GeoSword { byte_mem::Vec3 pos{}; bool collected = false; };
+    GeoSword geo[4]{};
+    bool    geo_active      = false;
 
-struct EnemyVelTrack {
-    byte_mem::Vec3 sample_pos{};
-    float vx = 0.0f;
-    float vz = 0.0f;
-    float last_fx = 0.0f;
-    float last_fz = 0.0f;
-    float last_spd = 0.0f;
-    int64_t sample_ms = 0;
-    bool initialized = false;
-};
-static std::unordered_map<uint64_t, EnemyVelTrack> g_vel_tracks;
+    // Auto-discovered BattleManager extra list cache (if swords live outside kShowMonsters)
+    uint64_t discovered_bm_list_off = 0;
+    uint64_t discovered_pos_off     = 0;
+    int64_t  last_extra_probe_ms    = 0;
 
-static void SolveJniInterceptFromVel(const byte_mem::Vec3& self_pos, const byte_mem::Vec3& cur_pos,
-                                     float fx, float fz, const SkillPredProfile& prof,
-                                     byte_mem::Vec3& out_pred, float& out_lead_sec, bool& out_in_rng) {
-    const float spd  = std::hypot(fx, fz);
-    const float dist = std::hypot(cur_pos.x - self_pos.x, cur_pos.z - self_pos.z);
+    // Recently dashed memory sword cooldown (prevents double-dashing same sword while animating)
+    uint64_t last_dashed_ptr = 0;
+    int64_t  last_dashed_ms  = 0;
 
-    if (spd < 0.20f) {
-        out_pred     = cur_pos;
-        out_lead_sec = 0.0f;
-        out_in_rng   = (dist <= prof.max_range);
-        return;
+    void Reset() {
+        ult_was_ready = ult_inited = ult_pending_lnd = geo_active = false;
+        ult_cast_ms = geo_expire_ms = last_extra_probe_ms = last_dashed_ms = 0;
+        discovered_bm_list_off = discovered_pos_off = last_dashed_ptr = 0;
+        for (int i = 0; i < 4; ++i) geo[i] = GeoSword{};
     }
 
-    const float delay_sec = prof.windup_sec + 0.055f;
-    float total_t = 0.0f;
-    if (prof.instant) {
-        total_t = delay_sec + (dist / 140.0f);
-    } else {
-        const float s  = std::max(4.0f, prof.speed);
-        const float rx = (cur_pos.x + fx * delay_sec) - self_pos.x;
-        const float rz = (cur_pos.z + fz * delay_sec) - self_pos.z;
-        const float a  = (fx * fx + fz * fz) - (s * s);
-        const float b  = 2.0f * (rx * fx + rz * fz);
-        const float c  = rx * rx + rz * rz;
-        float t_flight = 0.0f;
-        if (std::fabs(a) < 1e-4f) {
-            if (std::fabs(b) > 1e-4f) t_flight = -c / b;
-        } else {
-            const float disc = b * b - 4.0f * a * c;
-            if (disc >= 0.0f) {
-                const float sq = std::sqrt(disc);
-                const float t1 = (-b - sq) / (2.0f * a);
-                const float t2 = (-b + sq) / (2.0f * a);
-                if (t1 > 0.0f && t2 > 0.0f) t_flight = std::min(t1, t2);
-                else if (t1 > 0.0f)         t_flight = t1;
-                else if (t2 > 0.0f)         t_flight = t2;
-            }
+    void SpawnGeoCross(const byte_mem::Vec3& center, float radius, float angle_deg, int64_t now_ms) {
+        const float base_rad = angle_deg * 0.0174532925f;
+        for (int i = 0; i < 4; ++i) {
+            const float a = base_rad + static_cast<float>(i) * 1.5707963268f;
+            geo[i].pos = byte_mem::Vec3{ center.x + std::cos(a) * radius, center.y, center.z + std::sin(a) * radius };
+            geo[i].collected = false;
         }
-        if (t_flight <= 0.0f) t_flight = std::sqrt(std::max(0.0f, c)) / s;
-        total_t = t_flight + delay_sec;
+        geo_active = true;
+        geo_expire_ms = now_ms + 8200; // Tempest of Blades swords last 8s
     }
+};
 
-    total_t      = std::clamp(total_t, 0.0f, prof.max_lead);
-    out_lead_sec = total_t;
-    out_pred     = byte_mem::Vec3{ cur_pos.x + fx * total_t, cur_pos.y, cur_pos.z + fz * total_t };
-    out_in_rng   = (std::hypot(out_pred.x - self_pos.x, out_pred.z - self_pos.z) <= prof.max_range);
+static bool ContainsSwordKeyword(const std::string& s) {
+    if (s.empty()) return false;
+    std::string low = s;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return low.find("sword") != std::string::npos ||
+           low.find("blade") != std::string::npos ||
+           low.find("ling")  != std::string::npos ||
+           low.find("jian")  != std::string::npos ||
+           low.find("84")    != std::string::npos;
 }
 
-// Exact port of jni/MLBB_AutoSkill.h::UpdateAndGetVelocity + SolveAutoIntercept!
-static bool ComputeJniSkillLead(uint64_t hero_ptr, const byte_mem::Vec3& cur_pos,
-                                const byte_mem::Vec3& move_dir, bool has_mdir,
-                                const byte_mem::Vec3& self_pos, int64_t now_ms,
-                                const SkillPredProfile& prof,
-                                byte_mem::Vec3& out_pred, float& out_lead_sec,
-                                float& out_speed_mps, bool& out_in_rng) {
-    out_lead_sec = 0.0f;
-    out_speed_mps = 0.0f;
-    out_in_rng = false;
+// Scans BattleManager::kShowMonsters (+0x78) AND optional extra BattleManager lists for Ling's 4 active swords!
+static void DetectLingSwords(const byte_mem::Client& cli, uint64_t bm, uint64_t local_player,
+                             int32_t local_camp, const byte_mem::Vec3& self_pos,
+                             const std::vector<uint64_t>& monster_ptrs,
+                             const std::vector<EnemySnap>& enemies,
+                             const OverlayConfig& cfg, int64_t now_ms,
+                             LingSwordTracker& lt, std::vector<LingSwordSnap>& out_swords,
+                             std::string& out_source) {
+    out_swords.clear();
+    out_source = "STANDBY";
 
-    auto& vt = g_vel_tracks[hero_ptr];
-    if (!vt.initialized) {
-        vt.initialized = true;
-        vt.sample_pos  = cur_pos;
-        vt.sample_ms   = now_ms;
-        vt.vx = 0.0f; vt.vz = 0.0f;
-    } else if (now_ms > vt.sample_ms) {
-        const float dt = static_cast<float>(now_ms - vt.sample_ms) * 0.001f;
-        if (dt >= 0.040f) {
-            if (dt < 0.60f) {
-                const float ivx = (cur_pos.x - vt.sample_pos.x) / dt;
-                const float ivz = (cur_pos.z - vt.sample_pos.z) / dt;
-                const float spd = std::hypot(ivx, ivz);
-                if (spd < 28.0f) {
-                    if (spd < 0.18f) {
-                        vt.vx *= 0.25f;
-                        vt.vz *= 0.25f;
-                    } else {
-                        vt.vx = vt.vx * 0.35f + ivx * 0.65f;
-                        vt.vz = vt.vz * 0.35f + ivz * 0.65f;
+    // Pass 1: Live player-owned / summon entities in BattleManager::kShowMonsters (+0x78)
+    for (uint64_t ent : monster_ptrs) {
+        if (!IsValidPtr(ent) || ent == local_player) continue;
+        bool dead = false;
+        if (cli.Read<bool>(ent + mlbb::ShowEntity::kDeath, dead) && dead) continue;
+
+        bool is_sol = false, is_bld = false, is_twr = false, is_mtwr = false, is_cat = false, is_wild = false;
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsSoldier,     is_sol);
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsBuilding,    is_bld);
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsTower,       is_twr);
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsMainTower,   is_mtwr);
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsCatapult,    is_cat);
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsWildMonster, is_wild);
+        if (is_sol || is_bld || is_twr || is_mtwr || is_cat || is_wild) continue;
+
+        uint64_t owner = 0;
+        bool is_sum = false, is_psum = false;
+        int32_t camp = 0;
+        cli.Read<uint64_t>(ent + mlbb::ShowEntity::kOwner, owner);
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsSummons, is_sum);
+        cli.Read<bool>(ent + mlbb::ShowEntity::kIsPlayerSummons, is_psum);
+        cli.Read<int32_t>(ent + mlbb::ShowEntity::kEntityCampType, camp);
+        owner = byte_mem::Client::UntagUserPtr(owner);
+
+        const bool owned_by_me = (owner != 0ULL && owner == local_player);
+        const bool same_camp_sum = (is_psum || is_sum) && (local_camp == 0 || camp == local_camp || camp == 0);
+        if (!owned_by_me && !same_camp_sum) continue;
+
+        byte_mem::Vec3 pos{};
+        if (!ReadSmoothEntityPos(cli, ent, pos)) continue;
+        const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
+        if (dist < 0.75f || dist > 14.5f) continue;
+
+        LingSwordSnap sw{};
+        sw.ent_ptr   = ent;
+        sw.world_pos = pos;
+        sw.dist_m    = dist;
+        sw.from_mem  = true;
+        sw.in_range  = (dist <= cfg.ling_max_range);
+        out_swords.push_back(sw);
+        if (out_swords.size() >= 6U) break;
+    }
+
+    if (!out_swords.empty()) {
+        lt.geo_active = false;
+        out_source = "MEM (ShowMonsters)";
+    }
+
+    // Pass 2: Extra BattleManager List<T> scanner (catches ShowBullet / ShowTrap / ShowSkillSword if not in ShowMonsters)
+    if (out_swords.empty() && IsValidPtr(bm) &&
+        (lt.discovered_bm_list_off != 0ULL || (now_ms - lt.ult_cast_ms < 9500 && now_ms - lt.last_extra_probe_ms >= 350))) {
+        auto try_bm_list = [&](uint64_t list_off, uint64_t forced_pos_off) -> bool {
+            uint64_t lobj = 0;
+            if (!cli.Read<uint64_t>(bm + list_off, lobj) || !IsValidPtr(lobj)) return false;
+            std::vector<uint64_t> items;
+            ReadMonoPointerList(cli, lobj, items, 48);
+            if (items.empty() || items.size() > 36U) return false;
+
+            const uint64_t pos_cands[6] = {
+                mlbb::ShowEntity::kCachePosition, mlbb::ShowEntity::kUnityCachePosition,
+                0x20ULL, 0x28ULL, 0x30ULL, 0x40ULL
+            };
+            const int n_pc = (forced_pos_off != 0ULL) ? 1 : 6;
+            for (int pi = 0; pi < n_pc; ++pi) {
+                const uint64_t poff = (forced_pos_off != 0ULL) ? forced_pos_off : pos_cands[pi];
+                std::vector<LingSwordSnap> found;
+                for (uint64_t it : items) {
+                    if (!IsValidPtr(it) || it == local_player) continue;
+                    byte_mem::Vec3 p{};
+                    if (!cli.Read(it + poff, p) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+                    if (std::fabs(p.y - self_pos.y) > 3.5f) continue;
+                    const float d = std::hypot(p.x - self_pos.x, p.z - self_pos.z);
+                    if (d < 0.8f || d > 11.5f) continue;
+                    LingSwordSnap sw{};
+                    sw.ent_ptr = it; sw.world_pos = p; sw.dist_m = d;
+                    sw.from_mem = true; sw.in_range = (d <= cfg.ling_max_range);
+                    found.push_back(sw);
+                }
+                if (found.size() >= 1U && found.size() <= 4U) {
+                    uint64_t kls = 0, np = 0;
+                    std::string cn;
+                    if (cli.Read<uint64_t>(found[0].ent_ptr, kls) && IsValidPtr(kls) &&
+                        cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(kls) + mlbb::Il2Cpp::kClassNameOff, np)) {
+                        cn = ReadCString(cli, np, 32);
+                    }
+                    if (forced_pos_off != 0ULL || ContainsSwordKeyword(cn) ||
+                        cn.find("Bullet") != std::string::npos || cn.find("Trap") != std::string::npos ||
+                        cn.find("Skill")  != std::string::npos || cn.find("Effect") != std::string::npos) {
+                        lt.discovered_bm_list_off = list_off;
+                        lt.discovered_pos_off     = poff;
+                        out_swords = std::move(found);
+                        char sb[48];
+                        std::snprintf(sb, sizeof(sb), "MEM (BM+0x%llX)", static_cast<unsigned long long>(list_off));
+                        out_source = sb;
+                        lt.geo_active = false;
+                        return true;
                     }
                 }
-            } else {
-                vt.vx = 0.0f; vt.vz = 0.0f;
             }
-            vt.sample_pos = cur_pos;
-            vt.sample_ms  = now_ms;
+            return false;
+        };
+
+        if (lt.discovered_bm_list_off != 0ULL) {
+            try_bm_list(lt.discovered_bm_list_off, lt.discovered_pos_off);
+        } else {
+            lt.last_extra_probe_ms = now_ms;
+            for (uint64_t off = 0x10ULL; off <= 0x200ULL; off += 8ULL) {
+                if (off == mlbb::BattleManager::kShowPlayers ||
+                    off == mlbb::BattleManager::kShowMonsters ||
+                    off == mlbb::BattleManager::kLocalShowPlayers) continue;
+                if (try_bm_list(off, 0ULL)) break;
+            }
         }
     }
 
-    const float meas_spd = std::hypot(vt.vx, vt.vz);
-    float fx = vt.vx, fz = vt.vz;
-    if (has_mdir && meas_spd > 0.35f) {
-        const float dlen = std::hypot(move_dir.x, move_dir.z);
-        if (dlen > 0.10f && dlen < 10.0f) {
-            fx = vt.vx * 0.78f + (move_dir.x / dlen) * meas_spd * 0.22f;
-            fz = vt.vz * 0.78f + (move_dir.z / dlen) * meas_spd * 0.22f;
+    // Pass 3: Ult-triggered 4-sword geometric fallback (when enabled & no live memory swords yet)
+    if (out_swords.empty() && cfg.ling_geo_fallback && lt.geo_active) {
+        if (now_ms > lt.geo_expire_ms) {
+            lt.geo_active = false;
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                if (lt.geo[i].collected) continue;
+                const float d = std::hypot(lt.geo[i].pos.x - self_pos.x, lt.geo[i].pos.z - self_pos.z);
+                if (d <= 1.55f) {
+                    lt.geo[i].collected = true;
+                    continue;
+                }
+                LingSwordSnap sw{};
+                sw.ent_ptr   = static_cast<uint64_t>(i + 1); // 1..4 virtual ID
+                sw.world_pos = lt.geo[i].pos;
+                sw.dist_m    = d;
+                sw.from_mem  = false;
+                sw.in_range  = (d <= cfg.ling_max_range);
+                out_swords.push_back(sw);
+            }
+            if (out_swords.empty()) lt.geo_active = false;
+            else out_source = "GEO (Ult Cross)";
         }
-    } else if (meas_spd < 0.18f) {
-        fx = 0.0f; fz = 0.0f;
     }
 
-    vt.last_fx = fx;
-    vt.last_fz = fz;
-    vt.last_spd = std::hypot(fx, fz);
-    out_speed_mps = vt.last_spd;
+    if (out_swords.empty()) return;
 
-    SolveJniInterceptFromVel(self_pos, cur_pos, fx, fz, prof, out_pred, out_lead_sec, out_in_rng);
-    return true;
-}
-
-static bool ComputePerSlotIntercept(uint64_t hero_ptr, const byte_mem::Vec3& cur_pos,
-                                    const byte_mem::Vec3& self_pos, const SkillPredProfile& prof,
-                                    byte_mem::Vec3& out_pred, float& out_lead_sec, float& out_spd) {
-    float fx = 0.0f, fz = 0.0f;
-    out_spd = 0.0f;
-    auto it = g_vel_tracks.find(hero_ptr);
-    if (it != g_vel_tracks.end() && it->second.initialized) {
-        fx = it->second.last_fx;
-        fz = it->second.last_fz;
-        out_spd = it->second.last_spd;
+    // Order swords greedily: start at self_pos -> pick nearest unvisited sword (slight preference toward nearest enemy!)
+    byte_mem::Vec3 en_ref = self_pos;
+    bool has_en_ref = false;
+    float best_ed = 14.0f;
+    for (const auto& e : enemies) {
+        if (e.dist_m < best_ed) { best_ed = e.dist_m; en_ref = e.world_pos; has_en_ref = true; }
     }
-    bool dummy_rng = false;
-    SolveJniInterceptFromVel(self_pos, cur_pos, fx, fz, prof, out_pred, out_lead_sec, dummy_rng);
-    return true;
-}
 
-// Exact port of jni/MLBB_AutoSkill.h::ScoreEnemyTarget
-static float ScoreJniEnemyTarget(const EnemySnap& e, bool nearest_mode, float dist_weight = 0.16f) {
-    if (nearest_mode) return -e.dist_m;
-    const float hp_ratio = static_cast<float>(e.hp) / static_cast<float>(std::max(1, e.hp_max));
-    return (1.0f - hp_ratio) * 3.5f - e.dist_m * dist_weight;
+    std::vector<LingSwordSnap> ordered;
+    ordered.reserve(out_swords.size());
+    std::vector<bool> used(out_swords.size(), false);
+    byte_mem::Vec3 cur = self_pos;
+    for (size_t step = 0; step < out_swords.size(); ++step) {
+        int best_i = -1;
+        float best_sc = FLT_MAX;
+        for (size_t i = 0; i < out_swords.size(); ++i) {
+            if (used[i]) continue;
+            const float d_cur = std::hypot(out_swords[i].world_pos.x - cur.x, out_swords[i].world_pos.z - cur.z);
+            const float d_en  = has_en_ref ? std::hypot(out_swords[i].world_pos.x - en_ref.x, out_swords[i].world_pos.z - en_ref.z) : 0.0f;
+            const float sc = d_cur + d_en * 0.12f;
+            if (sc < best_sc) { best_sc = sc; best_i = static_cast<int>(i); }
+        }
+        if (best_i < 0) break;
+        used[static_cast<size_t>(best_i)] = true;
+        out_swords[static_cast<size_t>(best_i)].order = static_cast<int>(step) + 1;
+        cur = out_swords[static_cast<size_t>(best_i)].world_pos;
+        ordered.push_back(out_swords[static_cast<size_t>(best_i)]);
+    }
+    out_swords.swap(ordered);
 }
 
 // =========================================================================
@@ -3979,7 +3906,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.3) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.4) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -4017,13 +3944,19 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                  g_eng.display_rot.load(std::memory_order_relaxed), g_eng.touch_rot_override.load(std::memory_order_relaxed),
                  g_eng.tapper_max_slot.load(std::memory_order_relaxed),
                  g_eng.screen_w.load(std::memory_order_relaxed), g_eng.screen_h.load(std::memory_order_relaxed));
-    std::fprintf(f, "AimPred: hasTarget=%d tgt='%s' dist=%.1fm spd=%.2fm/s lead=%.0fms prof='%s' selfHero='%s' casts=%d busy=%d\n",
-                 ws.aim_has_target ? 1 : 0, ws.aim_target_name.c_str(),
-                 ws.aim_target_dist, ws.aim_target_spd, ws.aim_target_lead * 1000.0f,
-                 ws.aim_profile_txt.c_str(), ws.self_hero_name.c_str(), ws.aim_cast_count,
-                 g_eng.aim_cast_busy.load(std::memory_order_relaxed) ? 1 : 0);
+    std::fprintf(f, "LingSword: selfHero='%s'(id=%d) isLing=%d S2_CD=%.2fs ULT_CD=%.2fs src='%s' swords=%zu dashes=%d busy=%d\n",
+                 ws.self_hero_name.c_str(), ws.self_hero_id, ws.is_ling_hero ? 1 : 0,
+                 ws.ling_s2_cd, ws.ling_ult_cd, ws.ling_source_txt.c_str(),
+                 ws.ling_swords.size(), ws.ling_dash_count,
+                 g_eng.ling_cast_busy.load(std::memory_order_relaxed) ? 1 : 0);
+    for (const auto& sw : ws.ling_swords) {
+        std::fprintf(f, "  Sword #%d ptr=0x%llx %s dist=%.2fm inRng=%d Pos=(%.2f,%.2f,%.2f)\n",
+                     sw.order, static_cast<unsigned long long>(sw.ent_ptr),
+                     sw.from_mem ? "MEM" : "GEO", sw.dist_m, sw.in_range ? 1 : 0,
+                     sw.world_pos.x, sw.world_pos.y, sw.world_pos.z);
+    }
     {
-        AimCastLogEntry ccopy[8]{};
+        LingDashLogEntry ccopy[8]{};
         int ccnt = 0, chead = 0;
         {
             std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx);
@@ -4031,30 +3964,91 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
             chead = g_eng.cast_log_head;
             for (int i = 0; i < 8; ++i) ccopy[i] = g_eng.cast_log[i];
         }
-        static const char* kSlNm[4] = { "S1", "S2", "ULT", "SP" };
-        std::fprintf(f, "\n--- Aim Cast Log (last %d / total=%d) ---\n",
-                     ccnt, g_eng.aim_cast_total.load(std::memory_order_relaxed));
+        std::fprintf(f, "\n--- Ling Dash Log (last %d / total=%d) ---\n",
+                     ccnt, g_eng.ling_dash_total.load(std::memory_order_relaxed));
         for (int i = 0; i < ccnt; ++i) {
             const int idx = (chead - ccnt + i + 8) % 8;
             const auto& c = ccopy[idx];
-            std::fprintf(f, "  #%d [%s %s %s] tgt='%s' d=%.1fm spd=%.2f lead=%.0fms | self=(%.1f,%.1f) tgt=(%.1f,%.1f) pred=(%.1f,%.1f) | joy=(%+.3f,%+.3f) btn=(%.3f,%.3f) r=%.0f | rot=%d raw=(%d,%d)->(%d,%d) sl=%d um=0x%x hw=%d ok=%d\n",
-                         c.seq, c.src, kSlNm[std::clamp(c.slot, 0, 3)], c.prof, c.tgt,
-                         c.dist_m, c.vel_spd, c.lead_ms,
-                         c.self_pos.x, c.self_pos.z, c.tgt_pos.x, c.tgt_pos.z, c.pred_pos.x, c.pred_pos.z,
+            std::fprintf(f, "  #%d [%s] d=%.2fm | self=(%.1f,%.1f) sw=(%.1f,%.1f) | joy=(%+.3f,%+.3f) btn=(%.3f,%.3f) r=%.0f | rot=%d raw=(%d,%d)->(%d,%d) sl=%d um=0x%x hw=%d ok=%d\n",
+                         c.seq, c.src, c.dist_m,
+                         c.self_pos.x, c.self_pos.z, c.sword_pos.x, c.sword_pos.z,
                          c.joy_x, c.joy_y, c.btn_x, c.btn_y, c.drag_px,
                          c.tr.rot, c.tr.raw0_x, c.tr.raw0_y, c.tr.raw1_x, c.tr.raw1_y,
                          c.tr.used_slot, c.tr.user_mask, c.tr.hw_slot, c.ok ? 1 : 0);
         }
     }
 
+    // Ling Sword Memory Discovery Probe: dump nearby non-wild/non-soldier/non-tower ShowMonsters + BM List<T> fields!
+    if (IsValidPtr(ws.bm_inst)) {
+        std::fprintf(f, "\n--- Ling Sword Memory Probe (Nearby Non-Wild/Non-Tower Entities <= 20m) ---\n");
+        uint64_t mlist_p = 0;
+        if (cli.Read<uint64_t>(ws.bm_inst + mlbb::BattleManager::kShowMonsters, mlist_p)) {
+            std::vector<uint64_t> mps;
+            ReadMonoPointerList(cli, mlist_p, mps, 160);
+            int dumped = 0;
+            for (uint64_t m : mps) {
+                bool sol = false, bld = false, twr = false, mtwr = false, cat = false, wild = false, dead = false, noatk = false;
+                bool is_sum = false, is_psum = false;
+                int32_t camp = 0, eid = 0;
+                uint64_t own = 0;
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsSoldier,     sol);
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsBuilding,    bld);
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsTower,       twr);
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsMainTower,   mtwr);
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsCatapult,    cat);
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsWildMonster, wild);
+                if (sol || bld || twr || mtwr || cat || wild) continue;
+                byte_mem::Vec3 mp{};
+                if (!ReadSmoothEntityPos(cli, m, mp)) continue;
+                const float d = ws.has_self ? DistXZ(ws.self_pos, mp) : 99.0f;
+                if (d > 20.0f) continue;
+                cli.Read<bool>(m + mlbb::ShowEntity::kDeath, dead);
+                cli.Read<bool>(m + mlbb::ShowEntity::kDontBeAtk, noatk);
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsSummons, is_sum);
+                cli.Read<bool>(m + mlbb::ShowEntity::kIsPlayerSummons, is_psum);
+                cli.Read<int32_t>(m + mlbb::ShowEntity::kEntityCampType, camp);
+                cli.Read<int32_t>(m + mlbb::ShowEntity::kID, eid);
+                cli.Read<uint64_t>(m + mlbb::ShowEntity::kOwner, own);
+                const std::string cn = ReadObjClassName(cli, m);
+                std::fprintf(f, "  0x%llx Class='%s' id=%d camp=%d sum=%d psum=%d ownMe=%d dead=%d noAtk=%d d=%.2fm Pos=(%.2f,%.2f,%.2f)\n",
+                             static_cast<unsigned long long>(m), cn.c_str(), eid, camp,
+                             is_sum ? 1 : 0, is_psum ? 1 : 0,
+                             (byte_mem::Client::UntagUserPtr(own) == ws.self_show_ptr && ws.self_show_ptr != 0ULL) ? 1 : 0,
+                             dead ? 1 : 0, noatk ? 1 : 0, d, mp.x, mp.y, mp.z);
+                if (++dumped >= 24) break;
+            }
+        }
+        std::fprintf(f, "\n--- BattleManager List/Dict Fields (+0x10..+0x200) ---\n");
+        uint64_t bmf[62] = {};
+        if (cli.ReadRaw(ws.bm_inst + 0x10ULL, bmf, sizeof(bmf))) {
+            for (int i = 0; i < 62; ++i) {
+                if (!IsValidPtr(bmf[i])) continue;
+                const uint64_t uv = byte_mem::Client::UntagUserPtr(bmf[i]);
+                const std::string cn = ReadObjClassName(cli, uv);
+                if (cn.find("List") == std::string::npos && cn.find("Dictionary") == std::string::npos) continue;
+                int32_t sz = 0;
+                std::string el_cn;
+                if (cn.find("List") != std::string::npos) {
+                    cli.Read<int32_t>(uv + mlbb::MonoList::kSize, sz);
+                    uint64_t items = 0, first = 0;
+                    if (sz > 0 && cli.Read<uint64_t>(uv + mlbb::MonoList::kItems, items) && IsValidPtr(items) &&
+                        cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(items) + mlbb::MonoList::kArrayFirstElement, first) && IsValidPtr(first)) {
+                        el_cn = ReadObjClassName(cli, first);
+                    }
+                } else {
+                    cli.Read<int32_t>(uv + 0x20ULL, sz);
+                }
+                std::fprintf(f, "  BM+0x%03X: 0x%llx Class='%s' sz=%d elem0='%s'\n",
+                             0x10 + i * 8, static_cast<unsigned long long>(uv), cn.c_str(), sz, el_cn.c_str());
+            }
+        }
+    }
+
     std::fprintf(f, "\n--- Live Enemies (%zu) ---\n", ws.enemies.size());
     for (const auto& e : ws.enemies) {
-        std::fprintf(f, "  %-16s HP=%d/%d Dist=%.1fm Vis=%d(b=%d,s=%d,r=%d) Spd=%.2f Lead=%.0fms Pos=(%.1f,%.1f,%.1f) Pred=(%.1f,%.1f,%.1f) UV=(%.3f,%.3f)\n",
+        std::fprintf(f, "  %-16s HP=%d/%d Dist=%.1fm Pos=(%.1f,%.1f,%.1f) UV=(%.3f,%.3f)\n",
                      e.name.c_str(), e.hp, e.hp_max, e.dist_m,
-                     e.visible ? 1 : 0, e.vis_blood ? 1 : 0, e.vis_sight ? 1 : 0, e.vis_rend ? 1 : 0,
-                     e.speed_mps, e.pred_lead_s * 1000.0f,
-                     e.world_pos.x, e.world_pos.y, e.world_pos.z,
-                     e.pred_pos.x, e.pred_pos.y, e.pred_pos.z, e.radar_u, e.radar_v);
+                     e.world_pos.x, e.world_pos.y, e.world_pos.z, e.radar_u, e.radar_v);
     }
 
     std::fprintf(f, "\n--- Live Jungle Monsters (%zu / total=%d) ---\n", ws.jungles.size(), ws.total_mobs_list);
@@ -4337,36 +4331,30 @@ static void ReaderThreadMain() {
     int      total_tap_count  = 0;
     uint64_t last_tap_mob_ptr = 0;
     int      same_mob_retries = 0;
-    auto     last_aim_cast_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    auto     last_ling_dash_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    LingSwordTracker ling_rt{};
 
-    struct AimCastJob {
-        int            slot      = 0;
-        bool           is_test   = false;
-        bool           has_tgt   = false;
-        char           src[8]    = "";
-        char           prof[20]  = "";
-        char           tgt[24]   = "";
+    struct LingDashJob {
+        bool           is_test = false;
+        char           src[10] = "";
         byte_mem::Vec3 self_pos{};
-        byte_mem::Vec3 tgt_pos{};
-        byte_mem::Vec3 pred_pos{};
-        float          dist_m    = 0.0f;
-        float          vel_spd   = 0.0f;
-        float          lead_ms   = 0.0f;
-        float          btn_x     = 0.713f;
-        float          btn_y     = 0.876f;
-        float          joy_x     = 0.85f;
-        float          joy_y     = -0.52f;
-        float          drag_px   = 105.0f;
+        byte_mem::Vec3 sword_pos{};
+        float          dist_m  = 0.0f;
+        float          btn_x   = 0.760f;
+        float          btn_y   = 0.694f;
+        float          joy_x   = 0.85f;
+        float          joy_y   = -0.52f;
+        float          drag_px = 110.0f;
     };
     std::mutex              cast_q_mtx;
     std::condition_variable cast_q_cv;
     bool                    cast_q_stop = false;
     bool                    cast_q_has  = false;
-    AimCastJob              cast_q_job{};
-    std::thread aim_cast_worker([&]() {
+    LingDashJob             cast_q_job{};
+    std::thread ling_cast_worker([&]() {
         prctl(PR_SET_NAME, "InputCast", 0, 0, 0);
         while (true) {
-            AimCastJob job{};
+            LingDashJob job{};
             {
                 std::unique_lock<std::mutex> qlk(cast_q_mtx);
                 cast_q_cv.wait(qlk, [&]() { return cast_q_stop || cast_q_has; });
@@ -4374,30 +4362,24 @@ static void ReaderThreadMain() {
                 job = cast_q_job;
                 cast_q_has = false;
             }
-            g_eng.aim_cast_busy.store(true, std::memory_order_release);
+            g_eng.ling_cast_busy.store(true, std::memory_order_release);
             DragCastTrace tr{};
-            const bool ok = tapper.DragCastNormalized(job.btn_x, job.btn_y, job.joy_x, job.joy_y, job.drag_px, 8, &tr);
-            const int seq = g_eng.aim_cast_total.fetch_add(ok ? 1 : 0, std::memory_order_relaxed) + (ok ? 1 : 0);
+            const bool ok = tapper.DragCastNormalized(job.btn_x, job.btn_y, job.joy_x, job.joy_y, job.drag_px, 8, &tr, true);
+            const int seq = g_eng.ling_dash_total.fetch_add(ok ? 1 : 0, std::memory_order_relaxed) + (ok ? 1 : 0);
 
-            AimCastLogEntry le{};
+            LingDashLogEntry le{};
             le.seq = seq;
-            le.slot = job.slot;
-            std::snprintf(le.src,  sizeof(le.src),  "%s", job.src);
-            std::snprintf(le.prof, sizeof(le.prof), "%s", job.prof);
-            std::snprintf(le.tgt,  sizeof(le.tgt),  "%s", job.tgt);
-            le.self_pos = job.self_pos;
-            le.tgt_pos  = job.tgt_pos;
-            le.pred_pos = job.pred_pos;
-            le.dist_m   = job.dist_m;
-            le.vel_spd  = job.vel_spd;
-            le.lead_ms  = job.lead_ms;
-            le.joy_x    = job.joy_x;
-            le.joy_y    = job.joy_y;
-            le.btn_x    = job.btn_x;
-            le.btn_y    = job.btn_y;
-            le.drag_px  = job.drag_px;
-            le.tr       = tr;
-            le.ok       = ok;
+            std::snprintf(le.src, sizeof(le.src), "%s", job.src);
+            le.self_pos  = job.self_pos;
+            le.sword_pos = job.sword_pos;
+            le.dist_m    = job.dist_m;
+            le.joy_x     = job.joy_x;
+            le.joy_y     = job.joy_y;
+            le.btn_x     = job.btn_x;
+            le.btn_y     = job.btn_y;
+            le.drag_px   = job.drag_px;
+            le.tr        = tr;
+            le.ok        = ok;
             {
                 std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx);
                 g_eng.cast_log[g_eng.cast_log_head] = le;
@@ -4405,15 +4387,9 @@ static void ReaderThreadMain() {
                 if (g_eng.cast_log_count < 8) g_eng.cast_log_count++;
             }
             if (job.is_test) {
-                static const char* kSn[4] = { "S1", "S2", "ULT", "Spell" };
-                if (ok) {
-                    SetToast(job.has_tgt ? (std::string(kSn[std::clamp(job.slot, 0, 3)]) + " -> " + job.tgt)
-                                         : (std::string("Test ") + kSn[std::clamp(job.slot, 0, 3)] + " drag sent"));
-                } else {
-                    SetToast(tapper.Status());
-                }
+                SetToast(ok ? "Test S2 dash sent" : tapper.Status());
             }
-            g_eng.aim_cast_busy.store(false, std::memory_order_release);
+            g_eng.ling_cast_busy.store(false, std::memory_order_release);
         }
     });
     RoomInfoSnap cached_room{};
@@ -4454,7 +4430,7 @@ static void ReaderThreadMain() {
         enemy_meta_cache.clear();
         enemy_cd_cache.clear();
         mob_meta_cache.clear();
-        g_vel_tracks.clear();
+        ling_rt.Reset();
         g_mob_dps.clear();
         sniper_mob_ptr = 0;
         enemy_prev_cd.clear();
@@ -4500,11 +4476,11 @@ static void ReaderThreadMain() {
                                bot_rt.god_applied || bot_rt.applied_atk > 0;
         const bool want_room = cfg.room_show_badge || (cfg.menu_open && cfg.active_page == 4) ||
                                g_eng.room_refresh_req.load(std::memory_order_relaxed) || dump_req;
-        const bool want_work = cfg.esp_enabled || cfg.aim_enabled || cfg.radar_enabled || cfg.retri_enabled || want_bots || want_room ||
+        const bool want_work = cfg.esp_enabled || cfg.ling_enabled || cfg.radar_enabled || cfg.retri_enabled || want_bots || want_room ||
                                (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3 || cfg.active_page == 4 || cfg.active_page == 5)) ||
-                               (g_eng.aim_fire_slot_req.load(std::memory_order_relaxed) >= 0) ||
-                               (g_eng.aim_test_slot_req.load(std::memory_order_relaxed) >= 0) ||
-                    g_eng.room_refresh_req.load(std::memory_order_relaxed) || dump_req;
+                               g_eng.ling_trigger_req.load(std::memory_order_relaxed) ||
+                               g_eng.ling_test_s2_req.load(std::memory_order_relaxed) ||
+                               g_eng.room_refresh_req.load(std::memory_order_relaxed) || dump_req;
 
         if (!want_work) {
             if (!was_idle) {
@@ -4521,8 +4497,8 @@ static void ReaderThreadMain() {
                     g_eng.dump_debug_req.load(std::memory_order_relaxed) ||
                     g_eng.rescan_req.load(std::memory_order_relaxed) ||
                     g_eng.test_tap_req.load(std::memory_order_relaxed) ||
-                    (g_eng.aim_fire_slot_req.load(std::memory_order_relaxed) >= 0) ||
-                    (g_eng.aim_test_slot_req.load(std::memory_order_relaxed) >= 0) ||
+                    g_eng.ling_trigger_req.load(std::memory_order_relaxed) ||
+                    g_eng.ling_test_s2_req.load(std::memory_order_relaxed) ||
                     (g_eng.bot_add_gold_req.load(std::memory_order_relaxed) > 0) ||
                     g_eng.bot_reprobe_req.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -4602,12 +4578,11 @@ static void ReaderThreadMain() {
         }
 
         // Read live BattleManager / LogicBattleManager / ShowBattleCamera instances (ONLY what active features need!)
-        const bool want_aim_auto = cfg.aim_enabled && (cfg.aim_auto_s1 || cfg.aim_auto_s2 || cfg.aim_auto_s3);
-        const bool need_lbm = cfg.retri_enabled || want_aim_auto || want_bots || want_room ||
+        const bool need_lbm = cfg.retri_enabled || cfg.ling_enabled || want_bots || want_room ||
                               (cfg.esp_enabled && cfg.esp_cooldowns) ||
-                              (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 3 || cfg.active_page == 4 || cfg.active_page == 5)) ||
+                              (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3 || cfg.active_page == 4 || cfg.active_page == 5)) ||
                               dump_req;
-        const bool need_sbc = cfg.esp_enabled || cfg.aim_enabled || dump_req;
+        const bool need_sbc = cfg.esp_enabled || cfg.ling_enabled || dump_req;
 
         uint64_t bm = 0, lbm = 0, sbc = 0;
         ReadStaticSingleton(cli, tc.cls_bm, tc.static_off, tc.static_verified, mlbb::BattleManager::kStaticInstance, bm, true);
@@ -4658,19 +4633,17 @@ static void ReaderThreadMain() {
         const bool need_retri_info = cfg.retri_enabled ||
                                      (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 3)) ||
                                      dump_req;
-        const bool need_aim_pred   = cfg.aim_enabled;
+        const bool need_ling       = cfg.ling_enabled || (cfg.menu_open && cfg.active_page == 2) || dump_req;
 
         if (IsValidPtr(local_player)) {
             ws.self_show_ptr = local_player;
             cli.Read<int32_t>(local_player + mlbb::ShowEntity::kEntityCampType, ws.local_camp);
-            if (need_retri_info || need_aim_pred) {
+            if (need_retri_info) {
                 cli.Read<int32_t>(local_player + mlbb::ShowPlayer::kSummonSkillId, ws.self_spell_id);
                 ws.has_retri_spell = IsRetributionSpellId(ws.self_spell_id);
-            }
-            if (need_retri_info) {
                 cli.Read<int32_t>(local_player + mlbb::ShowEntity::kLevel, ws.self_level);
             }
-            if (need_aim_pred && cached_self_hero_id == 0) {
+            if ((need_ling || dump_req) && cached_self_hero_id == 0) {
                 cli.Read<int32_t>(local_player + mlbb::ShowPlayer::kOriginHeroId, cached_self_hero_id);
             }
             bool self_dead = true;
@@ -4679,18 +4652,10 @@ static void ReaderThreadMain() {
                 ws.has_self = !self_dead;
             }
         }
-        ws.aim_cast_count = g_eng.aim_cast_total.load(std::memory_order_relaxed);
+        ws.self_hero_id    = cached_self_hero_id;
+        ws.is_ling_hero    = (cached_self_hero_id == 84);
+        ws.ling_dash_count = g_eng.ling_dash_total.load(std::memory_order_relaxed);
         if (cached_self_hero_id > 0) ws.self_hero_name = FormatHeroName(static_cast<uint32_t>(cached_self_hero_id));
-
-        // Resolve exact JNI Skill Ballistics profile (jni/MLBB_AutoSkill.h::ClassifySkill)
-        SkillPredProfile aim_prof{};
-        if (need_aim_pred) {
-            aim_prof = ResolveJniSkillProfile(cached_self_hero_id, cfg.aim_skill_slot, ws.self_spell_id, cfg);
-            if (!aim_prof.is_global) aim_prof.max_range = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
-            ws.aim_profile_txt = aim_prof.label;
-        } else if (!g_vel_tracks.empty()) {
-            g_vel_tracks.clear();
-        }
 
         // 1b. External Room Info refresh (throttled every 900ms when Room tab open or Mini Badge ON)
         if (want_room) {
@@ -4794,7 +4759,7 @@ static void ReaderThreadMain() {
         // 4. 3D Unity Camera Matrix Refresh / Auto-Probe — ZERO work when ESP is OFF!
         const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
         const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
-        if ((cfg.esp_enabled || cfg.aim_enabled) && ws.has_self) {
+        if ((cfg.esp_enabled || cfg.ling_enabled) && ws.has_self) {
             // Do NOT hash `lbm` (conditionally read) — prevents wiping g_vel_tracks & camera rescans!
             const uint64_t session_sig =
                 (static_cast<uint64_t>(static_cast<uint32_t>(cli.TargetPid())) << 32) ^
@@ -4804,7 +4769,6 @@ static void ReaderThreadMain() {
                 g_eng.last_cam_session_sig = session_sig;
                 cam_state.valid = false;
                 g_ncam.ResetMatch();
-                g_vel_tracks.clear();
                 g_eng.live_native_cam.store(0ULL, std::memory_order_release);
                 g_eng.live_mat_off.store(0ULL, std::memory_order_relaxed);
                 ++g_eng.cam_rescan_count;
@@ -4911,24 +4875,24 @@ static void ReaderThreadMain() {
             ws.cam_diag = "OFF";
         }
 
-        const bool need_any_cd = cfg.retri_enabled || want_aim_auto || (cfg.esp_enabled && cfg.esp_cooldowns);
+        const bool need_any_cd = cfg.retri_enabled || need_ling || (cfg.esp_enabled && cfg.esp_cooldowns);
         uint32_t live_frame_ms = 0;
         if (need_any_cd && IsValidPtr(lbm)) {
             cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(lbm) + 0x13CULL, live_frame_ms);
         }
         const int64_t track_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start.time_since_epoch()).count();
-        const HeroCooldowns self_cds = ((cfg.retri_enabled || want_aim_auto) && IsValidPtr(local_player) && live_frame_ms > 0U)
+        const HeroCooldowns self_cds = ((cfg.retri_enabled || need_ling) && IsValidPtr(local_player) && live_frame_ms > 0U)
             ? ReadHeroCooldowns(cli, local_player, ws.self_spell_id, live_frame_ms) : HeroCooldowns{};
         const bool self_retri_ready = (!self_cds.valid || self_cds.spell_sec <= 0.05f);
-        ws.aim_s1_ready = (!self_cds.valid || self_cds.s1_sec  <= 0.08f);
-        ws.aim_s2_ready = (!self_cds.valid || self_cds.s2_sec  <= 0.08f);
-        ws.aim_s3_ready = (!self_cds.valid || self_cds.ult_sec <= 0.08f);
+        ws.ling_s2_cd    = self_cds.valid ? self_cds.s2_sec  : 0.0f;
+        ws.ling_ult_cd   = self_cds.valid ? self_cds.ult_sec : 0.0f;
+        ws.ling_s2_ready = (!self_cds.valid || self_cds.s2_sec <= 0.08f);
 
         // 5. Read Enemy Heroes — ONLY when an enemy-using feature is actually ON!
         const bool need_enemies_esp = cfg.esp_enabled && (cfg.esp_enemy_callout || cfg.esp_snaplines ||
                                       cfg.esp_offscreen || cfg.esp_360_ring || cfg.esp_cooldowns);
         const bool need_enemies_retri = cfg.retri_enabled && (cfg.retri_enemy_only || cfg.retri_contest_hud || cfg.retri_sniper_mode || cfg.retri_contest_lead);
-        const bool need_enemies = need_enemies_esp || cfg.aim_enabled || cfg.radar_enabled || need_enemies_retri || dump_req;
+        const bool need_enemies = need_enemies_esp || cfg.ling_enabled || cfg.radar_enabled || need_enemies_retri || dump_req;
         if (need_enemies) {
             uint64_t plist_ptr = 0;
             if (cli.Read<uint64_t>(bm + mlbb::BattleManager::kShowPlayers, plist_ptr)) {
@@ -5018,130 +4982,8 @@ static void ReaderThreadMain() {
                             pcd.init = true;
                         }
                     }
-                    // Exact JNI Visibility + 40ms EMA Velocity + kMoveDir Fusion + Quadratic Intercept
-                    if ((need_aim_pred || dump_req) && ws.has_self) {
-                        es.visible = IsJniEntityVisible(cli, hero, es.vis_blood, es.vis_sight, es.vis_rend);
-                        byte_mem::Vec3 mdir{};
-                        const bool has_mdir = cli.Read(hero + mlbb::ShowEntity::kMoveDir, mdir) &&
-                                              std::isfinite(mdir.x) && std::isfinite(mdir.z);
-                        es.has_pred = ComputeJniSkillLead(hero, pos, mdir, has_mdir, ws.self_pos,
-                                                          track_now_ms, aim_prof,
-                                                          es.pred_pos, es.pred_lead_s, es.speed_mps, es.pred_in_rng);
-                    }
                     ws.enemies.push_back(std::move(es));
                 }
-            }
-        }
-
-        // 5b. Exact JNI Aim Prediction Target Selector (ScoreEnemyTarget + VisibleOnly + Optional Quick-Cast)
-        if (cfg.aim_enabled && ws.has_self) {
-            const float eff_max_rng = aim_prof.is_global ? 160.0f : std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
-            const EnemySnap* best_en = nullptr;
-            float best_score = -1e9f;
-
-            for (const auto& en : ws.enemies) {
-                if (cfg.aim_visible_only && !en.visible) continue;
-                if (en.dist_m > eff_max_rng) continue;
-                const float sc = ScoreJniEnemyTarget(en, cfg.aim_target_nearest, 0.16f);
-                if (sc > best_score) {
-                    best_score = sc;
-                    best_en = &en;
-                }
-            }
-
-            if (best_en) {
-                ws.aim_has_target  = true;
-                ws.aim_target_ptr  = best_en->hero_ptr;
-                ws.aim_target_name = best_en->name;
-                ws.aim_target_pos  = best_en->world_pos;
-                ws.aim_pred_pos    = best_en->has_pred ? best_en->pred_pos : best_en->world_pos;
-                ws.aim_target_dist = best_en->dist_m;
-                ws.aim_target_lead = best_en->has_pred ? best_en->pred_lead_s : 0.0f;
-                ws.aim_target_spd  = best_en->speed_mps;
-                ws.aim_has_lead    = (ws.aim_target_lead > 0.02f && best_en->speed_mps >= 0.25f);
-            }
-
-            // 1-Tap Quick-Cast Bar, Test Button, OR Hands-Free Auto Skill 1/2/3 (PHYS-MT, zero EVIOCGRAB!)
-            const int req_test_slot = g_eng.aim_test_slot_req.exchange(-1, std::memory_order_acq_rel);
-            const int req_fire_slot = g_eng.aim_fire_slot_req.exchange(-1, std::memory_order_acq_rel);
-            int auto_slot = -1;
-            const int64_t since_cast_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_aim_cast_tp).count();
-            if (want_aim_auto && !cfg.menu_open && !cfg.aim_calib_drag && !cfg.retri_calib_drag &&
-                ws.aim_has_target && since_cast_ms >= 550) {
-                const bool want_s[3]  = { cfg.aim_auto_s1, cfg.aim_auto_s2, cfg.aim_auto_s3 };
-                const bool ready_s[3] = { ws.aim_s1_ready, ws.aim_s2_ready, ws.aim_s3_ready };
-                const int  order[3]   = { 1, 2, 0 }; // Exact JNI priority order (S2 -> ULT -> S1)
-                for (int sl : order) {
-                    if (!want_s[sl] || !ready_s[sl]) continue;
-                    const SkillPredProfile sp = ResolveJniSkillProfile(cached_self_hero_id, sl, ws.self_spell_id, cfg);
-                    if (sp.skip_dash) continue;
-                    const float slot_rng = sp.is_global ? 160.0f : std::min(sp.max_range, eff_max_rng);
-                    if (ws.aim_target_dist <= slot_rng) { auto_slot = sl; break; }
-                }
-            }
-            const int cast_slot = (req_test_slot >= 0) ? req_test_slot
-                                : (req_fire_slot >= 0) ? req_fire_slot
-                                                       : auto_slot;
-            if (cast_slot >= 0 && (ws.aim_has_target || req_test_slot >= 0) &&
-                !g_eng.aim_cast_busy.load(std::memory_order_acquire)) {
-                const float bx_tbl[4] = { cfg.aim_s1_x_norm, cfg.aim_s2_x_norm, cfg.aim_s3_x_norm, cfg.aim_sp_x_norm };
-                const float by_tbl[4] = { cfg.aim_s1_y_norm, cfg.aim_s2_y_norm, cfg.aim_s3_y_norm, cfg.aim_sp_y_norm };
-                const int cs = std::clamp(cast_slot, 0, 3);
-                SkillPredProfile cast_prof = ResolveJniSkillProfile(cached_self_hero_id, cs, ws.self_spell_id, cfg);
-                if (!cast_prof.is_global) cast_prof.max_range = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
-
-                byte_mem::Vec3 cast_pred = ws.aim_pred_pos;
-                float cast_lead_s = ws.aim_target_lead;
-                float cast_spd = ws.aim_target_spd;
-                if (ws.aim_has_target && ws.aim_target_ptr != 0ULL) {
-                    ComputePerSlotIntercept(ws.aim_target_ptr, ws.aim_target_pos, ws.self_pos,
-                                            cast_prof, cast_pred, cast_lead_s, cast_spd);
-                }
-
-                float d_sx = 0.85f, d_sy = -0.52f;
-                bool dir_ok = (req_test_slot >= 0);
-                if (ws.aim_has_target && ws.cam.valid) {
-                    const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh);
-                    if (WorldDirToIsotropicJoy(cb, cast_pred.x - ws.self_pos.x, cast_pred.z - ws.self_pos.z, d_sx, d_sy)) {
-                        dir_ok = true;
-                    }
-                }
-                if (dir_ok && std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_aim_cast_tp).count() >= 180) {
-                    last_aim_cast_tp = loop_start;
-                    AimCastJob job{};
-                    job.slot     = cs;
-                    job.is_test  = (req_test_slot >= 0);
-                    job.has_tgt  = ws.aim_has_target;
-                    std::snprintf(job.src,  sizeof(job.src),  "%s", (req_test_slot >= 0) ? "TEST" : (req_fire_slot >= 0 ? "QBTN" : "AUTO"));
-                    std::snprintf(job.prof, sizeof(job.prof), "%s", cast_prof.label ? cast_prof.label : "SKILL");
-                    std::snprintf(job.tgt,  sizeof(job.tgt),  "%s", ws.aim_has_target ? ws.aim_target_name.c_str() : "NONE");
-                    job.self_pos = ws.self_pos;
-                    job.tgt_pos  = ws.aim_target_pos;
-                    job.pred_pos = cast_pred;
-                    job.dist_m   = ws.aim_target_dist;
-                    job.vel_spd  = cast_spd;
-                    job.lead_ms  = cast_lead_s * 1000.0f;
-                    job.btn_x    = bx_tbl[cs];
-                    job.btn_y    = by_tbl[cs];
-                    job.joy_x    = d_sx;
-                    job.joy_y    = d_sy;
-                    job.drag_px  = static_cast<float>(cfg.aim_drag_px);
-                    {
-                        std::lock_guard<std::mutex> qlk(cast_q_mtx);
-                        if (!cast_q_has) {
-                            cast_q_job = job;
-                            cast_q_has = true;
-                        }
-                    }
-                    cast_q_cv.notify_one();
-                }
-            } else if (req_fire_slot >= 0 && !ws.aim_has_target) {
-                SetToast("No visible enemy in range", 1100);
-            }
-        } else {
-            g_eng.aim_fire_slot_req.store(-1, std::memory_order_relaxed);
-            if (g_eng.aim_test_slot_req.exchange(-1, std::memory_order_acq_rel) >= 0) {
-                SetToast("Enable Aim Prediction first");
             }
         }
 
@@ -5150,7 +4992,7 @@ static void ReaderThreadMain() {
         const bool enemy_cast_hot = (loop_start < enemy_cast_until_tp);
         ws.retri_enemy_casted = enemy_cast_hot;
 
-        const bool need_monsters = cfg.retri_enabled || (cfg.esp_enabled && cfg.esp_jungle_callout) ||
+        const bool need_monsters = cfg.retri_enabled || cfg.ling_enabled || (cfg.esp_enabled && cfg.esp_jungle_callout) ||
                                    (cfg.radar_enabled && cfg.radar_show_minions) || dump_req;
         if (!cfg.retri_enabled) {
             if (!g_mob_dps.empty()) g_mob_dps.clear();
@@ -5458,6 +5300,113 @@ static void ReaderThreadMain() {
             }
         }
 
+        // 6d. Auto Ling Sword Engine (Tempest of Blades 4-Sword Auto-Dash — Memory + Ult Geo Fallback)
+        bool ling_hot_zone = false;
+        if (cfg.ling_enabled && ws.has_self) {
+            const bool hero_ok = (!cfg.ling_only_ling) || ws.is_ling_hero || (cached_self_hero_id == 0);
+
+            // Detect Ling Ult (S3) cast transition via ShowCoolDownComp (ready -> >= 8s CD) for geometric fallback
+            if (hero_ok && self_cds.valid) {
+                const bool ult_rdy = (self_cds.ult_sec <= 0.25f);
+                if (ling_rt.ult_inited && ling_rt.ult_was_ready && !ult_rdy && self_cds.ult_sec >= 8.0f) {
+                    ling_rt.ult_cast_ms = track_now_ms;
+                    ling_rt.ult_pending_lnd = true;
+                    ling_rt.geo_active = false;
+                }
+                ling_rt.ult_was_ready = ult_rdy;
+                ling_rt.ult_inited = true;
+            }
+            if (ling_rt.ult_pending_lnd && (track_now_ms - ling_rt.ult_cast_ms) >= cfg.ling_ult_delay_ms) {
+                ling_rt.ult_pending_lnd = false;
+                if (cfg.ling_geo_fallback) {
+                    ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg, track_now_ms);
+                }
+            }
+
+            // Manual 1-tap SWORD trigger: if no swords active yet & geo fallback ON, spawns a 4-sword cross around self!
+            const bool trig_req = g_eng.ling_trigger_req.exchange(false, std::memory_order_acq_rel);
+            const bool test_s2  = g_eng.ling_test_s2_req.exchange(false, std::memory_order_acq_rel);
+
+            if (hero_ok) {
+                DetectLingSwords(cli, bm, local_player, ws.local_camp, ws.self_pos,
+                                 monster_ptrs, ws.enemies, cfg, track_now_ms,
+                                 ling_rt, ws.ling_swords, ws.ling_source_txt);
+                if (trig_req && ws.ling_swords.empty() && cfg.ling_geo_fallback) {
+                    ling_rt.SpawnGeoCross(ws.self_pos, cfg.ling_geo_radius, cfg.ling_geo_angle_deg, track_now_ms);
+                    DetectLingSwords(cli, bm, local_player, ws.local_camp, ws.self_pos,
+                                     monster_ptrs, ws.enemies, cfg, track_now_ms,
+                                     ling_rt, ws.ling_swords, ws.ling_source_txt);
+                }
+            } else {
+                ws.ling_source_txt = "NOT LING";
+            }
+
+            // Find best reachable sword (#1 in ordered chain, skipping a sword we literally just dashed at < 180ms ago)
+            const LingSwordSnap* target_sw = nullptr;
+            for (const auto& sw_it : ws.ling_swords) {
+                if (!sw_it.in_range) continue;
+                if (sw_it.from_mem && sw_it.ent_ptr == ling_rt.last_dashed_ptr &&
+                    (track_now_ms - ling_rt.last_dashed_ms) < 180) continue;
+                target_sw = &sw_it;
+                break;
+            }
+            if (!ws.ling_swords.empty()) ling_hot_zone = true;
+
+            const int64_t since_dash = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_ling_dash_tp).count();
+            const bool want_auto_s2 = hero_ok && cfg.ling_auto_dash && !cfg.menu_open && !cfg.ling_calib_drag &&
+                                      !cfg.retri_calib_drag && ws.ling_s2_ready && (target_sw != nullptr) &&
+                                      since_dash >= cfg.ling_dash_delay_ms;
+            const bool want_man_s2  = hero_ok && trig_req && (target_sw != nullptr) && since_dash >= 80;
+
+            if ((test_s2 || want_auto_s2 || want_man_s2) && !g_eng.ling_cast_busy.load(std::memory_order_acquire)) {
+                float d_sx = 0.85f, d_sy = -0.52f;
+                bool dir_ok = test_s2;
+                if (target_sw != nullptr && ws.cam.valid) {
+                    const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh);
+                    if (WorldDirToIsotropicJoy(cb, target_sw->world_pos.x - ws.self_pos.x, target_sw->world_pos.z - ws.self_pos.z, d_sx, d_sy)) {
+                        dir_ok = true;
+                    }
+                }
+                if (dir_ok) {
+                    last_ling_dash_tp = loop_start;
+                    if (target_sw != nullptr) {
+                        if (target_sw->from_mem) {
+                            ling_rt.last_dashed_ptr = target_sw->ent_ptr;
+                            ling_rt.last_dashed_ms  = track_now_ms;
+                        } else if (target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
+                            ling_rt.geo[target_sw->ent_ptr - 1ULL].collected = true;
+                        }
+                    }
+                    LingDashJob job{};
+                    job.is_test = test_s2;
+                    std::snprintf(job.src, sizeof(job.src), "%s",
+                                  test_s2 ? "TEST-S2" : (target_sw && target_sw->from_mem ? "MEM-S2" : "GEO-S2"));
+                    job.self_pos  = ws.self_pos;
+                    job.sword_pos = target_sw ? target_sw->world_pos : ws.self_pos;
+                    job.dist_m    = target_sw ? target_sw->dist_m : 0.0f;
+                    job.btn_x     = cfg.ling_s2_x_norm;
+                    job.btn_y     = cfg.ling_s2_y_norm;
+                    job.joy_x     = d_sx;
+                    job.joy_y     = d_sy;
+                    job.drag_px   = static_cast<float>(cfg.ling_drag_px);
+                    {
+                        std::lock_guard<std::mutex> qlk(cast_q_mtx);
+                        if (!cast_q_has) {
+                            cast_q_job = job;
+                            cast_q_has = true;
+                        }
+                    }
+                    cast_q_cv.notify_one();
+                }
+            }
+        } else {
+            ling_rt.Reset();
+            g_eng.ling_trigger_req.store(false, std::memory_order_relaxed);
+            if (g_eng.ling_test_s2_req.exchange(false, std::memory_order_acq_rel)) {
+                SetToast("Enable Auto Ling Sword first");
+            }
+        }
+
         if (g_eng.dump_debug_req.exchange(false, std::memory_order_acq_rel)) {
             DumpMlbbDiagnostics(cli, ws, tc, logic_maps, csharp_maps, unity_maps);
         }
@@ -5469,7 +5418,8 @@ static void ReaderThreadMain() {
 
         // Adaptive Hz: 2ms in active Retri hot/sniper zone (+ 1ms BatchRead burst), 10ms (100Hz) 3D ESP, 16ms cruising Retri, 30ms Radar/Bot-only!
         const int sleep_ms = (retri_hot_zone || enemy_cast_hot) ? 2
-                           : (cfg.esp_enabled || cfg.aim_enabled) ? 10
+                           : ling_hot_zone                       ? 4
+                           : (cfg.esp_enabled || cfg.ling_enabled) ? 10
                            : cfg.retri_enabled                  ? 16
                                                                 : 30;
         const auto wake_tp = loop_start + std::chrono::milliseconds(sleep_ms);
@@ -5482,7 +5432,7 @@ static void ReaderThreadMain() {
         cast_q_stop = true;
     }
     cast_q_cv.notify_all();
-    if (aim_cast_worker.joinable()) aim_cast_worker.join();
+    if (ling_cast_worker.joinable()) ling_cast_worker.join();
     tapper.Close();
 }
 
@@ -5868,41 +5818,7 @@ static void DrawDraggableButtonRing(const char* win_id, const char* btn_id, cons
     ImGui::PopStyleVar(2);
 }
 
-static void DrawJniPredictReticle(ImDrawList* dl, float sw, float sh, float S,
-                                  const ImVec2& pT, bool t_ok, const ImVec2& pP,
-                                  bool has_lead, bool near_mode, const char* badge_txt) {
-    const ImU32 col = near_mode ? IM_COL32(255, 168, 52, 248)
-                    : has_lead  ? IM_COL32(72, 236, 255, 248)
-                                : IM_COL32(110, 246, 152, 248);
-
-    if (has_lead && t_ok && std::hypot(pP.x - pT.x, pP.y - pT.y) > 4.0f) {
-        dl->AddCircleFilled(pT, 3.8f * S, IM_COL32(255, 255, 255, 215), 12);
-        dl->AddLine(pT, pP, IM_COL32(0, 0, 0, 190), 3.6f);
-        dl->AddLine(pT, pP, col, 2.0f);
-    }
-
-    const float r = 11.5f * S;
-    dl->AddCircleFilled(pP, r, WithAlphaU32(col, 0.14f), 22);
-    dl->AddCircle(pP, r, IM_COL32(0, 0, 0, 210), 22, 3.4f);
-    dl->AddCircle(pP, r, col, 22, 1.9f);
-    dl->AddLine(ImVec2(pP.x - r - 4.5f * S, pP.y), ImVec2(pP.x - 4.0f * S, pP.y), col, 1.7f);
-    dl->AddLine(ImVec2(pP.x + 4.0f * S, pP.y), ImVec2(pP.x + r + 4.5f * S, pP.y), col, 1.7f);
-    dl->AddLine(ImVec2(pP.x, pP.y - r - 4.5f * S), ImVec2(pP.x, pP.y - 4.0f * S), col, 1.7f);
-    dl->AddLine(ImVec2(pP.x, pP.y + 4.0f * S), ImVec2(pP.x, pP.y + r + 4.5f * S), col, 1.7f);
-    dl->AddCircleFilled(pP, 2.6f * S, IM_COL32(255, 255, 255, 255), 10);
-
-    if (badge_txt && badge_txt[0]) {
-        const float lpx = 11.8f * S;
-        const ImVec2 ts = CalcFontSz(badge_txt, lpx, true);
-        const float tx = std::clamp(pP.x - ts.x * 0.5f, 8.0f, std::max(8.0f, sw - ts.x - 8.0f));
-        const float ty = std::clamp(pP.y - r - ts.y - 7.0f * S, 8.0f, std::max(8.0f, sh - ts.y - 8.0f));
-        dl->AddRectFilled(ImVec2(tx - 6.0f, ty - 2.5f), ImVec2(tx + ts.x + 6.0f, ty + ts.y + 2.5f),
-                          IM_COL32(10, 12, 18, 215), 5.0f);
-        DrawUiText(dl, ImVec2(tx, ty), lpx, col, badge_txt, true);
-    }
-}
-
-static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& cfg, float sw, float sh, float S) {
+static void RenderLingSwordOverlay(const WorldSnapshot& ws, const OverlayConfig& cfg, float sw, float sh, float S) {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     if (!dl) return;
 
@@ -5923,247 +5839,104 @@ static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& c
         DrawUiText(dl, ImVec2(p0.x + 11.0f * S, p0.y + 4.5f * S), mpx, bcol, mb, true);
     }
 
-    if (!cfg.aim_enabled || !ws.in_battle || !ws.has_self || !ws.cam.valid) return;
+    if (!cfg.ling_enabled || !cfg.ling_show_esp || !ws.in_battle || !ws.has_self || !ws.cam.valid) return;
+    if (ws.ling_swords.empty()) return;
 
     float self_sx = 0.0f, self_sy = 0.0f, self_w = 0.0f;
     const bool has_self_scr = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, self_sx, self_sy, self_w);
 
-    const ImU32 ring_col  = cfg.aim_target_nearest ? IM_COL32(255, 168, 52, 200) : IM_COL32(72, 236, 255, 200);
-    const ImU32 ring_fill = cfg.aim_target_nearest ? IM_COL32(255, 168, 52, 16)  : IM_COL32(72, 236, 255, 16);
-    const ImU32 line_core = cfg.aim_target_nearest ? IM_COL32(255, 184, 68, 250) : IM_COL32(72, 240, 255, 250);
-    const ImU32 line_glow = cfg.aim_target_nearest ? IM_COL32(255, 168, 52, 70)  : IM_COL32(56, 238, 255, 70);
+    const bool is_mem = ws.ling_swords[0].from_mem;
+    const ImU32 main_col = is_mem ? IM_COL32(64, 246, 168, 250) : IM_COL32(72, 224, 255, 250);
+    const ImU32 glow_col = is_mem ? IM_COL32(64, 246, 168, 72)  : IM_COL32(72, 224, 255, 72);
 
-    // 1. 3D Ground Range / FOV Arc (90..360 deg; 360 = clean full circle around hero!)
-    if (cfg.aim_show_fov && has_self_scr) {
-        const float fov_deg = std::clamp(cfg.aim_fov_deg, 90.0f, 360.0f);
-        const bool  is_360  = (fov_deg >= 359.0f) || !ws.aim_has_target;
-        const float vis_r   = std::clamp(cfg.aim_max_range, 5.0f, 18.0f);
-        const float base_a  = ws.aim_has_target
-                            ? std::atan2(ws.aim_pred_pos.z - ws.self_pos.z, ws.aim_pred_pos.x - ws.self_pos.x)
-                            : 0.0f;
-        const float half_r  = (fov_deg * 0.5f) * 0.0174532925f;
-        const int   segs    = is_360 ? 48 : std::max(16, static_cast<int>(fov_deg / 6.0f));
+    ImVec2 prev_pt(self_sx, self_sy);
+    bool have_prev = has_self_scr;
 
-        std::vector<ImVec2> pts;
-        pts.reserve(static_cast<size_t>(segs) + 3U);
-        if (!is_360) pts.push_back(ImVec2(self_sx, self_sy));
-        for (int i = 0; i <= segs; ++i) {
-            const float t = static_cast<float>(i) / static_cast<float>(segs);
-            const float a = is_360 ? (t * 6.2831853f) : (base_a - half_r + t * 2.0f * half_r);
-            const byte_mem::Vec3 wp{ ws.self_pos.x + std::cos(a) * vis_r, ws.self_pos.y, ws.self_pos.z + std::sin(a) * vis_r };
-            float px = 0.0f, py = 0.0f, pw = 0.0f;
-            if (ProjectMat4(ws.cam.vp, ws.cam.row_major, wp, sw, sh, px, py, pw)) pts.push_back(ImVec2(px, py));
+    for (const auto& swd : ws.ling_swords) {
+        float sx = 0.0f, sy = 0.0f, sw_w = 0.0f;
+        if (!ProjectMat4(ws.cam.vp, ws.cam.row_major, swd.world_pos, sw, sh, sx, sy, sw_w)) continue;
+        if (sx < -60.0f || sx > sw + 60.0f || sy < -60.0f || sy > sh + 60.0f) continue;
+
+        const ImVec2 cur_pt(sx, sy);
+        if (have_prev) {
+            const float lw = (swd.order == 1) ? 3.2f : 2.0f;
+            dl->AddLine(prev_pt, cur_pt, glow_col, lw + 4.5f);
+            dl->AddLine(prev_pt, cur_pt, swd.order == 1 ? main_col : WithAlphaU32(main_col, 0.72f), lw);
         }
-        if (pts.size() >= 3U) {
-            if (!is_360) {
-                for (size_t i = 1; i + 1 < pts.size(); ++i) dl->AddTriangleFilled(pts[0], pts[i], pts[i + 1], ring_fill);
-                dl->AddLine(pts[0], pts[1], ring_col, 1.8f);
-                dl->AddLine(pts[0], pts.back(), ring_col, 1.8f);
-                dl->AddPolyline(pts.data() + 1, static_cast<int>(pts.size() - 1), ring_col, ImDrawFlags_None, 2.0f);
-            } else {
-                dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), ring_col, ImDrawFlags_Closed, 1.9f);
-            }
-        }
-    }
+        prev_pt = cur_pt;
+        have_prev = true;
 
-    // 2. Optional Secondary Reticles on ALL visible in-range enemies
-    if (cfg.aim_show_reticle && cfg.aim_all_enemies) {
-        const float max_r = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
-        for (const auto& e : ws.enemies) {
-            if (ws.aim_has_target && e.hero_ptr == ws.aim_target_ptr) continue;
-            if (cfg.aim_visible_only && !e.visible) continue;
-            if (e.dist_m > max_r) continue;
-            float tsx = 0, tsy = 0, tw = 0, psx = 0, psy = 0, pw = 0;
-            const byte_mem::Vec3 ap = e.has_pred ? e.pred_pos : e.world_pos;
-            const bool t_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, e.world_pos, sw, sh, tsx, tsy, tw);
-            const bool p_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ap, sw, sh, psx, psy, pw);
-            if (!p_ok || psx < -40.0f || psx > sw + 40.0f || psy < -40.0f || psy > sh + 40.0f) continue;
-            const bool has_ld = (e.has_pred && e.pred_lead_s > 0.02f && e.speed_mps >= 0.25f);
-            char lbl[48];
-            if (has_ld) std::snprintf(lbl, sizeof(lbl), "%.0fm +%.0fms", e.dist_m, e.pred_lead_s * 1000.0f);
-            else        std::snprintf(lbl, sizeof(lbl), "%.0fm", e.dist_m);
-            DrawJniPredictReticle(dl, sw, sh, S * 0.85f, ImVec2(tsx, tsy), t_ok, ImVec2(psx, psy), has_ld, false, lbl);
-        }
-    }
+        // Sharp sword diamond + order badge (#1..#4)
+        const float r = (swd.order == 1 ? 15.0f : 12.0f) * S;
+        const ImVec2 dia[4] = { {sx, sy - r}, {sx + r * 0.78f, sy}, {sx, sy + r}, {sx - r * 0.78f, sy} };
+        dl->AddConvexPolyFilled(dia, 4, WithAlphaU32(IM_COL32(10, 14, 24, 255), 0.85f));
+        dl->AddPolyline(dia, 4, swd.in_range ? main_col : IM_COL32(255, 196, 56, 235), ImDrawFlags_Closed, swd.order == 1 ? 2.4f : 1.7f);
+        dl->AddCircleFilled(cur_pt, 3.0f * S, IM_COL32(255, 255, 255, 255), 10);
 
-    if (!ws.aim_has_target) return;
-
-    float esx = 0.0f, esy = 0.0f, ew = 0.0f;
-    float psx = 0.0f, psy = 0.0f, pw = 0.0f;
-    const bool e_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.aim_target_pos, sw, sh, esx, esy, ew);
-    const bool p_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.aim_pred_pos,   sw, sh, psx, psy, pw);
-    const bool p_on = p_ok && psx >= 0.0f && psx <= sw && psy >= 0.0f && psy <= sh;
-
-    // 3. Glowing Aim Lock Line from Hero -> Predicted Intercept (works on-screen & off-screen!)
-    if (cfg.aim_show_line && has_self_scr) {
-        const float lw = std::clamp(cfg.aim_line_width, 1.5f, 6.0f);
-        ImVec2 end_pt(psx, psy);
-        bool have_end = p_on;
-        if (!have_end) {
-            const float wdx = ws.aim_pred_pos.x - ws.self_pos.x;
-            const float wdz = ws.aim_pred_pos.z - ws.self_pos.z;
-            const float wdl = std::hypot(wdx, wdz);
-            if (wdl > 0.1f) {
-                const byte_mem::Vec3 sp{ ws.self_pos.x + (wdx / wdl) * 3.0f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 3.0f };
-                float sx1 = 0.0f, sy1 = 0.0f, w1 = 0.0f;
-                if (ProjectMat4(ws.cam.vp, ws.cam.row_major, sp, sw, sh, sx1, sy1, w1)) {
-                    const float rdx = sx1 - self_sx, rdy = sy1 - self_sy;
-                    const float rl = std::hypot(rdx, rdy);
-                    if (rl > 1.0f) {
-                        const float ray_len = std::min(sw, sh) * 0.42f;
-                        end_pt = ImVec2(std::clamp(self_sx + (rdx / rl) * ray_len, 24.0f, sw - 24.0f),
-                                        std::clamp(self_sy + (rdy / rl) * ray_len, 24.0f, sh - 24.0f));
-                        have_end = true;
-                    }
-                }
-            }
-        }
-        if (have_end) {
-            dl->AddLine(ImVec2(self_sx, self_sy), end_pt, line_glow, lw + 5.0f);
-            dl->AddLine(ImVec2(self_sx, self_sy), end_pt, line_core, lw);
-            dl->AddCircleFilled(ImVec2(self_sx, self_sy), 4.2f * S, line_core, 12);
-        }
-    }
-
-    // 4. Primary JNI Prediction Reticle (`AUTO[N/L] Xm +Yms`)
-    if (cfg.aim_show_reticle && p_on) {
-        const char* m_tag = cfg.aim_target_nearest ? "N" : "L";
-        char lbl[64];
-        if (ws.aim_has_lead) {
-            std::snprintf(lbl, sizeof(lbl), "AUTO[%s] %.0fm +%.0fms",
-                          m_tag, ws.aim_target_dist, ws.aim_target_lead * 1000.0f);
-        } else {
-            std::snprintf(lbl, sizeof(lbl), "AUTO[%s] %.0fm", m_tag, ws.aim_target_dist);
-        }
-        DrawJniPredictReticle(dl, sw, sh, S, ImVec2(esx, esy), e_ok, ImVec2(psx, psy),
-                              ws.aim_has_lead, cfg.aim_target_nearest, lbl);
+        char tag[24];
+        std::snprintf(tag, sizeof(tag), "#%d %.1fm", swd.order, swd.dist_m);
+        const float tpx = 11.8f * S;
+        const ImVec2 ts = CalcFontSz(tag, tpx, true);
+        const float tx = std::clamp(sx - ts.x * 0.5f, 8.0f, std::max(8.0f, sw - ts.x - 8.0f));
+        const float ty = std::clamp(sy - r - ts.y - 5.0f * S, 8.0f, std::max(8.0f, sh - ts.y - 8.0f));
+        dl->AddRectFilled(ImVec2(tx - 5.0f, ty - 2.0f), ImVec2(tx + ts.x + 5.0f, ty + ts.y + 2.0f), IM_COL32(10, 12, 20, 215), 4.0f);
+        DrawUiText(dl, ImVec2(tx, ty), tpx, swd.in_range ? main_col : IM_COL32(255, 196, 56, 245), tag, true);
     }
 }
 
-static void DrawRetriAndAimControls(const WorldSnapshot& ws, OverlayConfig& cfg, float sw, float sh, float S) {
+static void DrawRetriAndLingControls(const WorldSnapshot& ws, OverlayConfig& cfg, float sw, float sh, float S) {
     if (cfg.retri_calib_drag) {
         DrawDraggableButtonRing("##retri_calib_ring", "##retri_calib_drag_btn", "RETRI",
                                 cfg.retri_btn_x_norm, cfg.retri_btn_y_norm,
                                 IM_COL32(62, 255, 148, 245), IM_COL32(16, 48, 30, 120), sw, sh, S);
     }
-    if (cfg.aim_calib_drag) {
-        DrawDraggableButtonRing("##aim_s1_ring", "##aim_s1_drag", "SKILL 1",
-                                cfg.aim_s1_x_norm, cfg.aim_s1_y_norm,
-                                IM_COL32(56, 238, 255, 248), IM_COL32(12, 42, 54, 125), sw, sh, S);
-        DrawDraggableButtonRing("##aim_s2_ring", "##aim_s2_drag", "SKILL 2",
-                                cfg.aim_s2_x_norm, cfg.aim_s2_y_norm,
+    if (cfg.ling_calib_drag) {
+        DrawDraggableButtonRing("##ling_s2_ring", "##ling_s2_drag", "SKILL 2",
+                                cfg.ling_s2_x_norm, cfg.ling_s2_y_norm,
                                 IM_COL32(168, 128, 255, 248), IM_COL32(34, 20, 58, 125), sw, sh, S);
-        DrawDraggableButtonRing("##aim_s3_ring", "##aim_s3_drag", "ULT",
-                                cfg.aim_s3_x_norm, cfg.aim_s3_y_norm,
-                                IM_COL32(255, 196, 56, 248), IM_COL32(54, 36, 12, 125), sw, sh, S);
-        if (cfg.aim_use_spell) {
-            DrawDraggableButtonRing("##aim_sp_ring", "##aim_sp_drag", "SPELL",
-                                    cfg.aim_sp_x_norm, cfg.aim_sp_y_norm,
-                                    IM_COL32(246, 98, 128, 248), IM_COL32(54, 16, 28, 125), sw, sh, S);
-        }
-        if (cfg.aim_fire_btn) {
-            DrawDraggableButtonRing("##aim_fire_ring", "##aim_fire_drag", "QUICK BAR",
-                                    cfg.aim_fire_x_norm, cfg.aim_fire_y_norm,
-                                    IM_COL32(92, 246, 168, 248), IM_COL32(14, 48, 32, 125), sw, sh, S);
+        if (cfg.ling_trigger_btn) {
+            DrawDraggableButtonRing("##ling_btn_ring", "##ling_btn_drag", "SWORD BTN",
+                                    cfg.ling_btn_x_norm, cfg.ling_btn_y_norm,
+                                    IM_COL32(64, 246, 168, 248), IM_COL32(14, 48, 32, 125), sw, sh, S);
         }
     }
 
-    // Floating JNI Nearby Target Toggle Circle (ported from jni/Main.cpp!)
-    if (cfg.aim_enabled && cfg.aim_near_circle && !cfg.menu_open && !cfg.aim_calib_drag && ws.in_battle) {
-        static float s_nx = 0.08f, s_ny = 0.48f;
-        static bool s_ndrag = false;
-        const float rad = 30.0f * S, winD = rad * 2.0f + 12.0f * S;
-        const float cx = std::clamp(s_nx * sw, rad + 6.0f, sw - rad - 6.0f);
-        const float cy = std::clamp(s_ny * sh, rad + 6.0f, sh - rad - 6.0f);
+    // Optional Floating 1-Tap SWORD Trigger Button (for manual 4-sword chain)
+    if (cfg.ling_enabled && cfg.ling_trigger_btn && !cfg.menu_open && !cfg.ling_calib_drag && ws.in_battle) {
+        const float btnD = 58.0f * S;
+        const float winD = btnD + 12.0f * S;
+        const float cx = std::clamp(cfg.ling_btn_x_norm * sw, winD * 0.5f + 6.0f, sw - winD * 0.5f - 6.0f);
+        const float cy = std::clamp(cfg.ling_btn_y_norm * sh, winD * 0.5f + 6.0f, sh - winD * 0.5f - 6.0f);
         const ImVec2 wp(cx - winD * 0.5f, cy - winD * 0.5f);
+
         ImGui::SetNextWindowPos(wp, ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(winD, winD), ImGuiCond_Always);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        if (ImGui::Begin("##aim_near_toggle", nullptr,
+        if (ImGui::Begin("##ling_sword_btn", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
             ImGui::SetCursorScreenPos(wp);
-            ImGui::InvisibleButton("##aim_near_btn", ImVec2(winD, winD));
-            if (ImGui::IsItemActivated()) s_ndrag = false;
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 8.0f * S)) {
-                s_ndrag = true;
-                s_nx = std::clamp((cx + ImGui::GetIO().MouseDelta.x) / std::max(1.0f, sw), 0.04f, 0.96f);
-                s_ny = std::clamp((cy + ImGui::GetIO().MouseDelta.y) / std::max(1.0f, sh), 0.06f, 0.94f);
-            }
-            if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(0) && !s_ndrag) {
-                cfg.aim_target_nearest = !cfg.aim_target_nearest;
-                SetToast(cfg.aim_target_nearest ? "Target: NEAREST" : "Target: LOWEST HP", 1100);
+            ImGui::InvisibleButton("##ling_sw_tap", ImVec2(winD, winD));
+            if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+                g_eng.ling_trigger_req.store(true, std::memory_order_release);
             }
             ImDrawList* d = ImGui::GetWindowDrawList();
             const ImVec2 c(cx, cy);
-            const ImU32 rc = cfg.aim_target_nearest ? IM_COL32(255, 168, 52, 245) : IM_COL32(72, 236, 255, 245);
-            d->AddCircleFilled(c, rad, IM_COL32(12, 16, 26, 215), 28);
-            d->AddCircle(c, rad, rc, 28, 2.2f);
-            const char* t1 = cfg.aim_target_nearest ? "NEAR" : "LOW";
-            const char* t2 = cfg.aim_target_nearest ? "ON" : "HP";
-            const ImVec2 s1 = CalcFontSz(t1, 11.2f * S, true);
-            const ImVec2 s2 = CalcFontSz(t2, 10.5f * S, true);
-            DrawUiText(d, ImVec2(c.x - s1.x * 0.5f, c.y - s1.y + 1.0f), 11.2f * S, rc, t1, true);
-            DrawUiText(d, ImVec2(c.x - s2.x * 0.5f, c.y + 2.0f),        10.5f * S, IM_COL32(246, 248, 255, 240), t2, true);
+            const bool has_sw = !ws.ling_swords.empty();
+            const ImU32 ring = has_sw ? IM_COL32(64, 246, 168, 250) : IM_COL32(168, 128, 255, 220);
+            d->AddCircleFilled(c, btnD * 0.5f, IM_COL32(12, 16, 28, 220), 28);
+            d->AddCircle(c, btnD * 0.5f, ring, 28, 2.3f);
+            char lbl[16];
+            if (has_sw) std::snprintf(lbl, sizeof(lbl), "SW %zu", ws.ling_swords.size());
+            else        std::snprintf(lbl, sizeof(lbl), "SWORD");
+            const float fpx = 12.2f * S;
+            const ImVec2 ts = CalcFontSz(lbl, fpx, true);
+            DrawUiText(d, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), fpx, ring, lbl, true);
         }
         ImGui::End();
         ImGui::PopStyleVar(2);
-    }
-
-    // Optional Floating Quick-Cast Bar (multi-skill S1/S2/U buttons — OFF by default!)
-    if (cfg.aim_enabled && cfg.aim_fire_btn && !cfg.menu_open && !cfg.aim_calib_drag && ws.in_battle) {
-        int active_slots[4]; int n_btns = 0;
-        if (cfg.aim_use_s1)    active_slots[n_btns++] = 0;
-        if (cfg.aim_use_s2)    active_slots[n_btns++] = 1;
-        if (cfg.aim_use_s3)    active_slots[n_btns++] = 2;
-        if (cfg.aim_use_spell) active_slots[n_btns++] = 3;
-        if (n_btns > 0) {
-            const float btnD = 54.0f * S, gap = 8.0f * S;
-            const float winW = n_btns * btnD + (n_btns - 1) * gap + 12.0f * S;
-            const float winH = btnD + 12.0f * S;
-            const float cx = std::clamp(cfg.aim_fire_x_norm * sw, winW * 0.5f + 6.0f, sw - winW * 0.5f - 6.0f);
-            const float cy = std::clamp(cfg.aim_fire_y_norm * sh, winH * 0.5f + 6.0f, sh - winH * 0.5f - 6.0f);
-            const ImVec2 wp(cx - winW * 0.5f, cy - winH * 0.5f);
-
-            ImGui::SetNextWindowPos(wp, ImGuiCond_Always);
-            ImGui::SetNextWindowSize(ImVec2(winW, winH), ImGuiCond_Always);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-            if (ImGui::Begin("##aim_quick_bar", nullptr,
-                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
-                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-                ImDrawList* d = ImGui::GetWindowDrawList();
-                static const char* kLbls[4] = { "S1", "S2", "ULT", "SP" };
-                const ImU32 kCols[4] = {
-                    IM_COL32(56, 238, 255, 245), IM_COL32(168, 128, 255, 245),
-                    IM_COL32(255, 196, 56, 245), IM_COL32(246, 98, 128, 245)
-                };
-                for (int bi = 0; bi < n_btns; ++bi) {
-                    const int sk = active_slots[bi];
-                    const float bx = wp.x + 6.0f * S + bi * (btnD + gap);
-                    const float by = wp.y + 6.0f * S;
-                    char bid[32];
-                    std::snprintf(bid, sizeof(bid), "##aim_qbtn_%d", sk);
-                    ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                    ImGui::InvisibleButton(bid, ImVec2(btnD, btnD));
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
-                        g_eng.aim_fire_slot_req.store(sk, std::memory_order_release);
-                    }
-                    const ImVec2 c(bx + btnD * 0.5f, by + btnD * 0.5f);
-                    const ImU32 ring = ws.aim_has_target ? kCols[sk] : IM_COL32(140, 152, 180, 170);
-                    d->AddCircleFilled(c, btnD * 0.5f, IM_COL32(14, 18, 30, 215), 28);
-                    d->AddCircle(c, btnD * 0.5f, ring, 28, 2.2f);
-                    const float fpx = 13.0f * S;
-                    const ImVec2 ts = CalcFontSz(kLbls[sk], fpx, true);
-                    DrawUiText(d, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), fpx, ring, kLbls[sk], true);
-                }
-            }
-            ImGui::End();
-            ImGui::PopStyleVar(2);
-        }
     }
 }
 
@@ -6331,48 +6104,6 @@ static bool DrawSliderIntRow(const char* id, const char* label, int* val, int lo
     return ch;
 }
 
-static bool DrawChipSelectorRow(const char* id_prefix, const char* label, int* selected,
-                                const char* const* labels, int count,
-                                float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
-    const bool dark = IsDarkStudioTheme(cfg.theme_id);
-    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
-    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 246, 255, 255) : IM_COL32(24, 30, 44, 255), op);
-    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(24, 28, 44, 255) : IM_COL32(246, 248, 255, 255), op);
-
-    const float h = 64.0f * S;
-    const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
-    ImDrawList* d = ImGui::GetWindowDrawList();
-    d->AddRectFilled(p, q, bg, 13.0f * S);
-    d->AddRect(p, q, WithAlphaU32(acc, 0.25f * op), 13.0f * S, 0, 1.0f);
-    DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 7.0f * S), 13.5f * S, ink, label, true);
-
-    const float gap = 7.0f * S;
-    const float padX = 10.0f * S;
-    const float cw = (w - padX * 2.0f - gap * static_cast<float>(count - 1)) / static_cast<float>(std::max(1, count));
-    const float ch = 28.0f * S;
-    const float cy0 = p.y + 30.0f * S;
-    bool changed = false;
-
-    for (int i = 0; i < count; ++i) {
-        const float cx0 = p.x + padX + static_cast<float>(i) * (cw + gap);
-        char cid[48];
-        std::snprintf(cid, sizeof(cid), "%s_%d", id_prefix, i);
-        ImGui::SetCursorScreenPos(ImVec2(cx0, cy0));
-        ImGui::InvisibleButton(cid, ImVec2(cw, ch));
-        if (IsScrollSafeTap(sc) && *selected != i) { *selected = i; changed = true; }
-        const bool act = (*selected == i);
-        const ImU32 cbg = act ? WithAlphaU32(acc, 0.90f * op)
-                              : WithAlphaU32(dark ? IM_COL32(36, 42, 62, 255) : IM_COL32(226, 232, 246, 255), op);
-        d->AddRectFilled(ImVec2(cx0, cy0), ImVec2(cx0 + cw, cy0 + ch), cbg, 8.0f * S);
-        const ImVec2 tsz = CalcFontSz(labels[i], 13.0f * S, true);
-        DrawUiText(d, ImVec2(cx0 + (cw - tsz.x) * 0.5f, cy0 + (ch - tsz.y) * 0.5f),
-                   13.0f * S, act ? IM_COL32(255, 255, 255, 255) : ink, labels[i], true);
-    }
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
-    return changed;
-}
-
 static bool DrawActionButtonRow(const char* id, const char* title, const char* sub, ImU32 tint,
                                 float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
@@ -6449,9 +6180,10 @@ static void DrawDynamicIsland(const WorldSnapshot& ws, OverlayConfig& cfg, float
 
         const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
         const ImU32 acc = ThemeAccentCol(cfg.theme_id);
+        const bool ling_act = (!cfg.menu_open && cfg.ling_enabled && !ws.ling_swords.empty());
         const ImU32 dotCol = cfg.menu_open       ? WithAlphaU32(acc, op)
                            : ws.retri_alert_now  ? IM_COL32(62, 255, 148, 255)
-                           : ws.aim_has_target   ? IM_COL32(72, 236, 255, 255)
+                           : ling_act            ? IM_COL32(72, 236, 255, 255)
                                                  : IM_COL32(52, 211, 128, 255);
         ImDrawList* d = ImGui::GetWindowDrawList();
 
@@ -6481,8 +6213,11 @@ static void DrawDynamicIsland(const WorldSnapshot& ws, OverlayConfig& cfg, float
             d->AddCircle(ImVec2(lensX, cy), 7.4f * P, IM_COL32(48, 56, 72, 195), 18, 1.0f);
             d->AddCircleFilled(ImVec2(lensX, cy), 4.0f * P, dotCol, 14);
 
+            char ling_lbl[24] = "";
+            if (ling_act) std::snprintf(ling_lbl, sizeof(ling_lbl), "LING x%zu", ws.ling_swords.size());
             const char* lbl = cfg.menu_open      ? "Close Menu"
                             : ws.retri_alert_now ? "RETRI NOW!"
+                            : ling_act           ? ling_lbl
                             : bot_alert          ? "BOT LOBBY"
                                                  : "Open Menu";
             const float lpx = 14.8f * P;
@@ -6554,7 +6289,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         d->AddRect(s_pos, wEnd, WithAlphaU32(acc, 0.68f * op), 24.0f * S, 0, 1.6f);
 
         // 8 Clean Tabs (Home, Visuals, Aim, Retri, Room, Bots, Radar, Settings)
-        static const char* kTabs[8] = { "Home", "Visuals", "Aim", "Retri", "Room", "Bots", "Radar", "Settings" };
+        static const char* kTabs[8] = { "Home", "Visuals", "Ling", "Retri", "Room", "Bots", "Radar", "Settings" };
         const float tabGap = 5.0f * S;
         const float availTabsW = std::min(winW * 0.72f, 700.0f * S);
         const float tabW = (availTabsW - 7.0f * tabGap) / 8.0f;
@@ -6571,7 +6306,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 3.3";
+        const char* brand = "STUDIO · MLBB 3.4";
         DrawUiText(d, ImVec2(s_pos.x + 18.0f * S, s_pos.y + 11.0f * S), 16.5f * S, WithAlphaU32(acc, op), brand, true);
         const ImU32 stCol = ws.in_battle ? IM_COL32(64, 232, 146, 255) : IM_COL32(252, 194, 52, 255);
         d->AddCircleFilled(ImVec2(s_pos.x + 23.0f * S, s_pos.y + 42.0f * S), 4.2f * S, WithAlphaU32(stCol, op), 12);
@@ -6621,8 +6356,8 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 char l1[96], l2[96], l3[96], l4[96];
                 std::snprintf(l1, sizeof(l1), "PID: %d   |   Status: %s", ws.pid, ws.status_diag.c_str());
                 std::snprintf(l2, sizeof(l2), "Cam: %s   |   Input: %s", ws.cam_diag.c_str(), ws.uinput_diag.c_str());
-                std::snprintf(l3, sizeof(l3), "Auto Retri: %d Dmg   |   Aim: %s", ws.computed_retri_dmg, ws.aim_has_target ? ws.aim_target_name.c_str() : "STANDBY");
-                std::snprintf(l4, sizeof(l4), "Enemies:%zu  Jungle:%d/%d  Retri:%d  AimCasts:%d", ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count, ws.aim_cast_count);
+                std::snprintf(l3, sizeof(l3), "Auto Retri: %d Dmg   |   Ling: %s (%zu)", ws.computed_retri_dmg, ws.ling_source_txt.c_str(), ws.ling_swords.size());
+                std::snprintf(l4, sizeof(l4), "Enemies:%zu  Jungle:%d/%d  Retri:%d  LingS2:%d", ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count, ws.ling_dash_count);
                 DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S), 14.0f * S, WithAlphaU32(acc, op), l1, true);
                 DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 39.0f * S), 13.0f * S, ink, l2, false);
                 DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 66.0f * S), 13.0f * S, ink, l3, false);
@@ -6635,15 +6370,14 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     cfg.retri_enabled = true; cfg.retri_uinput_tap = true; cfg.retri_show_banner = true;
                     SetToast("Jungler preset ON");
                 }
-                if (DrawActionButtonRow("##pre_aim", "JNI Aim Prediction Preset", "Lead Reticle + Aim Line + 1-Tap S1/S2/U Bar + ESP", IM_COL32(56, 238, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
-                    cfg.esp_enabled = true; cfg.aim_enabled = true; cfg.aim_visible_only = false;
-                    cfg.aim_show_line = true; cfg.aim_show_fov = true; cfg.aim_show_reticle = true;
-                    cfg.aim_fire_btn = true;
-                    SetToast("JNI Aim + Quick-Cast ON");
+                if (DrawActionButtonRow("##pre_ling", "Auto Ling 4-Sword Preset", "Ling Sword Auto-Dash + 3D Sword ESP + Auto Retri", IM_COL32(72, 224, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
+                    cfg.esp_enabled = true; cfg.ling_enabled = true; cfg.ling_auto_dash = true;
+                    cfg.ling_show_esp = true; cfg.retri_enabled = true; cfg.retri_uinput_tap = true;
+                    SetToast("Auto Ling Sword ON");
                 }
                 if (DrawActionButtonRow("##pre_off", "Turn All Off", "Zero background kernel reads", IM_COL32(238, 62, 88, 255), lw, S, cfg, g_eng.scroll_l)) {
-                    cfg.esp_enabled = false; cfg.aim_enabled = false; cfg.radar_enabled = false;
-                    cfg.retri_enabled = false; cfg.retri_calib_drag = false; cfg.aim_calib_drag = false;
+                    cfg.esp_enabled = false; cfg.ling_enabled = false; cfg.radar_enabled = false;
+                    cfg.retri_enabled = false; cfg.retri_calib_drag = false; cfg.ling_calib_drag = false;
                     cfg.bot_one_hit = false; cfg.bot_god_mode = false; cfg.bot_keep_gold = false;
                     SetToast("All features OFF");
                 }
@@ -6657,21 +6391,14 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##v_360", "360 Hero Ring", "Nearby enemy compass ring", &cfg.esp_360_ring, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##v_cd",  "Enemy Cooldowns", "Live S1 / S2 / ULT / Spell CD", &cfg.esp_cooldowns, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
-                DrawSectionHeader("JNI AIM PREDICTION (READ-ONLY)", lw, S, cfg);
-                DrawToggleRow("##a_en",   "Enable Aim Prediction", "Exact jni/MLBB_AutoSkill.h solver", &cfg.aim_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_near", "Hit Nearest Enemy", "ON = Nearest  |  OFF = Lowest HP%", &cfg.aim_target_nearest, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_ncir", "Floating Near Circle", "On-screen NEAR / LOW quick toggle", &cfg.aim_near_circle, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_vis",  "Visible Only", "Skip enemies hidden in fog of war", &cfg.aim_visible_only, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_ret",  "Show Aim Crosshair", "JNI intercept reticle + lead bridge", &cfg.aim_show_reticle, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_line", "Show Aim Lock Line", "Glowing ray from hero to intercept", &cfg.aim_show_line, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_fov",  "Show Range / FOV Ring", "3D ground 90°..360° range indicator", &cfg.aim_show_fov, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_all",  "Predict All Enemies", "Show reticles on all enemies in range", &cfg.aim_all_enemies, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_hero", "Auto Hero Ballistics", "Xavier/Selena/Kimmy/Franco/Novaria/etc.", &cfg.aim_auto_hero, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_fbtn", "Floating S1/S2/U Bar", "1-tap PHYS-MT predicted cast (no freeze)", &cfg.aim_fire_btn, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_as1",  "Auto Skill 1 (S1)", "Hands-free predicted S1 (skips dashes)", &cfg.aim_auto_s1, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_as2",  "Auto Skill 2 (S2)", "Hands-free predicted S2 (skips dashes)", &cfg.aim_auto_s2, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_as3",  "Auto Ult (S3)", "Hands-free predicted Ult (skips dashes)", &cfg.aim_auto_s3, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##a_cal",  "Drag Skill Rings", "Align S1/S2/ULT & Quick Bar positions", &cfg.aim_calib_drag, lw, S, cfg, g_eng.scroll_l);
+                DrawSectionHeader("AUTO LING SWORD (TEMPEST OF BLADES)", lw, S, cfg);
+                DrawToggleRow("##l_en",  "Enable Auto Ling Sword", "4-sword auto S2 chain + 3D markers", &cfg.ling_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_ad",  "Auto S2 Sword Dash", "Auto-dash through swords when S2 ready", &cfg.ling_auto_dash, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_esp", "3D Sword Path ESP", "Shows #1->#2->#3->#4 markers & line", &cfg.ling_show_esp, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_ol",  "Ling Hero Only (ID 84)", "OFF lets you test S2 dash on any hero", &cfg.ling_only_ling, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_geo", "Ult Geometric Fallback", "Auto 4-sword cross on Ult if MEM=0", &cfg.ling_geo_fallback, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_btn", "Floating SWORD Button", "Optional 1-tap manual dash trigger", &cfg.ling_trigger_btn, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##l_cal", "Drag SKILL 2 Ring", "Align purple ring over MLBB Skill 2", &cfg.ling_calib_drag, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 3) {
                 DrawSectionHeader("EXTERNAL AUTO RETRIBUTION", lw, S, cfg);
                 DrawToggleRow("##r_en",  "Enable Auto Retri", "100% auto damage + Lord hitbox fix", &cfg.retri_enabled, lw, S, cfg, g_eng.scroll_l);
@@ -6813,9 +6540,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const float gh = 176.0f * S;
                 rd->AddRectFilled(p0, ImVec2(p0.x + rw, p0.y + gh), cardBg, 14.0f * S);
                 rd->AddRect(p0, ImVec2(p0.x + rw, p0.y + gh), WithAlphaU32(acc, 0.34f * op), 14.0f * S, 0, 1.1f);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S),  13.2f * S, ink, "1. Aim Tab -> Enable Auto Aim + set 90°..360° FOV", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S),  13.2f * S, ink, "1. Ling Tab -> Enable Auto Ling Sword + align S2 ring", false);
                 DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 42.0f * S),  13.2f * S, ink, "2. Room Tab -> Check Ranks, UIDs & Bot/Human verdict", false);
-                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 72.0f * S),  13.2f * S, ink, "3. Aim Tab -> Exact JNI lead reticle + Aim Lock Line", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 72.0f * S),  13.2f * S, ink, "3. Cast Ling Ult -> Dump Ling Diag to lock sword ptrs", false);
                 DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 102.0f * S), 13.2f * S, ink, "4. Retri Tab -> align green ring on Retribution", false);
                 DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 132.0f * S), 13.5f * S, WithAlphaU32(acc, op), "5. Settings -> Save Config (keeps all positions)", true);
                 ImGui::Dummy(ImVec2(rw, gh + 10.0f * S));
@@ -6830,42 +6557,31 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##v_jg",  "Jungle Callouts", "Real creeps/buffs + RETRI!", &cfg.esp_jungle_callout, rw, S, cfg, g_eng.scroll_r);
                 DrawToggleRow("##v_bo",  "Boss & Buffs Only", "Lord / Turtle / Orange / Purple", &cfg.esp_boss_only, rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
-                DrawSectionHeader("JNI BALLISTICS, LINE & RANGE", rw, S, cfg);
-                static const char* kSlotChips[3] = { "Skill 1", "Skill 2", "Ultimate" };
-                DrawChipSelectorRow("##a_slot", "Ballistics Profile Slot", &cfg.aim_skill_slot, kSlotChips, 3, rw, S, cfg, g_eng.scroll_r);
-                DrawSliderFloatRow("##a_fovs", "FOV / Range Arc (90° - 360°)", &cfg.aim_fov_deg, 90.0f, 360.0f, "%.0f deg", rw, S, cfg, g_eng.scroll_r);
-                int fov_preset = (cfg.aim_fov_deg <= 105.0f) ? 0
-                               : (cfg.aim_fov_deg <= 200.0f) ? 1
-                               : (cfg.aim_fov_deg <= 300.0f) ? 2 : 3;
-                static const char* kFovChips[4] = { "90°", "180°", "270°", "360°" };
-                if (DrawChipSelectorRow("##a_fovp", "Quick Arc Presets (360° = JNI Default)", &fov_preset, kFovChips, 4, rw, S, cfg, g_eng.scroll_r)) {
-                    const float kAngles[4] = { 90.0f, 180.0f, 270.0f, 360.0f };
-                    cfg.aim_fov_deg = kAngles[fov_preset];
+                DrawSectionHeader("LING S2 DASH & SWORD TUNING", rw, S, cfg);
+                DrawSliderIntRow("##l_dly", "Dash Interval (ms)", &cfg.ling_dash_delay_ms, 40, 300, "%d ms", rw, S, cfg, g_eng.scroll_r);
+                DrawSliderFloatRow("##l_rng", "Max Sword Reach", &cfg.ling_max_range, 4.0f, 9.5f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
+                DrawSliderIntRow("##l_px",  "S2 Drag Radius (px)", &cfg.ling_drag_px, 60, 180, "%d px", rw, S, cfg, g_eng.scroll_r);
+                if (cfg.ling_geo_fallback) {
+                    DrawSliderIntRow("##l_udly", "Ult Land Delay (ms)", &cfg.ling_ult_delay_ms, 1000, 2000, "%d ms", rw, S, cfg, g_eng.scroll_r);
+                    DrawSliderFloatRow("##l_grad", "Geo Sword Radius", &cfg.ling_geo_radius, 3.2f, 5.5f, "%.2f m", rw, S, cfg, g_eng.scroll_r);
+                    DrawSliderFloatRow("##l_gang", "Geo Cross Angle", &cfg.ling_geo_angle_deg, 0.0f, 90.0f, "%.0f deg", rw, S, cfg, g_eng.scroll_r);
                 }
-                DrawSliderFloatRow("##a_rngs", "Aim Line & Lock Range", &cfg.aim_max_range, 6.0f, 30.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderFloatRow("##a_lw",   "Aim Line Thickness", &cfg.aim_line_width, 1.5f, 6.0f, "%.1f px", rw, S, cfg, g_eng.scroll_r);
-                if (!cfg.aim_auto_hero) {
-                    DrawSliderFloatRow("##a_ps", "Manual Proj Speed", &cfg.aim_proj_speed, 6.0f, 35.0f, "%.1f m/s", rw, S, cfg, g_eng.scroll_r);
-                    DrawSliderIntRow("##a_wu",   "Manual Windup (ms)", &cfg.aim_windup_ms, 0, 850, "%d ms", rw, S, cfg, g_eng.scroll_r);
+                if (DrawActionButtonRow("##l_ts2", "Test S2 Dash Now", "Fires 1 fast 32ms PHYS-MT drag on SKILL 2", IM_COL32(168, 128, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.ling_test_s2_req.store(true, std::memory_order_release);
                 }
-                DrawSliderIntRow("##a_dpx", "Cast Drag Radius (px)", &cfg.aim_drag_px, 60, 180, "%d px", rw, S, cfg, g_eng.scroll_r);
-                int test_sel = -1;
-                static const char* kTestChips[4] = { "Test S1", "Test S2", "Test ULT", "Test SP" };
-                if (DrawChipSelectorRow("##a_tbtn", "Test Predicted Drag-Cast", &test_sel, kTestChips, 4, rw, S, cfg, g_eng.scroll_r)) {
-                    g_eng.aim_test_slot_req.store(test_sel, std::memory_order_release);
+                if (DrawActionButtonRow("##l_diag", "Dump Ling Sword Diag", "Cast Ling Ult then tap -> logs live sword ptrs!", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.dump_debug_req.store(true, std::memory_order_release);
                 }
-                char at1[128], at2[128];
-                std::snprintf(at1, sizeof(at1), "Hero: %s  |  Profile: %s  |  Mode: %s",
+                char lt1[128], lt2[128];
+                std::snprintf(lt1, sizeof(lt1), "Hero: %s  |  Swords: %zu (%s)",
                               ws.self_hero_name.empty() ? "-" : ws.self_hero_name.c_str(),
-                              ws.aim_profile_txt.c_str(),
-                              cfg.aim_target_nearest ? "NEAREST" : "LOW HP");
-                std::snprintf(at2, sizeof(at2), "Target: %s (%.1fm)  |  Spd: %.1fm/s  |  Lead: +%.0fms",
-                              ws.aim_has_target ? ws.aim_target_name.c_str() : "NONE",
-                              ws.aim_target_dist, ws.aim_target_spd, ws.aim_target_lead * 1000.0f);
+                              ws.ling_swords.size(), ws.ling_source_txt.c_str());
+                std::snprintf(lt2, sizeof(lt2), "S2: %s (%.1fs)  |  ULT: %.1fs  |  Dashes: %d",
+                              ws.ling_s2_ready ? "READY" : "CD", ws.ling_s2_cd, ws.ling_ult_cd, ws.ling_dash_count);
                 ImDrawList* rd = ImGui::GetWindowDrawList();
                 const ImVec2 tp = ImGui::GetCursorScreenPos();
-                DrawUiText(rd, tp, 12.4f * S, ink, at1, true);
-                DrawUiText(rd, ImVec2(tp.x, tp.y + 20.0f * S), 12.2f * S, muted, at2, false);
+                DrawUiText(rd, tp, 12.4f * S, ink, lt1, true);
+                DrawUiText(rd, ImVec2(tp.x, tp.y + 20.0f * S), 12.2f * S, muted, lt2, false);
                 ImGui::Dummy(ImVec2(rw, 44.0f * S));
             } else if (cfg.active_page == 3) {
                 DrawSectionHeader("COUNTER-SNIPE & RETRI TUNING", rw, S, cfg);
@@ -6968,7 +6684,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             } else {
                 DrawSectionHeader("THEME & ACTIONS", rw, S, cfg);
                 DrawSliderIntRow("##s_th", ThemeName(cfg.theme_id), &cfg.theme_id, 0, THEME_COUNT - 1, "%d", rw, S, cfg, g_eng.scroll_r);
-                if (DrawActionButtonRow("##s_save", "Save Config", "Persists Aim, Retri, Room, Radar & Theme", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
+                if (DrawActionButtonRow("##s_save", "Save Config", "Persists Ling, Retri, Room, Radar & Theme", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
                     SaveConfigToFile(cfg);
                 }
                 if (DrawActionButtonRow("##s_dbg", "Dump Practice Diag", "Writes /data/local/tmp/.dc_m_diag.txt", IM_COL32(92, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
@@ -6988,8 +6704,8 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
     { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
     const float S = std::clamp(std::min(sw, sh) / 620.0f, 0.85f, 1.72f);
     RenderMlbbEspAndRadar(ws, cfg, sw, sh, S);
-    RenderMlbbAimOverlay(ws, cfg, sw, sh, S);
-    DrawRetriAndAimControls(ws, cfg, sw, sh, S);
+    RenderLingSwordOverlay(ws, cfg, sw, sh, S);
+    DrawRetriAndLingControls(ws, cfg, sw, sh, S);
     RenderControlCenter(ws, cfg, sw, sh, S);
     DrawDynamicIsland(ws, cfg, sw, sh, S);
     if (cfg.show_touch_dot) {
@@ -7103,8 +6819,8 @@ static void RenderThreadMain() {
         }
 
         OverlayConfig cfg; { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
-        const bool any_visual = cfg.menu_open || cfg.esp_enabled || cfg.aim_enabled || cfg.radar_enabled || cfg.room_show_badge ||
-                                cfg.retri_enabled || cfg.retri_calib_drag || cfg.aim_calib_drag || cfg.show_touch_dot;
+        const bool any_visual = cfg.menu_open || cfg.esp_enabled || cfg.ling_enabled || cfg.radar_enabled || cfg.room_show_badge ||
+                                cfg.retri_enabled || cfg.retri_calib_drag || cfg.ling_calib_drag || cfg.show_touch_dot;
         const bool had_touch = g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel);
         const bool want_shot = g_eng.shot_requested.load(std::memory_order_relaxed);
         if (!any_visual && !had_touch && !want_shot) {
@@ -7122,7 +6838,7 @@ static void RenderThreadMain() {
         }
 
         WorldSnapshot ws; { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
-        if ((cfg.esp_enabled || cfg.aim_enabled) && ws.in_battle && ws.cam.valid && IsValidPtr(ws.cam.native_cam)) {
+        if ((cfg.esp_enabled || cfg.ling_enabled) && ws.in_battle && ws.cam.valid && IsValidPtr(ws.cam.native_cam)) {
             const int32_t lpid = g_eng.live_pid.load(std::memory_order_relaxed);
             const uint64_t lcam = g_eng.live_native_cam.load(std::memory_order_acquire);
             const uint64_t loff = g_eng.live_mat_off.load(std::memory_order_relaxed);
@@ -7207,18 +6923,7 @@ static void RenderThreadMain() {
                             const size_t bi = static_cast<size_t>(en_bi0) + i;
                             if (bi < batch.size() && batch[bi].status == 0 &&
                                 std::isfinite(live_en[i].x) && std::isfinite(live_en[i].z)) {
-                                const float dx = live_en[i].x - ws.enemies[i].world_pos.x;
-                                const float dz = live_en[i].z - ws.enemies[i].world_pos.z;
                                 ws.enemies[i].world_pos = live_en[i];
-                                if (ws.enemies[i].has_pred) {
-                                    ws.enemies[i].pred_pos.x += dx;
-                                    ws.enemies[i].pred_pos.z += dz;
-                                }
-                                if (ws.aim_has_target && ws.enemies[i].hero_ptr == ws.aim_target_ptr) {
-                                    ws.aim_target_pos = live_en[i];
-                                    ws.aim_pred_pos.x += dx;
-                                    ws.aim_pred_pos.z += dz;
-                                }
                                 pos_ok++;
                             }
                         }
