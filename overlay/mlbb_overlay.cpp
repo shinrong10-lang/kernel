@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.5 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.6 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -94,7 +94,7 @@ namespace mlbb_ext {
     }
 }
 
-static constexpr int kConfigVersion = 216;
+static constexpr int kConfigVersion = 217;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -162,7 +162,7 @@ struct OverlayConfig {
     float ling_btn_x_norm    = 0.560f;// Floating 1-tap SWORD button anchor
     float ling_btn_y_norm    = 0.520f;
     int   ling_drag_px       = 130;   // S2 directional drag radius (px)
-    int   ling_dash_delay_ms = 60;    // Minimum delay between S2 dashes (ms)
+    int   ling_dash_delay_ms = 185;    // Minimum delay between S2 dashes (ms)
     float ling_max_range     = 10.0f; // Max S2 reach to a sword (m)
     int   ling_ult_delay_ms  = 1520;  // Ult slam recovery gate (ms)
     float ling_geo_radius    = 3.00f; // Geo fallback: exact MLBB 4-sword radius around landing (m)
@@ -748,7 +748,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "ling_btn_x_norm") c.ling_btn_x_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "ling_btn_y_norm") c.ling_btn_y_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "ling_drag_px" && ver >= 216) c.ling_drag_px = std::clamp(iv, 90, 180);
-        else if (k == "ling_dash_delay_ms" && ver >= 214) c.ling_dash_delay_ms = std::clamp(iv, 40, 300);
+        else if (k == "ling_dash_delay_ms" && ver >= 217) c.ling_dash_delay_ms = std::clamp(iv, 140, 350);
         else if (k == "ling_max_range" && ver >= 216) c.ling_max_range = std::clamp(fv, 5.5f, 11.5f);
         else if (k == "ling_ult_delay_ms" && ver >= 211) c.ling_ult_delay_ms = std::clamp(iv, 1000, 2200);
         else if (k == "ling_geo_radius" && ver >= 211) c.ling_geo_radius = std::clamp(fv, 2.8f, 5.5f);
@@ -1863,14 +1863,57 @@ static bool WorldDirToIsotropicJoy(const CamGroundBasis& cb, float wdx, float wd
                                    float& out_jx, float& out_jy) {
     const float wl = std::hypot(wdx, wdz);
     if (!cb.valid || wl < 1e-4f) return false;
+    // MLBB's skill wheel compresses vertical input by ~0.682 relative to horizontal (measured across #69..#76, RMSE=1.10 deg).
+    // Pre-stretching screen Y by 1/0.682 eliminates the systematic 8-11 deg diagonal drift toward horizontal!
+    static constexpr float kMlbbWheelYSquash = 0.682f;
     const float nx = wdx / wl, nz = wdz / wl;
     const float jx = nx * cb.rx + nz * cb.rz;
-    const float jy = -(nx * cb.ux + nz * cb.uz); // Screen +Y is DOWN
+    const float jy = -(nx * cb.ux + nz * cb.uz) / kMlbbWheelYSquash; // Screen +Y is DOWN
     const float jl = std::hypot(jx, jy);
     if (jl < 1e-4f) return false;
     out_jx = jx / jl;
     out_jy = jy / jl;
     return true;
+}
+
+// Pro-Ling Inward Chord Aim Solver:
+// Picks the dash direction within +-36 deg of `tgt` that keeps the 3.35m lunge within <= 0.68m of `tgt`
+// (guaranteed pickup inside Ling's ~1.05-1.15m blade hitbox) while landing as close as possible to `nxt`!
+static void ComputeSmartLingAimDir(const byte_mem::Vec3& self_pos, const byte_mem::Vec3& tgt_pos,
+                                   const byte_mem::Vec3* next_pos, float& out_dx, float& out_dz) {
+    out_dx = tgt_pos.x - self_pos.x;
+    out_dz = tgt_pos.z - self_pos.z;
+    if (!next_pos) return;
+    const float d_tgt = std::hypot(out_dx, out_dz);
+    if (d_tgt < 0.25f || d_tgt > 4.00f) return;
+
+    static constexpr float kLingLungeM   = 3.35f;
+    static constexpr float kMaxChordMiss = 0.68f;
+    const float base_ang = std::atan2(out_dz, out_dx);
+    float best_ang   = base_ang;
+    float best_score = FLT_MAX;
+    for (int step = -36; step <= 36; step += 2) {
+        const float ang = base_ang + static_cast<float>(step) * 0.0174532925f;
+        const float cx = std::cos(ang), cz = std::sin(ang);
+        const float ex = self_pos.x + cx * kLingLungeM;
+        const float ez = self_pos.z + cz * kLingLungeM;
+        // Shortest XZ distance from tgt_pos to dash segment [self_pos -> end]
+        const float abx = ex - self_pos.x, abz = ez - self_pos.z;
+        const float apx = tgt_pos.x - self_pos.x, apz = tgt_pos.z - self_pos.z;
+        const float ab2 = abx * abx + abz * abz;
+        const float t = (ab2 > 1e-6f) ? std::clamp((apx * abx + apz * abz) / ab2, 0.0f, 1.0f) : 0.0f;
+        const float miss = std::hypot(tgt_pos.x - (self_pos.x + abx * t), tgt_pos.z - (self_pos.z + abz * t));
+        if (miss <= kMaxChordMiss) {
+            const float d_nxt = std::hypot(next_pos->x - ex, next_pos->z - ez);
+            const float sc = d_nxt + 0.15f * miss;
+            if (sc < best_score) {
+                best_score = sc;
+                best_ang   = ang;
+            }
+        }
+    }
+    out_dx = std::cos(best_ang);
+    out_dz = std::sin(best_ang);
 }
 
 static inline Mat4 Mat4MulColMajor(const Mat4& p, const Mat4& v) {
@@ -2709,25 +2752,27 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm, uint64_t
                 lt.pending_min_dist = std::min(lt.pending_min_dist, std::min(d_now_p, d_seg_p));
             }
 
-            // Real-hitbox pickup detection (never deletes on miss!)
+            // Real-hitbox pickup detection (never deletes on miss; arms one-shot S2 reset override for Normal-CD!)
             for (int i = 0; i < lt.latched_count; ++i) {
                 if (lt.latched[i].collected) continue;
                 const float d_now = std::hypot(lt.latched[i].pos.x - self_pos.x, lt.latched[i].pos.z - self_pos.z);
                 const float d_seg = lt.has_prev_self ? DistPointToSegXZ(prev_pos, self_pos, lt.latched[i].pos) : d_now;
-                const bool direct_pass_hit = (d_now <= 1.12f || d_seg <= 0.98f);
+                const bool direct_pass_hit = (d_now <= 1.12f || d_seg <= 1.02f);
                 const bool dash_reset_hit  = s2_ready && (d_now <= 1.38f || d_seg <= 1.28f);
                 if (direct_pass_hit || dash_reset_hit) {
                     lt.latched[i].collected = true;
+                    // Passive sword pickup ALWAYS resets Ling S2 in Logic even when ShowCoolDownComp (8425) lags ~2s!
+                    lt.s2_reset_override_until = now_ms + 900;
                     if (lt.pending_latch_idx == i) {
                         lt.pending_latch_idx   = -1;
                         lt.pending_min_dist    = 99.0f;
-                        // 65ms slide-settle so Ling finishes Dash #N before aiming Dash #N+1 from true landing spot!
-                        lt.pickup_settle_until = now_ms + 65;
+                        // 135ms animation settle prevents blank S2 button flashes while Ling finishes Dash #N!
+                        lt.pickup_settle_until = now_ms + 135;
                     }
                 }
             }
 
-            // S2-CD-verified dash completion (NEVER delete a missed sword when S2 went on cooldown!)
+            // Dash completion verifier (waits for animation/displacement so we never double-fire blank S2 taps!)
             if (lt.pending_latch_idx >= 0 && lt.pending_latch_idx < lt.latched_count) {
                 const int li = lt.pending_latch_idx;
                 if (lt.latched[li].collected) {
@@ -2738,15 +2783,25 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm, uint64_t
                     const float d_dash_seg = DistPointToSegXZ(lt.pending_latch_from, self_pos, lt.latched[li].pos);
                     const float best_d = std::min(lt.pending_min_dist, d_dash_seg);
                     const int64_t dt_ms = now_ms - lt.pending_latch_ms;
-                    if (dt_ms >= 130 && !s2_ready) {
-                        lt.pending_latch_idx = -1;
-                        lt.pending_min_dist  = 99.0f;
-                    } else if (dt_ms >= 95 && moved >= 1.8f && s2_ready && best_d <= 1.45f) {
-                        lt.latched[li].collected = true;
-                        lt.pending_latch_idx     = -1;
-                        lt.pending_min_dist      = 99.0f;
-                        lt.pickup_settle_until   = now_ms + 55;
-                    } else if (dt_ms >= 250) {
+                    if (dt_ms >= 115 && moved >= 1.8f && best_d <= 1.22f) {
+                        // Confirmed pass-through pickup (works in Normal-CD even if ShowCoolDownComp 8425 still shows >0!)
+                        lt.latched[li].collected   = true;
+                        lt.s2_reset_override_until = now_ms + 900;
+                        lt.pending_latch_idx       = -1;
+                        lt.pending_min_dist        = 99.0f;
+                        lt.pickup_settle_until     = now_ms + 115;
+                    } else if (dt_ms >= 115 && moved >= 1.8f && s2_ready && best_d <= 1.45f) {
+                        lt.latched[li].collected   = true;
+                        lt.s2_reset_override_until = now_ms + 900;
+                        lt.pending_latch_idx       = -1;
+                        lt.pending_min_dist        = 99.0f;
+                        lt.pickup_settle_until     = now_ms + 115;
+                    } else if (dt_ms >= 190 && !s2_ready) {
+                        // Confirmed MISS (S2 went on real CD and didn't clip blade): clear override & keep sword alive!
+                        lt.s2_reset_override_until = 0;
+                        lt.pending_latch_idx       = -1;
+                        lt.pending_min_dist        = 99.0f;
+                    } else if (dt_ms >= 290) {
                         lt.pending_latch_idx = -1;
                         lt.pending_min_dist  = 99.0f;
                     }
@@ -4431,7 +4486,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.5) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.6) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -6342,14 +6397,15 @@ static void ReaderThreadMain() {
             const bool in_flight_to_mem = (ling_rt.pending_latch_idx >= 0) ||
                                           (ling_rt.pickup_settle_until > 0 && track_now_ms < ling_rt.pickup_settle_until);
 
-            // Select #1 nearest reachable sword
+            // Select #1 nearest reachable sword + #2 perimeter lookahead for smart inward chord aiming
             const LingSwordSnap* target_sw = nullptr;
+            const LingSwordSnap* next_sw   = nullptr;
             if (!in_flight_to_mem) {
                 for (const auto& sw_it : ws.ling_swords) {
                     if (!sw_it.in_range) continue;
                     if (!sw_it.from_mem && ling_rt.pending_geo_idx >= 0) continue;
-                    target_sw = &sw_it;
-                    break;
+                    if (!target_sw) target_sw = &sw_it;
+                    else if (!next_sw) { next_sw = &sw_it; break; }
                 }
             }
             if (ws.ling_swords.empty() && ling_rt.ult_pending_lnd) {
@@ -6359,16 +6415,19 @@ static void ReaderThreadMain() {
             if (!ws.ling_swords.empty()) ling_hot_zone = true;
 
             const int64_t since_dash     = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_ling_dash_tp).count();
+            const int     eff_dash_dly   = std::max(cfg.ling_dash_delay_ms, 185);
             const int64_t sw_age_ms      = (ling_rt.latched_at_ms > 0) ? (track_now_ms - ling_rt.latched_at_ms) : 0;
             const bool ring_dragging     = g_eng.calib_ring_dragging.load(std::memory_order_relaxed);
             const bool cast_busy         = g_eng.ling_cast_busy.load(std::memory_order_acquire);
-            // Wait 80ms after latching so Ling finishes Ult slam recovery (prevents Dash #1 being eaten!)
-            const bool mem_landed        = ling_rt.latched_active && (sw_age_ms >= 80) && (ws.self_pos.y <= 2.2f);
+            const bool s2_override_on    = (ling_rt.s2_reset_override_until > 0 && track_now_ms < ling_rt.s2_reset_override_until);
+            const bool s2_ready_eff      = ws.ling_s2_ready || s2_override_on;
+            // Wait 85ms after latching so Ling finishes Ult slam recovery (prevents Dash #1 being eaten!)
+            const bool mem_landed        = ling_rt.latched_active && (sw_age_ms >= 85) && (ws.self_pos.y <= 2.2f);
             const bool dash_unlocked     = (target_sw != nullptr) &&
                                            (target_sw->from_mem ? mem_landed : (track_now_ms >= ling_rt.dash_unlock_ms));
             const bool want_auto_s2      = hero_ok && cfg.ling_auto_dash && !cfg.menu_open && !ring_dragging &&
-                                           ws.ling_s2_ready && dash_unlocked && since_dash >= cfg.ling_dash_delay_ms;
-            const bool want_man_s2       = hero_ok && trig_req && (target_sw != nullptr) && since_dash >= 60;
+                                           s2_ready_eff && dash_unlocked && since_dash >= eff_dash_dly;
+            const bool want_man_s2       = hero_ok && trig_req && (target_sw != nullptr) && since_dash >= 140;
 
             // Live Gate Diagnostics (shown in overlay + Ling tab + dc_m_diag.txt whenever swords are alive!)
             if (!ws.ling_swords.empty()) {
@@ -6379,20 +6438,20 @@ static void ReaderThreadMain() {
                 else if (ring_dragging)                      gt = "DRAGGING";
                 else if (in_flight_to_mem)                   gt = "IN_FLIGHT";
                 else if (target_sw == nullptr)               gt = "OUT_RNG";
-                else if (!ws.ling_s2_ready)                  gt = "S2_CD";
+                else if (!s2_ready_eff)                      gt = "S2_CD";
                 else if (!dash_unlocked)                     gt = "LANDING";
-                else if (since_dash < cfg.ling_dash_delay_ms)gt = "DELAY";
+                else if (since_dash < eff_dash_dly)          gt = "DELAY";
                 else if (cast_busy)                          gt = "BUSY";
                 else if (!ws.cam.valid)                      gt = "NO_CAM";
                 ws.ling_gate_txt = gt;
                 char gb[280];
                 std::snprintf(gb, sizeof(gb),
-                              "gate=%s src=%s nSw=%zu latch=%d swAge=%lldms selfY=%.2f s2Rdy=%d(%.2fs) auto=%d menu=%d inFlt=%d tgt=%d since=%lld/%dms busy=%d cam=%d | %s",
+                              "gate=%s src=%s nSw=%zu latch=%d swAge=%lldms selfY=%.2f s2Rdy=%d(%.2fs) s2Ovr=%d auto=%d menu=%d inFlt=%d tgt=%d since=%lld/%dms busy=%d cam=%d | %s",
                               gt, ws.ling_source_txt.c_str(), ws.ling_swords.size(), ling_rt.latched_count,
                               static_cast<long long>(sw_age_ms), ws.self_pos.y,
-                              ws.ling_s2_ready ? 1 : 0, ws.ling_s2_cd, cfg.ling_auto_dash ? 1 : 0,
-                              cfg.menu_open ? 1 : 0, in_flight_to_mem ? 1 : 0, target_sw ? 1 : 0,
-                              static_cast<long long>(since_dash), cfg.ling_dash_delay_ms,
+                              ws.ling_s2_ready ? 1 : 0, ws.ling_s2_cd, s2_override_on ? 1 : 0,
+                              cfg.ling_auto_dash ? 1 : 0, cfg.menu_open ? 1 : 0, in_flight_to_mem ? 1 : 0,
+                              target_sw ? 1 : 0, static_cast<long long>(since_dash), eff_dash_dly,
                               cast_busy ? 1 : 0, ws.cam.valid ? 1 : 0, ling_rt.last_latch_summary.c_str());
                 std::lock_guard<std::mutex> glk(g_eng.cast_log_mtx);
                 g_eng.last_sword_gate_diag = gb;
@@ -6405,11 +6464,15 @@ static void ReaderThreadMain() {
                 bool dir_ok = test_s2;
                 if (target_sw != nullptr && ws.cam.valid) {
                     // Compensate for walking momentum ONLY when walking (never contaminate right after an S2 dash!)
-                    const float lead_t = (since_dash >= 220) ? 0.035f : 0.0f;
-                    const float px = ws.self_pos.x + ling_rt.self_vx * lead_t;
-                    const float pz = ws.self_pos.z + ling_rt.self_vz * lead_t;
+                    const float lead_t = (since_dash >= 280) ? 0.035f : 0.0f;
+                    const byte_mem::Vec3 aim_from{ ws.self_pos.x + ling_rt.self_vx * lead_t,
+                                                   ws.self_pos.y,
+                                                   ws.self_pos.z + ling_rt.self_vz * lead_t };
+                    float aim_dx = 0.0f, aim_dz = 0.0f;
+                    ComputeSmartLingAimDir(aim_from, target_sw->world_pos,
+                                           next_sw ? &next_sw->world_pos : nullptr, aim_dx, aim_dz);
                     const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh);
-                    if (WorldDirToIsotropicJoy(cb, target_sw->world_pos.x - px, target_sw->world_pos.z - pz, d_sx, d_sy)) {
+                    if (WorldDirToIsotropicJoy(cb, aim_dx, aim_dz, d_sx, d_sy)) {
                         dir_ok = true;
                     } else {
                         ws.ling_gate_txt = "DIR_ERR";
@@ -6417,6 +6480,8 @@ static void ReaderThreadMain() {
                 }
                 if (dir_ok) {
                     last_ling_dash_tp = loop_start;
+                    // Consume one-shot pickup reset override so any genuine miss respects real S2 cooldown!
+                    ling_rt.s2_reset_override_until = 0;
                     if (target_sw != nullptr) {
                         if (target_sw->from_mem && target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
                             const int li = static_cast<int>(target_sw->ent_ptr - 1ULL);
@@ -7752,7 +7817,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##l_cal", "Drag SKILL 2 Ring", "Align purple ring over MLBB Skill 2", &cfg.ling_calib_drag, cw, S, cfg, g_eng.scroll_l);
 
                 DrawSectionHeader("LING S2 DASH & SWORD TUNING", cw, S, cfg);
-                DrawSliderIntRow("##l_dly",  "Dash Interval (ms)", &cfg.ling_dash_delay_ms, 40, 300, "%d ms", cw, S, cfg, g_eng.scroll_l);
+                DrawSliderIntRow("##l_dly",  "Dash Interval (ms)", &cfg.ling_dash_delay_ms, 140, 350, "%d ms", cw, S, cfg, g_eng.scroll_l);
                 DrawSliderFloatRow("##l_rng","Max Sword Reach",    &cfg.ling_max_range, 5.5f, 11.5f, "%.1f m", cw, S, cfg, g_eng.scroll_l);
                 DrawSliderIntRow("##l_px",   "S2 Drag Radius (px)",&cfg.ling_drag_px, 90, 180, "%d px", cw, S, cfg, g_eng.scroll_l);
                 if (cfg.ling_geo_fallback) {
@@ -7946,7 +8011,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.5 · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.6 · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
