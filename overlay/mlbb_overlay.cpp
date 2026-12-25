@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.9 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 3.0 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -52,7 +52,7 @@
 
 namespace {
 
-static constexpr int kConfigVersion = 205;
+static constexpr int kConfigVersion = 206;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -133,7 +133,7 @@ struct OverlayConfig {
     float aim_sp_y_norm      = 0.893f;
     float aim_fire_x_norm    = 0.650f;// Floating Quick-Aim bar anchor
     float aim_fire_y_norm    = 0.640f;
-    int   aim_drag_px        = 125;   // Directional drag radius on MLBB skill joystick (px)
+    int   aim_drag_px        = 105;   // Directional drag radius on MLBB skill joystick (px)
     bool  aim_auto_hero      = true;  // Auto-select projectile speed/windup from your hero
     float aim_proj_speed     = 18.0f; // Manual skillshot projectile speed (m/s)
     int   aim_windup_ms      = 160;   // Manual skill cast windup (ms)
@@ -430,8 +430,14 @@ struct EngineState {
     std::mutex snap_mtx;
     WorldSnapshot snap;
 
-    std::atomic<uint32_t> user_slot_mask{0}; // Bitmask of active user fingers on slots 0..8
-    std::atomic<int>      last_user_slot{0}; // Last physical MT slot touched by user (0..8)
+    std::atomic<uint32_t> user_slot_mask{0}; // Bitmask of active user fingers on slots 0..7
+    std::atomic<int>      last_user_slot{0}; // Last physical MT slot touched by user (0..7)
+    std::atomic<int>      hw_cur_slot{0};    // Exact last ABS_MT_SLOT emitted by hardware touchscreen
+    std::atomic<bool>     in_battle_live{false};
+    std::mutex            input_write_mtx;   // Serializes ALL writes to uinput_fd / phys_fd
+    std::atomic<int>      proxy_uinput_fd{-1};
+    std::atomic<bool>     proxy_grabbed{false};
+    std::atomic<bool>     proxy_uinput_ready{false};
     std::mutex touch_mtx;
     std::vector<TouchEvent> touch_queue;
     std::string touch_dev_name = "scanning...";
@@ -895,15 +901,25 @@ public:
         const int tid = ++track_id_;
         if (track_id_ > 60000) track_id_ = 100;
 
-        const int slot = is_phys_ ? std::clamp(mt_slot, 7, 9) : 0;
-        const bool udown = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const bool use_proxy = g_eng.proxy_grabbed.load(std::memory_order_acquire) &&
+                               (g_eng.proxy_uinput_fd.load(std::memory_order_relaxed) >= 0);
+        const int out_fd = use_proxy ? g_eng.proxy_uinput_fd.load(std::memory_order_relaxed) : fd_;
+        const bool shared_mt = use_proxy || is_phys_;
+        const int slot = shared_mt ? std::clamp(mt_slot, 8, 9) : 0;
 
-        // Atomic single-write DOWN packet (eliminates interleaving with hardware touchscreen IRQ!)
-        struct input_event evs[12]{};
+        auto write_pkt = [&](const struct input_event* arr, int count) -> bool {
+            std::lock_guard<std::mutex> lk(g_eng.input_write_mtx);
+            return ::write(out_fd, arr, static_cast<size_t>(count) * sizeof(struct input_event)) > 0;
+        };
+
+        // Atomic single-write DOWN packet (restores hw_cur_slot so left joystick slot 0 is NEVER hijacked!)
+        struct input_event evs[14]{};
         int n = 0;
         auto push_ev = [&](uint16_t t, uint16_t c, int32_t v) {
             evs[n].type = t; evs[n].code = c; evs[n].value = v; ++n;
         };
+        const bool udown = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const int hw_slot0 = std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7);
         push_ev(EV_ABS, ABS_MT_SLOT, slot);
         push_ev(EV_ABS, ABS_MT_TRACKING_ID, tid);
         push_ev(EV_ABS, ABS_MT_POSITION_X, rx);
@@ -915,8 +931,9 @@ public:
             push_ev(EV_ABS, ABS_Y, ry);
             push_ev(EV_KEY, BTN_TOUCH, 1);
         }
+        if (is_phys_ && !use_proxy) push_ev(EV_ABS, ABS_MT_SLOT, hw_slot0);
         push_ev(EV_SYN, SYN_REPORT, 0);
-        if (::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event)) <= 0) return false;
+        if (!write_pkt(evs, n)) return false;
 
         // 15-19ms frame-safe hold so Unity/NGUI ALWAYS registers DOWN + UP across a 60Hz/90Hz/120Hz tick!
         const useconds_t hold_us = fast_mode
@@ -924,21 +941,20 @@ public:
             : static_cast<useconds_t>(22000 + (std::rand() % 14000));
         ::usleep(hold_us);
 
-        // Atomic single-write UP packet (preserves active user fingers on slots 0..8!)
-        const bool sdown = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
-        const int restore_slot = std::clamp(g_eng.last_user_slot.load(std::memory_order_relaxed), 0, 7);
+        // Atomic single-write UP packet (preserves active user fingers on slots 0..7!)
+        const bool sdown = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const int hw_slot1 = std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7);
         n = 0;
         std::memset(evs, 0, sizeof(evs));
         push_ev(EV_ABS, ABS_MT_SLOT, slot);
         push_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
         if (!sdown) push_ev(EV_KEY, BTN_TOUCH, 0);
-        if (is_phys_) push_ev(EV_ABS, ABS_MT_SLOT, restore_slot);
+        if (is_phys_ && !use_proxy) push_ev(EV_ABS, ABS_MT_SLOT, hw_slot1);
         push_ev(EV_SYN, SYN_REPORT, 0);
-        const ssize_t wr = ::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event));
-        return wr > 0;
+        return write_pkt(evs, n);
     }
 
-    // Smooth atomic directional drag-cast for MLBB skillshots (Press -> 4-step drag along (dir_sx, dir_sy) -> Release)
+    // Smooth atomic directional drag-cast for MLBB skillshots (Press -> 4-step drag -> Release)
     bool DragCastNormalized(float btn_x_norm, float btn_y_norm,
                             float dir_sx, float dir_sy, float drag_px, int mt_slot = 8) {
         if (!EnsureOpen()) return false;
@@ -964,21 +980,32 @@ public:
             out_ry = std::clamp(min_y_ + static_cast<int>(std::lround(ny * static_cast<float>(max_y_ - min_y_))), min_y_, max_y_);
         };
 
+        const bool use_proxy = g_eng.proxy_grabbed.load(std::memory_order_acquire) &&
+                               (g_eng.proxy_uinput_fd.load(std::memory_order_relaxed) >= 0);
+        const int out_fd = use_proxy ? g_eng.proxy_uinput_fd.load(std::memory_order_relaxed) : fd_;
+        const bool shared_mt = use_proxy || is_phys_;
+        const int slot = shared_mt ? std::clamp(mt_slot, 8, 9) : 0;
+
+        auto write_pkt = [&](const struct input_event* arr, int count) -> bool {
+            std::lock_guard<std::mutex> lk(g_eng.input_write_mtx);
+            return ::write(out_fd, arr, static_cast<size_t>(count) * sizeof(struct input_event)) > 0;
+        };
+
         const int tid = ++track_id_;
         if (track_id_ > 60000) track_id_ = 100;
-        const int slot = is_phys_ ? std::clamp(mt_slot, 7, 9) : 0;
 
         int rx0 = 0, ry0 = 0;
         scr_to_raw(btn_x_norm, btn_y_norm, rx0, ry0);
 
-        struct input_event evs[12]{};
+        struct input_event evs[14]{};
         int n = 0;
         auto push_ev = [&](uint16_t t, uint16_t c, int32_t v) {
             evs[n].type = t; evs[n].code = c; evs[n].value = v; ++n;
         };
 
         // 1. Atomic DOWN on calibrated skill button
-        const bool udown0 = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const bool udown0 = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const int hw_s0 = std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7);
         push_ev(EV_ABS, ABS_MT_SLOT, slot);
         push_ev(EV_ABS, ABS_MT_TRACKING_ID, tid);
         push_ev(EV_ABS, ABS_MT_POSITION_X, rx0);
@@ -990,16 +1017,23 @@ public:
             push_ev(EV_ABS, ABS_Y, ry0);
             push_ev(EV_KEY, BTN_TOUCH, 1);
         }
+        if (is_phys_ && !use_proxy) push_ev(EV_ABS, ABS_MT_SLOT, hw_s0);
         push_ev(EV_SYN, SYN_REPORT, 0);
-        if (::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event)) <= 0) return false;
+        if (!write_pkt(evs, n)) return false;
 
-        // Wait 1 full game tick (~16ms) so NGUI VirtualButton grabs the drag finger
         ::usleep(16000);
 
-        // 2. Smooth 4-step directional drag outward along screen aim vector
-        const float dx_norm = (ux_dir * std::clamp(drag_px, 55.0f, 220.0f)) / sw;
-        const float dy_norm = (uy_dir * std::clamp(drag_px, 55.0f, 220.0f)) / sh;
-        const float steps[4] = { 0.28f, 0.60f, 0.88f, 1.00f };
+        // Clamp drag radius so DragCast NEVER enters MLBB's top-right X Cancel circle (y < 0.32)!
+        float eff_drag = std::clamp(drag_px, 55.0f, 180.0f);
+        if (uy_dir < -0.15f) {
+            const float max_up = std::max(55.0f, (btn_y_norm * sh) - (0.33f * sh));
+            eff_drag = std::min(eff_drag, max_up / (-uy_dir));
+        }
+
+        // 2. Smooth 4-step directional drag outward along exact isotropic aim vector
+        const float dx_norm = (ux_dir * eff_drag) / sw;
+        const float dy_norm = (uy_dir * eff_drag) / sh;
+        const float steps[4] = { 0.30f, 0.62f, 0.88f, 1.00f };
         for (float t : steps) {
             int rxt = 0, ryt = 0;
             scr_to_raw(btn_x_norm + dx_norm * t, btn_y_norm + dy_norm * t, rxt, ryt);
@@ -1007,24 +1041,22 @@ public:
             push_ev(EV_ABS, ABS_MT_SLOT, slot);
             push_ev(EV_ABS, ABS_MT_POSITION_X, rxt);
             push_ev(EV_ABS, ABS_MT_POSITION_Y, ryt);
+            if (is_phys_ && !use_proxy) push_ev(EV_ABS, ABS_MT_SLOT, std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7));
             push_ev(EV_SYN, SYN_REPORT, 0);
-            const ssize_t mw = ::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event));
-            (void)mw;
+            write_pkt(evs, n);
             ::usleep(10000);
         }
-        ::usleep(12000); // Hold 12ms at final aim angle before release
+        ::usleep(12000);
 
-        // 3. Atomic UP (fires skillshot!) while preserving active user fingers on slots 0..7
-        const bool sdown = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
-        const int restore_slot = std::clamp(g_eng.last_user_slot.load(std::memory_order_relaxed), 0, 7);
+        // 3. Atomic UP (fires skillshot!)
+        const bool sdown = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
         n = 0; std::memset(evs, 0, sizeof(evs));
         push_ev(EV_ABS, ABS_MT_SLOT, slot);
         push_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
         if (!sdown) push_ev(EV_KEY, BTN_TOUCH, 0);
-        if (is_phys_) push_ev(EV_ABS, ABS_MT_SLOT, restore_slot);
+        if (is_phys_ && !use_proxy) push_ev(EV_ABS, ABS_MT_SLOT, std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7));
         push_ev(EV_SYN, SYN_REPORT, 0);
-        const ssize_t wr = ::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event));
-        return wr > 0;
+        return write_pkt(evs, n);
     }
 
     const std::string& Status() const { return status_; }
@@ -1040,27 +1072,20 @@ private:
 };
 
 // =========================================================================
-// Multi-Touch Reader + Live Skill-Button Aim-Lock Redirector (Zero EVIOCGRAB)
+// Clean On-Demand EVIOCGRAB + Cloned /dev/uinput Touch Proxy (Zero Flicker!)
 // =========================================================================
 static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                                  int& out_min_y, int& out_max_y,
-                                 std::string& out_name, bool& out_rw) {
-    out_rw = false;
+                                 std::string& out_name) {
     const std::string in_dir = DC_STR("/dev/input");
     DIR* dir = opendir(in_dir.c_str());
     if (!dir) return -1;
     int best_fd = -1, best_area = 0;
-    bool best_rw = false;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         if (std::strncmp(ent->d_name, "event", 5) != 0) continue;
         std::string path = in_dir + "/" + ent->d_name;
-        bool is_rw = true;
-        int fd = open(path.c_str(), O_RDWR | O_NONBLOCK);
-        if (fd < 0) {
-            is_rw = false;
-            fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
-        }
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
         if (fd < 0) continue;
         char nm[128] = "touchscreen";
         ioctl(fd, EVIOCGNAME(sizeof(nm) - 1), nm);
@@ -1079,7 +1104,7 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
                 const int area = (ax.maximum - ax.minimum) + (ay.maximum - ay.minimum);
                 if (area > best_area) {
                     if (best_fd >= 0) close(best_fd);
-                    best_fd = fd; best_area = area; best_rw = is_rw;
+                    best_fd = fd; best_area = area;
                     out_min_x = ax.minimum; out_max_x = ax.maximum;
                     out_min_y = ay.minimum; out_max_y = ay.maximum;
                     out_name = std::string(ent->d_name) + " (" + nm + ")";
@@ -1090,8 +1115,84 @@ static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x,
         close(fd);
     }
     closedir(dir);
-    out_rw = best_rw;
     return best_fd;
+}
+
+static int CreateClonedUinputTouchscreen(int phys_fd, int min_x, int max_x, int min_y, int max_y) {
+    const std::string p1 = DC_STR("/dev/uinput");
+    const std::string p2 = DC_STR("/dev/input/uinput");
+    int ufd = ::open(p1.c_str(), O_WRONLY | O_NONBLOCK);
+    if (ufd < 0) ufd = ::open(p2.c_str(), O_WRONLY | O_NONBLOCK);
+    if (ufd < 0) return -1;
+
+    auto fail = [&]() -> int { ::close(ufd); return -1; };
+
+    if (ioctl(ufd, UI_SET_EVBIT, EV_SYN) < 0 ||
+        ioctl(ufd, UI_SET_EVBIT, EV_KEY) < 0 ||
+        ioctl(ufd, UI_SET_EVBIT, EV_ABS) < 0 ||
+        ioctl(ufd, UI_SET_KEYBIT, BTN_TOUCH) < 0 ||
+        ioctl(ufd, UI_SET_PROPBIT, INPUT_PROP_DIRECT) < 0) {
+        return fail();
+    }
+    // Mirror BTN_TOOL_FINGER if physical panel advertises it
+    uint8_t key_bits[(KEY_MAX + 7) / 8]{};
+    if (ioctl(phys_fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) >= 0 &&
+        TestBit(key_bits, BTN_TOOL_FINGER)) {
+        ioctl(ufd, UI_SET_KEYBIT, BTN_TOOL_FINGER);
+    }
+
+    const int abs_codes[] = {
+        ABS_MT_SLOT, ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y,
+        ABS_MT_TOUCH_MAJOR, ABS_MT_PRESSURE, ABS_X, ABS_Y
+    };
+    for (int code : abs_codes) {
+        if (ioctl(ufd, UI_SET_ABSBIT, code) < 0) return fail();
+    }
+
+    struct uinput_user_dev udev{};
+    const std::string dev_nm = DC_STR("virtual_touch_input");
+    std::snprintf(udev.name, UINPUT_MAX_NAME_SIZE, "%s", dev_nm.c_str());
+
+    struct input_id pid_info{};
+    if (ioctl(phys_fd, EVIOCGID, &pid_info) == 0) {
+        udev.id.bustype = BUS_VIRTUAL;
+        udev.id.vendor  = pid_info.vendor  ? pid_info.vendor  : 0x18D1;
+        udev.id.product = pid_info.product ? pid_info.product : 0x4EE7;
+        udev.id.version = pid_info.version ? pid_info.version : 1;
+    } else {
+        udev.id.bustype = BUS_VIRTUAL;
+        udev.id.vendor  = 0x18D1;
+        udev.id.product = 0x4EE7;
+        udev.id.version = 1;
+    }
+
+    auto copy_abs = [&](int code, int def_min, int def_max) {
+        struct input_absinfo ai{};
+        if (ioctl(phys_fd, EVIOCGABS(code), &ai) == 0 && ai.maximum > ai.minimum) {
+            udev.absmin[code]  = ai.minimum;
+            udev.absmax[code]  = ai.maximum;
+            udev.absfuzz[code] = ai.fuzz;
+            udev.absflat[code] = ai.flat;
+        } else {
+            udev.absmin[code] = def_min;
+            udev.absmax[code] = def_max;
+        }
+    };
+    copy_abs(ABS_MT_POSITION_X,  min_x, max_x);
+    copy_abs(ABS_MT_POSITION_Y,  min_y, max_y);
+    copy_abs(ABS_MT_TOUCH_MAJOR, 0, 255);
+    copy_abs(ABS_MT_PRESSURE,    0, 255);
+    copy_abs(ABS_X,              min_x, max_x);
+    copy_abs(ABS_Y,              min_y, max_y);
+    udev.absmin[ABS_MT_SLOT]        = 0;
+    udev.absmax[ABS_MT_SLOT]        = 9; // 0..7 user fingers, 8=Quick-Aim, 9=Auto-Retri
+    udev.absmin[ABS_MT_TRACKING_ID] = 0;
+    udev.absmax[ABS_MT_TRACKING_ID] = 65535;
+
+    if (::write(ufd, &udev, sizeof(udev)) != static_cast<ssize_t>(sizeof(udev))) return fail();
+    if (ioctl(ufd, UI_DEV_CREATE) < 0) return fail();
+    ::usleep(90000); // Allow Android EventHub inotify to register our cloned touchscreen
+    return ufd;
 }
 
 static bool PickAimTargetForSkillDir(const LiveAimTargetCache& cache, const OverlayConfig& cfg,
@@ -1136,11 +1237,9 @@ static void TouchThreadMain() {
     prctl(PR_SET_NAME, "InputReader", 0, 0, 0);
     int min_x = 0, max_x = 1220, min_y = 0, max_y = 2712;
     std::string dev_name = "not found";
-    bool can_write = false;
-    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, dev_name, can_write);
+    int phys_fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, dev_name);
     { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); g_eng.touch_dev_name = dev_name; }
-    g_eng.touch_can_redirect.store(can_write, std::memory_order_relaxed);
-    if (fd < 0) return;
+    if (phys_fd < 0) return;
 
     g_eng.panel.min_x.store(min_x, std::memory_order_relaxed);
     g_eng.panel.max_x.store(max_x, std::memory_order_relaxed);
@@ -1148,27 +1247,37 @@ static void TouchThreadMain() {
     g_eng.panel.max_y.store(max_y, std::memory_order_relaxed);
     g_eng.panel.ready.store(true, std::memory_order_release);
 
+    int uinput_fd = CreateClonedUinputTouchscreen(phys_fd, min_x, max_x, min_y, max_y);
+    g_eng.proxy_uinput_fd.store(uinput_fd, std::memory_order_release);
+    g_eng.proxy_uinput_ready.store(uinput_fd >= 0, std::memory_order_relaxed);
+    g_eng.touch_can_redirect.store(uinput_fd >= 0, std::memory_order_relaxed);
+    bool grabbed = false;
+
     struct UserSlot {
-        bool    down         = false;
-        bool    just_down    = false;
-        bool    just_up      = false;
-        bool    dirty        = false;
-        int     raw_x        = 0;
-        int     raw_y        = 0;
-        float   sx           = 0.0f;
-        float   sy           = 0.0f;
-        int     active_skill = -1; // -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
-        float   btn_sx       = 0.0f;
-        float   btn_sy       = 0.0f;
-        bool    redirected   = false;
-        int     last_inj_rx  = -99999;
-        int     last_inj_ry  = -99999;
-        int64_t last_inj_us  = 0;
+        bool  down         = false;
+        bool  just_down    = false;
+        bool  just_up      = false;
+        bool  dirty        = false;
+        int   tid          = -1;
+        int   raw_x        = 0;
+        int   raw_y        = 0;
+        int   major        = 18;
+        int   pressure     = 110;
+        int   out_rx       = 0;
+        int   out_ry       = 0;
+        bool  out_down     = false;
+        float sx           = 0.0f;
+        float sy           = 0.0f;
+        int   active_skill = -1; // -1=none, 0=S1, 1=S2, 2=ULT, 3=Spell
+        float btn_sx       = 0.0f;
+        float btn_sy       = 0.0f;
+        bool  redirected   = false;
     };
     UserSlot slots[8]{};
     int cur_slot = 0;
     int ui_slot  = -1;
     uint32_t slot_mask = 0;
+    bool u_btn_touch = false;
 
     auto get_rot = [&]() -> int {
         int rot = g_eng.display_rot.load(std::memory_order_relaxed);
@@ -1197,58 +1306,107 @@ static void TouchThreadMain() {
         ry = std::clamp(min_y + static_cast<int>(std::lround(ny * static_cast<float>(max_y - min_y))), min_y, max_y);
     };
 
-    auto inject_skill_pos = [&](int s_idx, int lock_rx, int lock_ry, int64_t now_us) {
-        if (!can_write) return;
-        struct input_event oev[5]{};
-        oev[0].type = EV_ABS; oev[0].code = ABS_MT_SLOT;       oev[0].value = s_idx;
-        oev[1].type = EV_ABS; oev[1].code = ABS_MT_POSITION_X; oev[1].value = lock_rx;
-        oev[2].type = EV_ABS; oev[2].code = ABS_MT_POSITION_Y; oev[2].value = lock_ry;
-        oev[3].type = EV_SYN; oev[3].code = SYN_REPORT;        oev[3].value = 0;
-        const ssize_t wr = ::write(fd, oev, 4U * sizeof(struct input_event));
-        if (wr > 0) {
-            slots[s_idx].last_inj_rx = lock_rx;
-            slots[s_idx].last_inj_ry = lock_ry;
-            slots[s_idx].last_inj_us = now_us;
-            slots[s_idx].redirected  = true;
+    auto release_all_uinput_slots = [&]() {
+        if (uinput_fd < 0) return;
+        struct input_event evs[40]{};
+        int n = 0;
+        auto pe = [&](uint16_t t, uint16_t c, int32_t v) { evs[n].type = t; evs[n].code = c; evs[n].value = v; ++n; };
+        for (int s = 0; s < 8; ++s) {
+            if (slots[s].out_down) {
+                pe(EV_ABS, ABS_MT_SLOT, s);
+                pe(EV_ABS, ABS_MT_TRACKING_ID, -1);
+                slots[s].out_down = false;
+            }
+            slots[s].active_skill = -1;
+            slots[s].redirected = false;
+        }
+        if (u_btn_touch) {
+            pe(EV_KEY, BTN_TOUCH, 0);
+            u_btn_touch = false;
+        }
+        if (n > 0) {
+            pe(EV_SYN, SYN_REPORT, 0);
+            std::lock_guard<std::mutex> lk(g_eng.input_write_mtx);
+            const ssize_t r = ::write(uinput_fd, evs, static_cast<size_t>(n) * sizeof(struct input_event));
+            (void)r;
         }
     };
 
-    auto process_active_skills = [&](bool from_timer) {
+    auto sync_grab_state = [&]() {
+        OverlayConfig cfg;
+        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
+        const bool want_grab = (uinput_fd >= 0) &&
+                               g_eng.in_battle_live.load(std::memory_order_relaxed) &&
+                               cfg.aim_enabled && cfg.aim_live_skills &&
+                               !cfg.menu_open && !cfg.aim_calib_drag && !cfg.retri_calib_drag;
+        if (want_grab && !grabbed && slot_mask == 0U) {
+            if (ioctl(phys_fd, EVIOCGRAB, 1) == 0) {
+                grabbed = true;
+                g_eng.proxy_grabbed.store(true, std::memory_order_release);
+            }
+        } else if (!want_grab && grabbed) {
+            // Release immediately if menu opened or match ended (flushing clean UP on uinput first!)
+            if (slot_mask == 0U || cfg.menu_open || !g_eng.in_battle_live.load(std::memory_order_relaxed)) {
+                release_all_uinput_slots();
+                ioctl(phys_fd, EVIOCGRAB, 0);
+                grabbed = false;
+                g_eng.proxy_grabbed.store(false, std::memory_order_release);
+            }
+        }
+    };
+
+    // Builds ONE clean atomic uinput MT frame for all slots 0..7 (replaces ONLY locked skill slot X/Y!)
+    auto flush_proxy_frame = [&](bool from_timer) {
         OverlayConfig cfg;
         { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
         const float sw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
         const float sh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
         const int rot  = get_rot();
-        const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
 
         LiveAimTargetCache cache{};
-        const bool want_live_aim = cfg.aim_enabled && cfg.aim_live_skills &&
+        const bool want_live_aim = grabbed && cfg.aim_enabled && cfg.aim_live_skills &&
                                    !cfg.menu_open && !cfg.aim_calib_drag && !cfg.retri_calib_drag;
         if (want_live_aim) {
             std::lock_guard<std::mutex> lk(g_eng.aim_live_mtx);
             cache = g_eng.aim_targets;
         }
 
+        const bool  en_sk[4] = { cfg.aim_use_s1, cfg.aim_use_s2, cfg.aim_use_s3, cfg.aim_use_spell };
+        const float btn_x[4] = { cfg.aim_s1_x_norm * sw, cfg.aim_s2_x_norm * sw, cfg.aim_s3_x_norm * sw, cfg.aim_sp_x_norm * sw };
+        const float btn_y[4] = { cfg.aim_s1_y_norm * sh, cfg.aim_s2_y_norm * sh, cfg.aim_s3_y_norm * sh, cfg.aim_sp_y_norm * sh };
+        const float hit_r    = 0.068f * sh;
+
         int any_active_skill = -1;
         bool any_redirected = false;
         uint64_t any_lock_ptr = 0ULL;
 
-        const bool  en_sk[4]  = { cfg.aim_use_s1, cfg.aim_use_s2, cfg.aim_use_s3, cfg.aim_use_spell };
-        const float btn_x[4]  = { cfg.aim_s1_x_norm * sw, cfg.aim_s2_x_norm * sw, cfg.aim_s3_x_norm * sw, cfg.aim_sp_x_norm * sw };
-        const float btn_y[4]  = { cfg.aim_s1_y_norm * sh, cfg.aim_s2_y_norm * sh, cfg.aim_s3_y_norm * sh, cfg.aim_sp_y_norm * sh };
-        const float hit_r     = 0.068f * sh; // ~83px hit radius on 1220p
+        struct input_event evs[80]{};
+        int n = 0;
+        auto pe = [&](uint16_t t, uint16_t c, int32_t v) {
+            if (n < 78) { evs[n].type = t; evs[n].code = c; evs[n].value = v; ++n; }
+        };
+
+        bool any_out_down = false;
+        int first_x = 0, first_y = 0;
+        bool have_first = false;
 
         for (int s = 0; s < 8; ++s) {
             auto& sl = slots[s];
+
             if (!sl.down) {
-                if (sl.just_up) {
+                if (sl.just_up || sl.out_down) {
+                    if (grabbed && uinput_fd >= 0 && sl.out_down) {
+                        pe(EV_ABS, ABS_MT_SLOT, s);
+                        pe(EV_ABS, ABS_MT_TRACKING_ID, -1);
+                        sl.out_down = false;
+                    }
+                    sl.just_up = false;
                     sl.active_skill = -1;
-                    sl.redirected   = false;
-                    sl.just_up      = false;
+                    sl.redirected = false;
                 }
                 continue;
             }
+
             // Detect fresh finger touchdown on ANY enabled skill button (S1 / S2 / ULT / Spell)
             if (sl.just_down && want_live_aim && cache.valid) {
                 int best_sk = -1;
@@ -1265,52 +1423,101 @@ static void TouchThreadMain() {
                     sl.redirected = false;
                 }
             }
-            sl.just_down = false;
+
+            int emit_rx = sl.raw_x;
+            int emit_ry = sl.raw_y;
 
             if (sl.active_skill >= 0 && want_live_aim && cache.valid) {
                 any_active_skill = sl.active_skill;
-                // Respect MLBB's top-right Cancel Skill zone!
-                const bool in_cancel = (sl.sx > sw * 0.84f && sl.sy < sh * 0.28f);
+                // Check MLBB's real top-right X Cancel circle (0.765*sw, 0.200*sh)
+                const float d_cancel = std::hypot(sl.sx - 0.765f * sw, sl.sy - 0.200f * sh);
+                const bool in_cancel = (d_cancel <= 0.095f * sh) || (sl.sx > sw * 0.72f && sl.sy < sh * 0.29f);
                 if (in_cancel) {
                     sl.redirected = false;
-                    continue;
-                }
-                const float dx = sl.sx - sl.btn_sx;
-                const float dy = sl.sy - sl.btn_sy;
-                const float dl = std::hypot(dx, dy);
-                bool has_user_dir = false;
-                float u_sx = 1.0f, u_sy = 0.0f;
-                if (dl >= 12.0f) {
-                    u_sx = dx / dl; u_sy = dy / dl;
-                    has_user_dir = true;
-                    g_eng.skill_aim_dir_sx.store(u_sx, std::memory_order_relaxed);
-                    g_eng.skill_aim_dir_sy.store(u_sy, std::memory_order_relaxed);
-                    g_eng.skill_drag_has_dir.store(true, std::memory_order_relaxed);
-                }
-
-                LiveAimTargetEntry locked{};
-                float locked_ang = 0.0f;
-                if (PickAimTargetForSkillDir(cache, cfg, u_sx, u_sy, has_user_dir, locked, locked_ang)) {
-                    const float drag_r = static_cast<float>(std::clamp(cfg.aim_drag_px, 60, 210));
-                    const float target_sx = sl.btn_sx + locked.dir_sx * drag_r;
-                    const float target_sy = sl.btn_sy + locked.dir_sy * drag_r;
-                    int lrx = 0, lry = 0;
-                    scr_to_raw(target_sx, target_sy, sw, sh, rot, lrx, lry);
-                    const bool moved_enough = !sl.redirected ||
-                                              (std::abs(lrx - sl.last_inj_rx) >= 2 || std::abs(lry - sl.last_inj_ry) >= 2);
-                    if (!from_timer || moved_enough) {
-                        if (!sl.redirected) g_eng.live_skill_locks.fetch_add(1, std::memory_order_relaxed);
-                        inject_skill_pos(s, lrx, lry, now_us);
-                    }
-                    any_redirected = true;
-                    any_lock_ptr   = locked.hero_ptr;
                 } else {
-                    sl.redirected = false;
+                    const float dx = sl.sx - sl.btn_sx;
+                    const float dy = sl.sy - sl.btn_sy;
+                    const float dl = std::hypot(dx, dy);
+                    bool has_user_dir = false;
+                    float u_sx = 1.0f, u_sy = 0.0f;
+                    if (dl >= 14.0f) {
+                        u_sx = dx / dl; u_sy = dy / dl;
+                        has_user_dir = true;
+                        g_eng.skill_aim_dir_sx.store(u_sx, std::memory_order_relaxed);
+                        g_eng.skill_aim_dir_sy.store(u_sy, std::memory_order_relaxed);
+                        g_eng.skill_drag_has_dir.store(true, std::memory_order_relaxed);
+                    }
+                    LiveAimTargetEntry locked{};
+                    float locked_ang = 0.0f;
+                    if (PickAimTargetForSkillDir(cache, cfg, u_sx, u_sy, has_user_dir, locked, locked_ang)) {
+                        // On initial touchdown, send exact button center so NGUI grabs the skill first;
+                        // once held/dragged (or even on quick tap after 1st frame), snap cleanly along locked ray!
+                        if (sl.just_down) {
+                            scr_to_raw(sl.btn_sx, sl.btn_sy, sw, sh, rot, emit_rx, emit_ry);
+                        } else {
+                            float eff_r = static_cast<float>(std::clamp(cfg.aim_drag_px, 60, 180));
+                            // Clamp drag radius so locked aim NEVER accidentally touches top-right X cancel (y < 0.32*sh)!
+                            if (locked.dir_sy < -0.15f) {
+                                const float max_up = std::max(55.0f, sl.btn_sy - (0.33f * sh));
+                                eff_r = std::min(eff_r, max_up / (-locked.dir_sy));
+                            }
+                            const float lsx = sl.btn_sx + locked.dir_sx * eff_r;
+                            const float lsy = sl.btn_sy + locked.dir_sy * eff_r;
+                            scr_to_raw(lsx, lsy, sw, sh, rot, emit_rx, emit_ry);
+                            if (!sl.redirected) g_eng.live_skill_locks.fetch_add(1, std::memory_order_relaxed);
+                            sl.redirected = true;
+                        }
+                        any_redirected = true;
+                        any_lock_ptr   = locked.hero_ptr;
+                    } else {
+                        sl.redirected = false;
+                    }
                 }
-            } else if (!want_live_aim) {
+            } else {
                 sl.active_skill = -1;
-                sl.redirected   = false;
+                sl.redirected = false;
             }
+
+            if (grabbed && uinput_fd >= 0) {
+                const bool need_emit = sl.just_down || !sl.out_down ||
+                                       (!from_timer && sl.active_skill < 0) ||
+                                       (std::abs(emit_rx - sl.out_rx) >= 1 || std::abs(emit_ry - sl.out_ry) >= 1);
+                if (need_emit) {
+                    pe(EV_ABS, ABS_MT_SLOT, s);
+                    if (!sl.out_down) {
+                        const int tid = (sl.tid >= 0) ? sl.tid : (1000 + s);
+                        pe(EV_ABS, ABS_MT_TRACKING_ID, tid);
+                        sl.out_down = true;
+                    }
+                    pe(EV_ABS, ABS_MT_POSITION_X, emit_rx);
+                    pe(EV_ABS, ABS_MT_POSITION_Y, emit_ry);
+                    pe(EV_ABS, ABS_MT_TOUCH_MAJOR, sl.major);
+                    pe(EV_ABS, ABS_MT_PRESSURE, sl.pressure);
+                    sl.out_rx = emit_rx;
+                    sl.out_ry = emit_ry;
+                }
+                if (!have_first) { first_x = emit_rx; first_y = emit_ry; have_first = true; }
+                any_out_down = true;
+            }
+            sl.just_down = false;
+        }
+
+        if (grabbed && uinput_fd >= 0 && n > 0) {
+            if (any_out_down && have_first) {
+                pe(EV_ABS, ABS_X, first_x);
+                pe(EV_ABS, ABS_Y, first_y);
+            }
+            if (any_out_down && !u_btn_touch) {
+                pe(EV_KEY, BTN_TOUCH, 1);
+                u_btn_touch = true;
+            } else if (!any_out_down && u_btn_touch) {
+                pe(EV_KEY, BTN_TOUCH, 0);
+                u_btn_touch = false;
+            }
+            pe(EV_SYN, SYN_REPORT, 0);
+            std::lock_guard<std::mutex> lk(g_eng.input_write_mtx);
+            const ssize_t wr = ::write(uinput_fd, evs, static_cast<size_t>(n) * sizeof(struct input_event));
+            (void)wr;
         }
 
         g_eng.skill_drag_slot.store(any_active_skill, std::memory_order_relaxed);
@@ -1322,34 +1529,37 @@ static void TouchThreadMain() {
     };
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
+        sync_grab_state();
         const bool holding_skill = (g_eng.skill_drag_slot.load(std::memory_order_relaxed) >= 0);
-        struct pollfd pfd{ fd, POLLIN, 0 };
-        const int pr = poll(&pfd, 1, holding_skill ? 10 : 40);
+        struct pollfd pfd{ phys_fd, POLLIN, 0 };
+        const int pr = poll(&pfd, 1, holding_skill ? 10 : 35);
         if (pr == 0) {
-            if (holding_skill) process_active_skills(true);
+            if (holding_skill && grabbed) flush_proxy_frame(true);
             continue;
         }
         if (pr < 0) continue;
 
         struct input_event evs[96];
-        const ssize_t n = read(fd, evs, sizeof(evs));
+        const ssize_t n = read(phys_fd, evs, sizeof(evs));
         if (n <= 0) continue;
         const size_t cnt = static_cast<size_t>(n) / sizeof(struct input_event);
         const float sw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
         const float sh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
         const int rot  = get_rot();
-        const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
 
         for (size_t i = 0; i < cnt; ++i) {
             const auto& e = evs[i];
             if (e.type == EV_ABS) {
                 if (e.code == ABS_MT_SLOT) {
                     cur_slot = e.value;
-                    if (cur_slot >= 0 && cur_slot <= 7) g_eng.last_user_slot.store(cur_slot, std::memory_order_relaxed);
+                    if (cur_slot >= 0 && cur_slot <= 7) {
+                        g_eng.hw_cur_slot.store(cur_slot, std::memory_order_relaxed);
+                        g_eng.last_user_slot.store(cur_slot, std::memory_order_relaxed);
+                    }
                 } else if (cur_slot >= 0 && cur_slot <= 7) {
                     auto& sl = slots[cur_slot];
                     if (e.code == ABS_MT_TRACKING_ID) {
+                        sl.tid = e.value;
                         if (e.value >= 0) {
                             if (!sl.down) sl.just_down = true;
                             sl.down = true; sl.dirty = true;
@@ -1364,6 +1574,10 @@ static void TouchThreadMain() {
                         sl.raw_x = e.value; sl.dirty = true;
                     } else if (e.code == ABS_MT_POSITION_Y) {
                         sl.raw_y = e.value; sl.dirty = true;
+                    } else if (e.code == ABS_MT_TOUCH_MAJOR) {
+                        sl.major = std::clamp(e.value, 1, 100);
+                    } else if (e.code == ABS_MT_PRESSURE) {
+                        sl.pressure = std::clamp(e.value, 1, 255);
                     }
                 }
             } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
@@ -1375,25 +1589,16 @@ static void TouchThreadMain() {
                     g_eng.user_slot_mask.store(0U, std::memory_order_release);
                 }
             } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
-                bool any_real_event = false;
+                bool any_dirty = false;
                 for (int s = 0; s < 8; ++s) {
                     auto& sl = slots[s];
                     if (!sl.dirty) continue;
                     sl.dirty = false;
-                    // Self-echo filter: ignore our own injected skill position echoing back from evdev!
-                    if (sl.down && !sl.just_down && sl.redirected &&
-                        std::abs(sl.raw_x - sl.last_inj_rx) <= 2 &&
-                        std::abs(sl.raw_y - sl.last_inj_ry) <= 2 &&
-                        (now_us - sl.last_inj_us) < 15000) {
-                        continue;
-                    }
                     raw_to_scr(sl.raw_x, sl.raw_y, sw, sh, rot, sl.sx, sl.sy);
-                    any_real_event = true;
+                    any_dirty = true;
 
-                    // Multi-touch UI routing: bind ui_slot to ANY fresh finger so right-thumb taps work while moving!
-                    if (sl.just_down && ui_slot < 0) {
-                        ui_slot = s;
-                    }
+                    // Multi-touch UI routing across slots 0..7 (always feeds ImGui even when grabbed!)
+                    if (sl.just_down && ui_slot < 0) ui_slot = s;
                     if (s == ui_slot) {
                         {
                             std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
@@ -1406,13 +1611,25 @@ static void TouchThreadMain() {
                         if (!sl.down) ui_slot = -1;
                     }
                 }
-                if (any_real_event) {
-                    process_active_skills(false);
+                if (any_dirty) {
+                    flush_proxy_frame(false);
                 }
+                sync_grab_state();
             }
         }
     }
-    close(fd);
+
+    if (grabbed) {
+        release_all_uinput_slots();
+        ioctl(phys_fd, EVIOCGRAB, 0);
+        g_eng.proxy_grabbed.store(false, std::memory_order_release);
+    }
+    g_eng.proxy_uinput_fd.store(-1, std::memory_order_release);
+    if (uinput_fd >= 0) {
+        ioctl(uinput_fd, UI_DEV_DESTROY);
+        close(uinput_fd);
+    }
+    close(phys_fd);
 }
 
 // =========================================================================
@@ -1888,6 +2105,52 @@ static bool ProjectMat4(const Mat4& m, bool row_major, const byte_mem::Vec3& wp,
     out_sx = (ndc_x * 0.5f + 0.5f) * sw;
     out_sy = (0.5f - ndc_y * 0.5f) * sh;
     return std::isfinite(out_sx) && std::isfinite(out_sy);
+}
+
+struct CamGroundBasis {
+    float rx = 1.0f, rz = 0.0f; // Unit ground XZ vector pointing STRAIGHT RIGHT on screen
+    float ux = 0.0f, uz = 1.0f; // Unit ground XZ vector pointing STRAIGHT UP on screen
+    bool  valid = false;
+};
+
+// Exact foreshortening-free 2x2 ground Jacobian: fixes the 10.8-deg diagonal perspective error on MLBB's 43-deg camera!
+static CamGroundBasis ComputeCameraGroundBasis(const Mat4& vp, bool rm,
+                                               const byte_mem::Vec3& self_pos,
+                                               float sw, float sh) {
+    CamGroundBasis out{};
+    float sx0 = 0, sy0 = 0, w0 = 0, sxx = 0, syx = 0, wx = 0, sxz = 0, syz = 0, wz = 0;
+    const byte_mem::Vec3 px{ self_pos.x + 2.0f, self_pos.y, self_pos.z };
+    const byte_mem::Vec3 pz{ self_pos.x, self_pos.y, self_pos.z + 2.0f };
+    if (!ProjectMat4(vp, rm, self_pos, sw, sh, sx0, sy0, w0) ||
+        !ProjectMat4(vp, rm, px,       sw, sh, sxx, syx, wx) ||
+        !ProjectMat4(vp, rm, pz,       sw, sh, sxz, syz, wz)) return out;
+    const float a = (sxx - sx0) * 0.5f, b = (sxz - sx0) * 0.5f;
+    const float c = (syx - sy0) * 0.5f, d = (syz - sy0) * 0.5f;
+    const float det = a * d - b * c;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-4f) return out;
+    // Screen RIGHT (1, 0) -> ground (d, -c)/det ; Screen UP (0, -1) -> ground (b, -a)/det
+    const float rx = d / det, rz = -c / det;
+    const float ux = b / det, uz = -a / det;
+    const float rl = std::hypot(rx, rz), ul = std::hypot(ux, uz);
+    if (rl < 1e-5f || ul < 1e-5f) return out;
+    out.rx = rx / rl; out.rz = rz / rl;
+    out.ux = ux / ul; out.uz = uz / ul;
+    out.valid = true;
+    return out;
+}
+
+static bool WorldDirToIsotropicJoy(const CamGroundBasis& cb, float wdx, float wdz,
+                                   float& out_jx, float& out_jy) {
+    const float wl = std::hypot(wdx, wdz);
+    if (!cb.valid || wl < 1e-4f) return false;
+    const float nx = wdx / wl, nz = wdz / wl;
+    const float jx = nx * cb.rx + nz * cb.rz;
+    const float jy = -(nx * cb.ux + nz * cb.uz); // Screen +Y is DOWN
+    const float jl = std::hypot(jx, jy);
+    if (jl < 1e-4f) return false;
+    out_jx = jx / jl;
+    out_jy = jy / jl;
+    return true;
 }
 
 static inline Mat4 Mat4MulColMajor(const Mat4& p, const Mat4& v) {
@@ -3554,7 +3817,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.9) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 3.0) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -3964,6 +4227,7 @@ static void ReaderThreadMain() {
                 was_idle = true;
                 WorldSnapshot idle_ws{};
                 idle_ws.pid = cached_pid;
+                g_eng.in_battle_live.store(false, std::memory_order_relaxed);
                 idle_ws.status_diag = "IDLE (ALL OFF)";
                 idle_ws.uinput_diag = tapper.Status();
                 { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(idle_ws); }
@@ -4018,6 +4282,7 @@ static void ReaderThreadMain() {
         ws.uinput_diag = tapper.Status();
 
         if (cached_pid <= 0) {
+            g_eng.in_battle_live.store(false, std::memory_order_relaxed);
             ws.status_diag = "WAIT MLBB";
             { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(ws); }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -4070,6 +4335,7 @@ static void ReaderThreadMain() {
         ws.sbc_inst = sbc;
 
         if (!IsValidPtr(bm)) {
+            g_eng.in_battle_live.store(false, std::memory_order_relaxed);
             ws.status_diag = (tc.cls_bm == 0) ? "SCAN TYPEINFO" : "LOBBY / IDLE";
             cam_state.valid = false;
             g_ncam.ResetMatch();
@@ -4091,6 +4357,7 @@ static void ReaderThreadMain() {
         }
 
         ws.in_battle = true;
+        g_eng.in_battle_live.store(true, std::memory_order_relaxed);
         ws.status_diag = "IN MATCH";
 
         // 1. Local Player + Camp + Level + Spell ID + Position (Hero ID cached once per match!)
@@ -4460,31 +4727,24 @@ static void ReaderThreadMain() {
         // 5b. Skill-Based Auto-Aim Engine (90..360 deg around SKILL Aim Dir + 120Hz Target Cache + All-Skill Cast)
         if (cfg.aim_enabled && ws.has_self && ws.cam.valid) {
             LiveAimTargetCache cache{};
-            cache.valid = true;
-            float self_sx0 = 0.0f, self_sy0 = 0.0f, self_w0 = 0.0f;
-            const bool self_proj_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, self_sx0, self_sy0, self_w0);
+            const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh);
+            cache.valid = cb.valid;
 
-            if (self_proj_ok) {
+            if (cb.valid) {
                 for (const auto& en : ws.enemies) {
                     if (cache.count >= 8) break;
                     const byte_mem::Vec3 aim_pt = en.has_pred ? en.pred_pos : en.world_pos;
                     const float wdx = aim_pt.x - ws.self_pos.x;
                     const float wdz = aim_pt.z - ws.self_pos.z;
-                    const float wdl = std::hypot(wdx, wdz);
-                    if (wdl < 0.25f) continue;
-
-                    const byte_mem::Vec3 step_pt{ ws.self_pos.x + (wdx / wdl) * 2.5f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 2.5f };
-                    float sx1 = 0.0f, sy1 = 0.0f, w1 = 0.0f;
-                    if (!ProjectMat4(ws.cam.vp, ws.cam.row_major, step_pt, sw, sh, sx1, sy1, w1)) continue;
-                    const float sl = std::hypot(sx1 - self_sx0, sy1 - self_sy0);
-                    if (sl < 1.0f) continue;
+                    float jx = 1.0f, jy = 0.0f;
+                    if (!WorldDirToIsotropicJoy(cb, wdx, wdz, jx, jy)) continue;
 
                     auto& dst = cache.items[cache.count++];
                     dst.hero_ptr  = en.hero_ptr;
                     dst.hp        = en.hp;
                     dst.dist_m    = en.dist_m;
-                    dst.dir_sx    = (sx1 - self_sx0) / sl;
-                    dst.dir_sy    = (sy1 - self_sy0) / sl;
+                    dst.dir_sx    = jx;
+                    dst.dir_sy    = jy;
                     dst.lead_s    = en.has_pred ? en.pred_lead_s : 0.0f;
                     dst.world_pos = en.world_pos;
                     dst.pred_pos  = aim_pt;
@@ -5283,18 +5543,10 @@ static void DrawDraggableButtonRing(const char* win_id, const char* btn_id, cons
 
 static bool ScreenDirToGroundAngle(const Mat4& vp, bool rm, const byte_mem::Vec3& self_pos,
                                    float sw, float sh, float u_sx, float u_sy, float& out_rad) {
-    float sx0 = 0, sy0 = 0, w0 = 0, sxx = 0, syx = 0, wx = 0, sxz = 0, syz = 0, wz = 0;
-    const byte_mem::Vec3 px{ self_pos.x + 2.0f, self_pos.y, self_pos.z };
-    const byte_mem::Vec3 pz{ self_pos.x, self_pos.y, self_pos.z + 2.0f };
-    if (!ProjectMat4(vp, rm, self_pos, sw, sh, sx0, sy0, w0) ||
-        !ProjectMat4(vp, rm, px,       sw, sh, sxx, syx, wx) ||
-        !ProjectMat4(vp, rm, pz,       sw, sh, sxz, syz, wz)) return false;
-    const float a = (sxx - sx0) * 0.5f, b = (sxz - sx0) * 0.5f;
-    const float c = (syx - sy0) * 0.5f, d = (syz - sy0) * 0.5f;
-    const float det = a * d - b * c;
-    if (std::fabs(det) < 1e-4f) return false;
-    const float gdx = (d * u_sx - b * u_sy) / det;
-    const float gdz = (-c * u_sx + a * u_sy) / det;
+    const CamGroundBasis cb = ComputeCameraGroundBasis(vp, rm, self_pos, sw, sh);
+    if (!cb.valid) return false;
+    const float gdx = u_sx * cb.rx - u_sy * cb.ux;
+    const float gdz = u_sx * cb.rz - u_sy * cb.uz;
     if (!std::isfinite(gdx) || !std::isfinite(gdz) || std::hypot(gdx, gdz) < 1e-5f) return false;
     out_rad = std::atan2(gdz, gdx);
     return true;
@@ -5762,20 +6014,36 @@ static bool DrawActionButtonRow(const char* id, const char* title, const char* s
     return tap;
 }
 
-static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
+static void DrawDynamicIsland(const WorldSnapshot& ws, OverlayConfig& cfg, float sw, float sh, float S) {
+    (void)S;
+    // Sleek iPhone Dynamic Island proportions (compact independent scale so it NEVER blocks MLBB's top HUD!)
+    const float P = std::clamp(std::min(sw, sh) / 1080.0f, 0.82f, 1.15f);
     const bool stealth = (!cfg.menu_open && cfg.pill_mode == 1);
     const bool ghost   = (!cfg.menu_open && cfg.pill_mode == 2);
-    const float pillW = 264.0f * S, pillH = 48.0f * S, glow = 8.0f * S;
-    const ImVec2 winSz = stealth ? ImVec2(116.0f * S, 54.0f * S)
-                       : ghost   ? ImVec2(170.0f * S, 54.0f * S)
-                                 : ImVec2(pillW + glow * 2.0f, pillH + glow * 2.0f);
+    const bool aim_lk  = g_eng.skill_redirect_active.load(std::memory_order_relaxed);
+
+    const float tgtW = cfg.menu_open ? (152.0f * P)
+                     : ws.retri_alert_now ? (148.0f * P)
+                     : aim_lk             ? (140.0f * P)
+                                          : (122.0f * P);
+    const float tgtH = cfg.menu_open ? (31.0f * P) : (28.0f * P);
+    static float curW = 122.0f, curH = 28.0f;
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.0f / 240.0f, 0.05f);
+    const float k  = 1.0f - std::exp(-16.0f * dt);
+    curW += (tgtW - curW) * k;
+    curH += (tgtH - curH) * k;
+
+    const float padX = 12.0f * P, padTop = 6.0f * P, padBot = 14.0f * P;
+    const ImVec2 winSz = stealth ? ImVec2(96.0f * P, 44.0f * P)
+                       : ghost   ? ImVec2(140.0f * P, 44.0f * P)
+                                 : ImVec2(curW + padX * 2.0f, curH + padTop + padBot);
     static ImVec2 s_off(0.0f, 0.0f);
     static bool s_drag = false;
 
     const float bx = (sw - winSz.x) * 0.5f;
-    const float by = (stealth || ghost) ? (6.0f * S) : (12.0f * S);
+    const float by = 2.0f * P;
     const ImVec2 winPos(std::clamp(bx + s_off.x, 4.0f, std::max(4.0f, sw - winSz.x - 4.0f)),
-                        std::clamp(by + s_off.y, 4.0f, std::max(4.0f, sh - winSz.y - 4.0f)));
+                        std::clamp(by + s_off.y, 0.0f, std::max(4.0f, sh - winSz.y - 4.0f)));
 
     ImGui::SetNextWindowPos(winPos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(winSz, ImGuiCond_Always);
@@ -5788,7 +6056,7 @@ static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
         ImGui::SetCursorScreenPos(winPos);
         ImGui::InvisibleButton("##mlbb_pill_btn", winSz);
         if (ImGui::IsItemActivated()) s_drag = false;
-        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 10.0f * S)) {
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 10.0f * P)) {
             s_drag = true;
             s_off.x += ImGui::GetIO().MouseDelta.x;
             s_off.y += ImGui::GetIO().MouseDelta.y;
@@ -5799,30 +6067,46 @@ static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
 
         const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
         const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-        const ImU32 dotCol = cfg.menu_open ? WithAlphaU32(acc, op) : WithAlphaU32(IM_COL32(74, 222, 128, 255), op);
+        const ImU32 dotCol = cfg.menu_open      ? WithAlphaU32(acc, op)
+                           : ws.retri_alert_now ? IM_COL32(62, 255, 148, 255)
+                           : aim_lk             ? IM_COL32(56, 238, 255, 255)
+                                                : IM_COL32(52, 211, 128, 255);
         ImDrawList* d = ImGui::GetWindowDrawList();
 
         if (ghost) {
             // 0 pixels drawn
         } else if (stealth) {
-            const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 18.0f * S);
-            d->AddCircleFilled(ctr, 6.5f * S, IM_COL32(16, 18, 24, 56), 14);
-            d->AddCircleFilled(ctr, 3.8f * S, WithAlphaU32(dotCol, 0.34f), 14);
+            const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 15.0f * P);
+            d->AddCircleFilled(ctr, 5.5f * P, IM_COL32(0, 0, 0, 160), 14);
+            d->AddCircleFilled(ctr, 3.0f * P, WithAlphaU32(dotCol, 0.72f), 14);
         } else {
-            const ImVec2 p(winPos.x + glow, winPos.y + glow);
-            const ImVec2 q(p.x + pillW, p.y + pillH);
-            d->AddRectFilled(p, q, WithAlphaU32(IM_COL32(14, 17, 26, 255), 0.96f * op), pillH * 0.5f);
-            d->AddRect(p, q, WithAlphaU32(acc, (cfg.menu_open ? 0.80f : 0.38f) * op), pillH * 0.5f, 0, 1.5f);
+            const ImVec2 p(winPos.x + padX, winPos.y + padTop);
+            const ImVec2 q(p.x + curW, p.y + curH);
+            const float rad = curH * 0.5f;
+            // Pure obsidian iPhone Dynamic Island body + subtle ambient shadow & hairline glass rim
+            d->AddRectFilled(ImVec2(p.x - 1.0f, p.y + 1.5f), ImVec2(q.x + 1.0f, q.y + 2.5f), IM_COL32(0, 0, 0, 95), rad + 1.0f);
+            d->AddRectFilled(p, q, WithAlphaU32(IM_COL32(0, 0, 0, 255), 0.96f * op), rad);
+            const ImU32 rimCol = (cfg.menu_open || aim_lk || ws.retri_alert_now)
+                ? WithAlphaU32(dotCol, 0.52f * op)
+                : IM_COL32(255, 255, 255, 36);
+            d->AddRect(p, q, rimCol, rad, 0, 1.0f);
 
-            const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
-            const float lpx = 15.5f * S;
+            const float cy = p.y + curH * 0.5f;
+            // Left iPhone sensor/lens circle + live indicator dot
+            const float lensX = p.x + 15.0f * P;
+            d->AddCircleFilled(ImVec2(lensX, cy), 5.6f * P, IM_COL32(18, 22, 30, 255), 16);
+            d->AddCircle(ImVec2(lensX, cy), 5.6f * P, IM_COL32(42, 48, 62, 180), 16, 0.9f);
+            d->AddCircleFilled(ImVec2(lensX, cy), 3.0f * P, dotCol, 14);
+
+            // Crisp right-aligned compact island label
+            const char* lbl = cfg.menu_open      ? "Close Menu"
+                            : ws.retri_alert_now ? "RETRI NOW"
+                            : aim_lk             ? "AIM LOCK"
+                                                 : "MLBB";
+            const float lpx = 12.2f * P;
             const ImVec2 tsz = CalcFontSz(lbl, lpx, true);
-            const float dotR = 5.0f * S;
-            const float tw = dotR * 2.0f + 10.0f * S + tsz.x;
-            const float sx = p.x + (pillW - tw) * 0.5f;
-            const float cy = p.y + pillH * 0.5f;
-            d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 14);
-            DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, IM_COL32(248, 250, 255, 255), lbl, true);
+            const float tx = p.x + 26.0f * P + std::max(0.0f, (curW - 36.0f * P - tsz.x) * 0.5f);
+            DrawUiText(d, ImVec2(tx, cy - tsz.y * 0.5f), lpx, IM_COL32(246, 248, 255, 248), lbl, true);
         }
     }
     ImGui::End();
@@ -5905,7 +6189,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.9";
+        const char* brand = "STUDIO · MLBB 3.0";
         DrawUiText(d, ImVec2(s_pos.x + 18.0f * S, s_pos.y + 11.0f * S), 16.5f * S, WithAlphaU32(acc, op), brand, true);
         const ImU32 stCol = ws.in_battle ? IM_COL32(64, 232, 146, 255) : IM_COL32(252, 194, 52, 255);
         d->AddCircleFilled(ImVec2(s_pos.x + 23.0f * S, s_pos.y + 42.0f * S), 4.2f * S, WithAlphaU32(stCol, op), 12);
@@ -6125,12 +6409,14 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     cfg.aim_sp_x_norm = 0.634f; cfg.aim_sp_y_norm = 0.893f;
                     SetToast("Skill button positions reset");
                 }
+                const char* p_st = !g_eng.proxy_uinput_ready.load(std::memory_order_relaxed) ? "NO-UINPUT"
+                                 : g_eng.proxy_grabbed.load(std::memory_order_relaxed)       ? "PROXY-ON"
+                                                                                             : "STANDBY";
                 char at[128];
-                std::snprintf(at, sizeof(at), "Profile:%s | Lock:%s (%.1fm) | Live:%s",
+                std::snprintf(at, sizeof(at), "%s | Lock:%s (%.1fm) | %s",
                               ws.aim_profile_txt.c_str(),
                               ws.aim_has_target ? ws.aim_target_name.c_str() : "NONE",
-                              ws.aim_target_dist,
-                              g_eng.touch_can_redirect.load(std::memory_order_relaxed) ? "READY" : "RO");
+                              ws.aim_target_dist, p_st);
                 DrawUiText(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), 12.6f * S, muted, at, false);
                 ImGui::Dummy(ImVec2(rw, 24.0f * S));
             } else if (cfg.active_page == 3) {
@@ -6200,7 +6486,7 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
     RenderMlbbAimOverlay(ws, cfg, sw, sh, S);
     DrawRetriAndAimControls(ws, cfg, sw, sh, S);
     RenderControlCenter(ws, cfg, sw, sh, S);
-    DrawDynamicIsland(cfg, sw, sh, S);
+    DrawDynamicIsland(ws, cfg, sw, sh, S);
     if (cfg.show_touch_dot) {
         std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
         if (g_eng.touch_active) {
@@ -6441,30 +6727,24 @@ static void RenderThreadMain() {
                             }
                         }
                         if (pos_ok > 0) g_eng.rt_batch_pos_ok.fetch_add(1U, std::memory_order_relaxed);
-                        // Refresh 120Hz LiveAimTargetCache for TouchThreadMain live skill-button lock!
+                        // Refresh 120Hz isotropic LiveAimTargetCache for TouchThreadMain live skill-button lock!
                         if (cfg.aim_enabled && ws.has_self && cam_ok) {
-                            float s0x = 0.0f, s0y = 0.0f, s0w = 0.0f;
                             const float fsw = static_cast<float>(w), fsh = static_cast<float>(h);
-                            if (ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, fsw, fsh, s0x, s0y, s0w)) {
+                            const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, fsw, fsh);
+                            if (cb.valid) {
                                 LiveAimTargetCache rt_cache{};
                                 rt_cache.valid = true;
                                 for (const auto& en : ws.enemies) {
                                     if (rt_cache.count >= 8) break;
                                     const byte_mem::Vec3 ap = en.has_pred ? en.pred_pos : en.world_pos;
-                                    const float wdx = ap.x - ws.self_pos.x, wdz = ap.z - ws.self_pos.z;
-                                    const float wdl = std::hypot(wdx, wdz);
-                                    if (wdl < 0.25f) continue;
-                                    const byte_mem::Vec3 sp{ ws.self_pos.x + (wdx / wdl) * 2.5f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 2.5f };
-                                    float s1x = 0.0f, s1y = 0.0f, s1w = 0.0f;
-                                    if (!ProjectMat4(ws.cam.vp, ws.cam.row_major, sp, fsw, fsh, s1x, s1y, s1w)) continue;
-                                    const float sl = std::hypot(s1x - s0x, s1y - s0y);
-                                    if (sl < 1.0f) continue;
+                                    float jx = 1.0f, jy = 0.0f;
+                                    if (!WorldDirToIsotropicJoy(cb, ap.x - ws.self_pos.x, ap.z - ws.self_pos.z, jx, jy)) continue;
                                     auto& dst = rt_cache.items[rt_cache.count++];
                                     dst.hero_ptr  = en.hero_ptr;
                                     dst.hp        = en.hp;
                                     dst.dist_m    = DistXZ(ws.self_pos, en.world_pos);
-                                    dst.dir_sx    = (s1x - s0x) / sl;
-                                    dst.dir_sy    = (s1y - s0y) / sl;
+                                    dst.dir_sx    = jx;
+                                    dst.dir_sy    = jy;
                                     dst.lead_s    = en.has_pred ? en.pred_lead_s : 0.0f;
                                     dst.world_pos = en.world_pos;
                                     dst.pred_pos  = ap;
