@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.1 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.2 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -1581,6 +1581,27 @@ static bool ScanScudoForNativeBattleCam(const byte_mem::Client& cli, const MlbbT
     uint64_t best_cam = 0; uint32_t best_off = 0xDCU; bool best_rm = false;
     int best_score = -1; Mat4 best_mat{}; std::string best_name;
 
+    auto score_vp_mat = [&](const Mat4& m, bool rm, uint32_t abs_off, int base_bonus) -> int {
+        if (!IsValidPerspectiveVp(m, rm, self_pos, sw, sh)) return -1;
+        float sx0 = 0, sy0 = 0, w0 = 0, sx1 = 0, sy1 = 0, w1 = 0, sx2 = 0, sy2 = 0, w2 = 0;
+        if (!ProjectMat4(m, rm, self_pos, sw, sh, sx0, sy0, w0)) return -1;
+        const byte_mem::Vec3 p1{ self_pos.x + 4.0f, self_pos.y, self_pos.z };
+        const byte_mem::Vec3 p2{ self_pos.x, self_pos.y, self_pos.z + 4.0f };
+        if (!ProjectMat4(m, rm, p1, sw, sh, sx1, sy1, w1) ||
+            !ProjectMat4(m, rm, p2, sw, sh, sx2, sy2, w2)) return -1;
+        const float d1 = std::hypot(sx1 - sx0, sy1 - sy0);
+        const float d2 = std::hypot(sx2 - sx0, sy2 - sy0);
+        const float iso = std::min(d1, d2) / std::max(1.0f, std::max(d1, d2));
+        if (iso < 0.25f) return -1; // Reject skewed/misaligned non-VP matrix slices!
+        // Measure closeness of self_pos to screen center (true VP centers hero near 0.5, 0.5)
+        const float cx_err = std::hypot((sx0 / std::max(1.0f, sw)) - 0.5f, (sy0 / std::max(1.0f, sh)) - 0.5f);
+        int sc = base_bonus + (rm ? 80 : 160);
+        if (abs_off == 0xDCU && !rm) sc += 2000; // Verified MLBB Unity 3DCamera_11 WorldToClipMatrix
+        sc += static_cast<int>(iso * 240.0f);
+        sc += static_cast<int>(std::max(0.0f, 1.0f - cx_err * 2.0f) * 320.0f);
+        return sc;
+    };
+
     auto eval_cam = [&](uint64_t cand) {
         if (cand == g_ncam.ui_nat) return;
         const std::string gname = ReadUnityGoName(cli, cand);
@@ -1590,25 +1611,25 @@ static bool ScanScudoForNativeBattleCam(const byte_mem::Client& cli, const MlbbT
         if (gname.find("UI") != std::string::npos || gname.find("Outline") != std::string::npos ||
             gname.find("BgCamera") != std::string::npos || gname.find("EnterCamera") != std::string::npos) return;
         Mat4 m{};
-        if (cli.Read(cand + 0xDCULL, m) && IsValidPerspectiveVp(m, false, self_pos, sw, sh)) {
-            if (500 + bonus > best_score) {
-                best_score = 500 + bonus; best_cam = cand; best_off = 0xDCU;
+        if (cli.Read(cand + 0xDCULL, m)) {
+            const int sc_dc = score_vp_mat(m, false, 0xDCU, bonus);
+            if (sc_dc > best_score) {
+                best_score = sc_dc; best_cam = cand; best_off = 0xDCU;
                 best_rm = false; best_mat = m; best_name = gname;
             }
-            return;
+            // If 3DCamera_11 +0xDC passed cleanly, no need to scan misaligned slices
+            if (sc_dc >= 2500) return;
         }
         uint8_t buf[0x260];
         if (!cli.ReadRaw(cand + 0x40ULL, buf, sizeof(buf))) return;
         for (uint32_t off = 0; off + 64U <= sizeof(buf); off += 4U) {
+            const uint32_t abs_off = 0x40U + off;
             std::memcpy(&m, buf + off, sizeof(Mat4));
             for (int rmi = 0; rmi < 2; ++rmi) {
-                if (IsValidPerspectiveVp(m, rmi == 1, self_pos, sw, sh)) {
-                    const int sc = (rmi == 0 ? 150 : 100) + bonus;
-                    if (sc > best_score) {
-                        best_score = sc; best_cam = cand; best_off = 0x40U + off;
-                        best_rm = (rmi == 1); best_mat = m; best_name = gname;
-                    }
-                    return;
+                const int sc = score_vp_mat(m, rmi == 1, abs_off, bonus);
+                if (sc > best_score) {
+                    best_score = sc; best_cam = cand; best_off = abs_off;
+                    best_rm = (rmi == 1); best_mat = m; best_name = gname;
                 }
             }
         }
@@ -1817,6 +1838,9 @@ struct BotAttrSlot {
     uint64_t addr = 0;
     int32_t  applied_delta = 0;
     int32_t  last_written = 0;
+    float    applied_fdelta = 0.0f;
+    float    last_fwritten = 0.0f;
+    bool     is_float = false;
     bool     active = false;
 };
 
@@ -1910,6 +1934,107 @@ static bool SaneAttackVal(int32_t val, int32_t sc) {
     if (sc <= 0) return false;
     const int64_t unscaled = static_cast<int64_t>(val) / static_cast<int64_t>(sc);
     return unscaled >= 40 && unscaled <= 2500;
+}
+
+
+struct ProbedDictEntry {
+    int32_t  key = 0;
+    uint64_t entry_addr = 0;
+    uint8_t  raw[64] = {};
+};
+
+// Auto-detects C# Dictionary<int/Enum, V>.Entry stride (16..64B) using hashCode == (key & 0x7FFFFFFF)!
+static uint32_t DetectIntDictStride(const byte_mem::Client& cli, uint64_t dic_obj,
+                                    uint64_t& out_ents_data, int32_t& out_cnt,
+                                    std::vector<ProbedDictEntry>& out_entries) {
+    out_ents_data = 0;
+    out_cnt = 0;
+    out_entries.clear();
+    if (!IsValidPtr(dic_obj)) return 0U;
+    dic_obj = byte_mem::Client::UntagUserPtr(dic_obj);
+    uint64_t ents = 0;
+    int32_t cnt = 0;
+    if (!cli.Read<uint64_t>(dic_obj + 0x18ULL, ents) || !IsValidPtr(ents)) return 0U;
+    if (!cli.Read<int32_t>(dic_obj + 0x20ULL, cnt) || cnt <= 0 || cnt > 256) return 0U;
+    ents = byte_mem::Client::UntagUserPtr(ents);
+    uint32_t alen = 0;
+    if (!cli.Read<uint32_t>(ents + 0x18ULL, alen) || alen < static_cast<uint32_t>(cnt) || alen > 2048U) return 0U;
+
+    const int32_t scan_n = std::min<int32_t>(cnt, 64);
+    const size_t max_bytes = std::min<size_t>(static_cast<size_t>(scan_n) * 64U, 4096U);
+    std::vector<uint8_t> buf(max_bytes, 0U);
+    size_t got = 0;
+    while (got < max_bytes) {
+        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(1024U, max_bytes - got));
+        if (!cli.ReadRaw(ents + 0x20ULL + got, buf.data() + got, chunk)) break;
+        got += chunk;
+    }
+    if (got < 32U) return 0U;
+
+    const uint32_t strides[] = { 16U, 24U, 32U, 40U, 48U, 20U, 28U, 56U, 64U };
+    uint32_t best_stride = 0U;
+    int best_hits = 0;
+    for (uint32_t st : strides) {
+        const int max_i = std::min<int>(scan_n, static_cast<int>(got / st));
+        if (max_i <= 0) continue;
+        int hits = 0, bad = 0;
+        for (int i = 0; i < max_i; ++i) {
+            int32_t hc = 0, nxt = 0, ky = 0;
+            std::memcpy(&hc,  buf.data() + static_cast<size_t>(i) * st + 0, 4);
+            std::memcpy(&nxt, buf.data() + static_cast<size_t>(i) * st + 4, 4);
+            std::memcpy(&ky,  buf.data() + static_cast<size_t>(i) * st + 8, 4);
+            const bool nxt_ok = (nxt == -1 || (nxt >= 0 && nxt < static_cast<int32_t>(alen)));
+            if (hc >= 0 && nxt_ok && ky >= 0 && ky < 500000 && hc == (ky & 0x7FFFFFFF)) {
+                hits++;
+            } else if (hc < -1 || !nxt_ok) {
+                bad++;
+            }
+        }
+        const int score = hits * 4 - bad * 3;
+        if (hits >= std::min(max_i, 2) && score > best_hits) {
+            best_hits = score;
+            best_stride = st;
+        }
+    }
+    if (best_stride == 0U) return 0U;
+
+    out_ents_data = ents + 0x20ULL;
+    out_cnt = cnt;
+    const int avail = std::min<int>(scan_n, static_cast<int>(got / best_stride));
+    out_entries.reserve(static_cast<size_t>(avail));
+    for (int i = 0; i < avail; ++i) {
+        const size_t o = static_cast<size_t>(i) * best_stride;
+        int32_t hc = 0, ky = 0;
+        std::memcpy(&hc, buf.data() + o + 0, 4);
+        std::memcpy(&ky, buf.data() + o + 8, 4);
+        if (hc < 0) continue;
+        ProbedDictEntry pe{};
+        pe.key = ky;
+        pe.entry_addr = out_ents_data + o;
+        std::memcpy(pe.raw, buf.data() + o, std::min<size_t>(best_stride, sizeof(pe.raw)));
+        out_entries.push_back(pe);
+    }
+    return best_stride;
+}
+
+static bool MatchAnyAttackScalar(const uint8_t* bytes4, int32_t& out_scale, bool& out_is_float) {
+    int32_t vi = 0; float vf = 0.0f;
+    std::memcpy(&vi, bytes4, 4);
+    std::memcpy(&vf, bytes4, 4);
+    if (std::isfinite(vf) && vf >= 40.0f && vf <= 2500.0f) {
+        // Distinguish real IEEE-754 float (exponent in 132..138 -> high bits ~0x42..0x45) from small int32
+        uint32_t u = 0; std::memcpy(&u, bytes4, 4);
+        if ((u & 0x7F800000U) >= 0x42000000U && (u & 0x7F800000U) <= 0x45800000U) {
+            out_scale = 1; out_is_float = true; return true;
+        }
+    }
+    const int32_t scales[4] = { 1, 100, 1000, 10000 };
+    for (int32_t sc : scales) {
+        if (SaneAttackVal(vi, sc)) {
+            out_scale = sc; out_is_float = false; return true;
+        }
+    }
+    return false;
 }
 
 static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
@@ -2132,11 +2257,106 @@ static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
         return false;
     };
 
+    auto try_any_dict_slot = [&](uint64_t field_off) -> bool {
+        uint64_t cand = 0;
+        if (!cli.Read<uint64_t>(attr_comp + field_off, cand) || !IsValidPtr(cand)) return false;
+        uint64_t edata = 0; int32_t dcnt = 0;
+        std::vector<ProbedDictEntry> ents;
+        const uint32_t stride = DetectIntDictStride(cli, cand, edata, dcnt, ents);
+        if (stride == 0U || ents.empty()) return false;
+
+        const ProbedDictEntry *e102 = nullptr, *e103 = nullptr, *e105 = nullptr, *e12 = nullptr, *e13 = nullptr;
+        for (const auto& e : ents) {
+            if (e.key == mlbb::AttrKind::kPhyAtt) e102 = &e;
+            else if (e.key == mlbb::AttrKind::kMagAtt) e103 = &e;
+            else if (e.key == mlbb::AttrKind::kMovSpeed) e105 = &e;
+            else if (e.key == mlbb::AttrKind::kPhyThrough) e12 = &e;
+            else if (e.key == mlbb::AttrKind::kMagThrough) e13 = &e;
+        }
+        if (!e102) return false;
+
+        // Case A: Pointer value at +0x10 (stride >= 24) -> inspect pointed AttrUnit / int32[]!
+        if (stride >= 24U) {
+            uint64_t p102 = 0, p103 = 0, p105 = 0, p12 = 0, p13 = 0;
+            std::memcpy(&p102, e102->raw + 16, 8);
+            if (IsValidPtr(p102)) {
+                p102 = byte_mem::Client::UntagUserPtr(p102);
+                if (e103) { std::memcpy(&p103, e103->raw + 16, 8); p103 = byte_mem::Client::UntagUserPtr(p103); }
+                if (e105) { std::memcpy(&p105, e105->raw + 16, 8); p105 = byte_mem::Client::UntagUserPtr(p105); }
+                if (e12)  { std::memcpy(&p12,  e12->raw  + 16, 8); p12  = byte_mem::Client::UntagUserPtr(p12);  }
+                if (e13)  { std::memcpy(&p13,  e13->raw  + 16, 8); p13  = byte_mem::Client::UntagUserPtr(p13);  }
+                uint8_t b102[64] = {}, b105[64] = {};
+                if (cli.ReadRaw(p102 + 0x10ULL, b102, sizeof(b102))) {
+                    const bool has105 = IsValidPtr(p105) && cli.ReadRaw(p105 + 0x10ULL, b105, sizeof(b105));
+                    uint32_t best_sub = 0; int32_t best_sc = 1; bool best_fl = false;
+                    for (uint32_t k = 0; k + 4U <= sizeof(b102); k += 4U) {
+                        int32_t sc = 1; bool is_fl = false;
+                        if (has105) {
+                            int32_t v5 = 0; std::memcpy(&v5, b105 + k, 4);
+                            int32_t v2 = 0; std::memcpy(&v2, b102 + k, 4);
+                            if (MatchMoveSpeedScale(v5, ref_ms, sc) && SaneAttackVal(v2, sc)) {
+                                best_sub = 0x10U + k; best_sc = sc; best_fl = false;
+                            }
+                        } else if (MatchAnyAttackScalar(b102 + k, sc, is_fl)) {
+                            best_sub = 0x10U + k; best_sc = sc; best_fl = is_fl;
+                        }
+                    }
+                    if (best_sub != 0U) {
+                        rt.attr_locked = true; rt.attr_mode = 4; rt.attr_container = cand;
+                        rt.attr_sub_off = best_sub; rt.attr_scale = best_sc;
+                        rt.phy_att.addr = p102 + best_sub; rt.phy_att.is_float = best_fl;
+                        rt.mag_att.addr = IsValidPtr(p103) ? (p103 + best_sub) : 0ULL; rt.mag_att.is_float = best_fl;
+                        rt.phy_pen.addr = IsValidPtr(p12)  ? (p12  + best_sub) : 0ULL; rt.phy_pen.is_float = best_fl;
+                        rt.mag_pen.addr = IsValidPtr(p13)  ? (p13  + best_sub) : 0ULL; rt.mag_pen.is_float = best_fl;
+                        char db[64];
+                        std::snprintf(db, sizeof(db), "OK DP%u +0x%llX/+0x%X %s%d", stride,
+                                      static_cast<unsigned long long>(field_off), best_sub, best_fl ? "f" : "x", best_sc);
+                        rt.diag = db;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Case B: Inline value / struct inside Dictionary Entry (+0x0C .. stride-4)
+        uint32_t best_sub = 0; int32_t best_sc = 1; bool best_fl = false;
+        for (uint32_t off_in = 12U; off_in + 4U <= stride; off_in += 4U) {
+            int32_t sc = 1; bool is_fl = false;
+            if (e105) {
+                int32_t v5 = 0, v2 = 0;
+                std::memcpy(&v5, e105->raw + off_in, 4);
+                std::memcpy(&v2, e102->raw + off_in, 4);
+                if (MatchMoveSpeedScale(v5, ref_ms, sc) && SaneAttackVal(v2, sc)) {
+                    best_sub = off_in; best_sc = sc; best_fl = false;
+                }
+            } else if (MatchAnyAttackScalar(e102->raw + off_in, sc, is_fl)) {
+                best_sub = off_in; best_sc = sc; best_fl = is_fl;
+            }
+        }
+        if (best_sub != 0U) {
+            rt.attr_locked = true; rt.attr_mode = 3; rt.attr_container = cand;
+            rt.attr_sub_off = best_sub; rt.attr_scale = best_sc;
+            rt.phy_att.addr = e102->entry_addr + best_sub; rt.phy_att.is_float = best_fl;
+            rt.mag_att.addr = e103 ? (e103->entry_addr + best_sub) : 0ULL; rt.mag_att.is_float = best_fl;
+            rt.phy_pen.addr = e12  ? (e12->entry_addr  + best_sub) : 0ULL; rt.phy_pen.is_float = best_fl;
+            rt.mag_pen.addr = e13  ? (e13->entry_addr  + best_sub) : 0ULL; rt.mag_pen.is_float = best_fl;
+            char db[64];
+            std::snprintf(db, sizeof(db), "OK DI%u +0x%llX/+0x%X %s%d", stride,
+                          static_cast<unsigned long long>(field_off), best_sub, best_fl ? "f" : "x", best_sc);
+            rt.diag = db;
+            return true;
+        }
+        return false;
+    };
+
     if (rp.attr_arr_off != 0ULL) {
         if (try_slot(rp.attr_arr_off, rp.attr_mode, rp.attr_sub_off, rp.attr_scale)) return true;
     }
-    for (uint64_t off = 0x10ULL; off <= 0x140ULL; off += 8ULL) {
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) {
         if (try_slot(off, 0, 0, 0)) return true;
+    }
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) {
+        if (try_any_dict_slot(off)) return true;
     }
     rt.diag = "PROBE NEEDED (DUMP DIAG)";
     return false;
@@ -2144,6 +2364,37 @@ static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
 
 static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t want_delta) {
     if (!IsValidPtr(s.addr)) return;
+    if (s.is_float) {
+        float cur = 0.0f;
+        if (!cli.Read<float>(s.addr, cur) || !std::isfinite(cur)) return;
+        const float wd = static_cast<float>(want_delta);
+        if (want_delta <= 0) {
+            if (s.active && s.applied_fdelta > 0.0f) {
+                const float restored = std::max(0.0f, cur - s.applied_fdelta);
+                cli.WriteRaw(s.addr, &restored, sizeof(restored));
+                s.applied_fdelta = 0.0f;
+                s.last_fwritten = restored;
+                s.active = false;
+            }
+            return;
+        }
+        if (!s.active) {
+            const float nv = cur + wd;
+            if (cli.WriteRaw(s.addr, &nv, sizeof(nv))) {
+                s.applied_fdelta = wd;
+                s.last_fwritten = nv;
+                s.active = true;
+            }
+        } else if (std::fabs(cur - s.last_fwritten) > 1.0f || std::fabs(s.applied_fdelta - wd) > 1.0f) {
+            const float base_est = (cur + 250.0f < s.last_fwritten) ? cur : std::max(0.0f, cur - s.applied_fdelta);
+            const float nv = base_est + wd;
+            if (cli.WriteRaw(s.addr, &nv, sizeof(nv))) {
+                s.applied_fdelta = wd;
+                s.last_fwritten = nv;
+            }
+        }
+        return;
+    }
     int32_t cur = 0;
     if (!cli.Read<int32_t>(s.addr, cur)) return;
     if (want_delta <= 0) {
@@ -2165,7 +2416,6 @@ static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t
             s.active = true;
         }
     } else if (cur != s.last_written || s.applied_delta != want_delta) {
-        // Rebase cleanly if game recalculated stat (level up / item buy) or user moved boost slider
         const int64_t base_est = (cur + 250 < s.last_written) ? static_cast<int64_t>(cur)
                                                               : std::max<int64_t>(0LL, static_cast<int64_t>(cur) - static_cast<int64_t>(s.applied_delta));
         const int64_t nv = std::min<int64_t>(2000000000LL, base_est + static_cast<int64_t>(want_delta));
@@ -2350,7 +2600,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.1) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.2) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -2468,13 +2718,31 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
         std::fprintf(f, "SelfLogic=0x%llx Class='%s' AttrComp=0x%llx\n",
                      static_cast<unsigned long long>(ws.bot_self_logic), sl_cls.c_str(),
                      static_cast<unsigned long long>(ws.bot_attr_comp));
+        if (IsValidPtr(ws.cam.native_cam)) {
+            const float dsw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
+            const float dsh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
+            std::fprintf(f, "\n--- NativeCam @0x%llx Matrix Probe (sw=%.0f sh=%.0f) ---\n",
+                         static_cast<unsigned long long>(ws.cam.native_cam), dsw, dsh);
+            const uint32_t moffs[] = { 0x5CU, 0x9CU, 0xB8U, 0xDCU, 0xF8U, 0x11CU };
+            for (uint32_t mo : moffs) {
+                Mat4 m{};
+                if (!cli.Read(ws.cam.native_cam + mo, m)) continue;
+                float sx0 = 0, sy0 = 0, w0 = 0;
+                const bool ok0 = ProjectMat4(m, false, ws.self_pos, dsw, dsh, sx0, sy0, w0);
+                float esx = 0, esy = 0, ew = 0;
+                const bool oke = !ws.enemies.empty() && ProjectMat4(m, false, ws.enemies[0].world_pos, dsw, dsh, esx, esy, ew);
+                std::fprintf(f, "  +0x%03X CM: self_ok=%d (%.0f,%.0f w=%.1f) en0_ok=%d (%.0f,%.0f w=%.1f) row3=(%.2f,%.2f,%.2f,%.2f)\n",
+                             mo, ok0 ? 1 : 0, sx0, sy0, w0, oke ? 1 : 0, esx, esy, ew,
+                             m.m[3], m.m[7], m.m[11], m.m[15]);
+            }
+        }
         if (IsValidPtr(ws.bot_attr_comp)) {
             const std::string ac_cls = ReadObjClassName(cli, ws.bot_attr_comp);
-            std::fprintf(f, "\n--- LogicAttrComp @0x%llx Class='%s' (+0x10..+0x140) ---\n",
+            std::fprintf(f, "\n--- LogicAttrComp @0x%llx Class='%s' (+0x10..+0x240) ---\n",
                          static_cast<unsigned long long>(ws.bot_attr_comp), ac_cls.c_str());
-            uint64_t raw[38] = {};
+            uint64_t raw[70] = {};
             if (cli.ReadRaw(ws.bot_attr_comp + 0x10ULL, raw, sizeof(raw))) {
-                for (int i = 0; i < 38; ++i) {
+                for (int i = 0; i < 70; ++i) {
                     const uint32_t off = 0x10U + static_cast<uint32_t>(i) * 8U;
                     const uint64_t v = raw[i];
                     if (IsValidPtr(v)) {
@@ -2484,29 +2752,49 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                         cli.Read<uint32_t>(uv + 0x18ULL, alen);
                         int32_t dc = 0;
                         cli.Read<int32_t>(uv + 0x20ULL, dc);
-                        std::fprintf(f, "  +0x%03X: ptr=0x%llx Class='%s' u32[+0x18]=%u i32[+0x20]=%d",
+                        std::fprintf(f, "  +0x%03X: ptr=0x%llx Class='%s' u32[+0x18]=%u i32[+0x20]=%d\n",
                                      off, static_cast<unsigned long long>(uv), cn.c_str(), alen, dc);
-                        if (alen >= 106U && alen <= 1024U) {
-                            int32_t a102 = 0, a103 = 0, a105 = 0;
-                            uint64_t p102 = 0, p105 = 0;
-                            cli.Read<int32_t>(uv + 0x20ULL + 102ULL * 4ULL, a102);
-                            cli.Read<int32_t>(uv + 0x20ULL + 103ULL * 4ULL, a103);
-                            cli.Read<int32_t>(uv + 0x20ULL + 105ULL * 4ULL, a105);
-                            cli.Read<uint64_t>(uv + 0x20ULL + 102ULL * 8ULL, p102);
-                            cli.Read<uint64_t>(uv + 0x20ULL + 105ULL * 8ULL, p105);
-                            std::fprintf(f, " | i32[102,103,105]=(%d,%d,%d) p[102]=0x%llx p[105]=0x%llx",
-                                         a102, a103, a105,
-                                         static_cast<unsigned long long>(p102), static_cast<unsigned long long>(p105));
-                            if (IsValidPtr(p102) && IsValidPtr(p105)) {
-                                int32_t s102[6] = {}, s105[6] = {};
-                                cli.ReadRaw(byte_mem::Client::UntagUserPtr(p102) + 0x10ULL, s102, sizeof(s102));
-                                cli.ReadRaw(byte_mem::Client::UntagUserPtr(p105) + 0x10ULL, s105, sizeof(s105));
-                                std::fprintf(f, " | sub102=(%d,%d,%d,%d,%d,%d) sub105=(%d,%d,%d,%d,%d,%d)",
-                                             s102[0], s102[1], s102[2], s102[3], s102[4], s102[5],
-                                             s105[0], s105[1], s105[2], s105[3], s105[4], s105[5]);
+                        if (cn.find("Dictionary") != std::string::npos && dc > 0 && dc <= 256) {
+                            uint64_t edata = 0; int32_t ecnt = 0;
+                            std::vector<ProbedDictEntry> dents;
+                            const uint32_t st = DetectIntDictStride(cli, uv, edata, ecnt, dents);
+                            std::fprintf(f, "    Dict stride=%u live=%zu/%d edata=0x%llx\n",
+                                         st, dents.size(), ecnt, static_cast<unsigned long long>(edata));
+                            if (st == 0U) {
+                                uint64_t eptr = 0;
+                                if (cli.Read<uint64_t>(uv + 0x18ULL, eptr) && IsValidPtr(eptr)) {
+                                    uint32_t el = 0; cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(eptr) + 0x18ULL, el);
+                                    uint32_t rh[16] = {};
+                                    cli.ReadRaw(byte_mem::Client::UntagUserPtr(eptr) + 0x20ULL, rh, sizeof(rh));
+                                    std::fprintf(f, "    RawEnts(len=%u): %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                                                 el, rh[0], rh[1], rh[2], rh[3], rh[4], rh[5], rh[6], rh[7], rh[8], rh[9], rh[10], rh[11]);
+                                }
+                            } else {
+                                const size_t dump_n = std::min<size_t>(dents.size(), 22U);
+                                for (size_t di = 0; di < dump_n; ++di) {
+                                    const auto& de = dents[di];
+                                    int32_t iv12 = 0, iv16 = 0, iv20 = 0;
+                                    uint64_t pv16 = 0;
+                                    if (st >= 16U) std::memcpy(&iv12, de.raw + 12, 4);
+                                    if (st >= 24U) {
+                                        std::memcpy(&iv16, de.raw + 16, 4);
+                                        std::memcpy(&iv20, de.raw + 20, 4);
+                                        std::memcpy(&pv16, de.raw + 16, 8);
+                                    }
+                                    if (st >= 24U && IsValidPtr(pv16)) {
+                                        const uint64_t upv = byte_mem::Client::UntagUserPtr(pv16);
+                                        const std::string pcn = ReadObjClassName(cli, upv);
+                                        int32_t sub[6] = {};
+                                        cli.ReadRaw(upv + 0x10ULL, sub, sizeof(sub));
+                                        std::fprintf(f, "      [%2zu] k=%-4d ptr=0x%llx('%s') sub=(%d,%d,%d,%d,%d,%d)\n",
+                                                     di, de.key, static_cast<unsigned long long>(upv), pcn.c_str(),
+                                                     sub[0], sub[1], sub[2], sub[3], sub[4], sub[5]);
+                                    } else {
+                                        std::fprintf(f, "      [%2zu] k=%-4d i32=(%d,%d,%d)\n", di, de.key, iv12, iv16, iv20);
+                                    }
+                                }
                             }
                         }
-                        std::fprintf(f, "\n");
                     } else if (v != 0ULL) {
                         int32_t lo = static_cast<int32_t>(v & 0xFFFFFFFFULL);
                         int32_t hi = static_cast<int32_t>((v >> 32) & 0xFFFFFFFFULL);
@@ -2602,7 +2890,9 @@ static void ReaderThreadMain() {
             rp = LoadRuntimeProfile();
             tc.Reset();
             cam_state = CameraState{};
+            g_ncam.Reset(cached_pid);
             g_eng.live_native_cam.store(0ULL, std::memory_order_release);
+            g_eng.live_mat_off.store(0ULL, std::memory_order_relaxed);
             SetToast("Rescanning MLBB libs...");
         }
         if (g_eng.test_tap_req.exchange(false, std::memory_order_acq_rel)) {
@@ -2856,12 +3146,21 @@ static void ReaderThreadMain() {
         const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
         if (cfg.esp_enabled && ws.has_self) {
             if (cam_state.valid && IsValidPtr(cam_state.native_cam)) {
+                uint64_t vt_chk = 0;
+                const bool vt_ok = (!IsValidPtr(g_ncam.cam_vt)) ||
+                    (cli.Read<uint64_t>(cam_state.native_cam, vt_chk) &&
+                     byte_mem::Client::UntagUserPtr(vt_chk) == g_ncam.cam_vt);
                 Mat4 fresh{};
-                if (cli.Read(cam_state.native_cam + cam_state.mat_off, fresh) &&
-                    ValidateCameraMatrix(fresh, cam_state.row_major, ws.self_pos, sw, sh)) {
+                if (vt_ok && cli.Read(cam_state.native_cam + cam_state.mat_off, fresh) &&
+                    IsLiveNativeCamMat(fresh, cam_state.row_major)) {
                     cam_state.vp = fresh;
+                    g_eng.live_native_cam.store(cam_state.native_cam, std::memory_order_release);
+                    g_eng.live_mat_off.store(cam_state.mat_off, std::memory_order_relaxed);
+                    g_eng.live_mat_row_major.store(cam_state.row_major, std::memory_order_relaxed);
                 } else {
                     cam_state.valid = false;
+                    g_eng.live_native_cam.store(0ULL, std::memory_order_release);
+                    g_eng.live_mat_off.store(0ULL, std::memory_order_relaxed);
                 }
             }
             if (!cam_state.valid && IsValidPtr(sbc) &&
@@ -2899,6 +3198,8 @@ static void ReaderThreadMain() {
                     if (ScanScudoForNativeBattleCam(cli, tc, unity_maps.base, ws.has_self, ws.self_pos, sw_n, sh_n, cam_state)) {
                         ws.cam = cam_state;
                         g_eng.live_native_cam.store(cam_state.native_cam, std::memory_order_release);
+                        g_eng.live_mat_off.store(cam_state.mat_off, std::memory_order_relaxed);
+                        g_eng.live_mat_row_major.store(cam_state.row_major, std::memory_order_relaxed);
                         char ncb[64];
                         std::snprintf(ncb, sizeof(ncb), "NAT %s +0x%X(%s)",
                                       g_ncam.go_name.empty() ? "3DCAM" : g_ncam.go_name.c_str(),
@@ -3239,13 +3540,14 @@ static void DrawDiamondEmblem(ImDrawList* dl, ImVec2 c, float r, ImU32 accentCol
 static void DrawTacticalCallout(ImDrawList* dl, ImVec2 anchor, float S,
                                 const char* name_txt, const char* hp_txt,
                                 float hp_pct, ImU32 dia_col, ImU32 bar_col,
-                                bool flip_left, bool highlight) {
+                                bool flip_left, bool highlight, bool place_above = false) {
     dl->AddCircleFilled(anchor, 5.5f * S, WithAlphaU32(bar_col, 0.22f), 14);
     dl->AddCircleFilled(anchor, 2.6f * S, IM_COL32(255, 255, 255, 235), 12);
     dl->AddCircle(anchor, 3.2f * S, bar_col, 12, 1.2f);
 
     const float dir = flip_left ? -1.0f : 1.0f;
-    const ImVec2 elbow(anchor.x + dir * 20.0f * S, anchor.y + 16.0f * S);
+    const float voff = place_above ? (-24.0f * S) : (16.0f * S);
+    const ImVec2 elbow(anchor.x + dir * 20.0f * S, anchor.y + voff);
     dl->AddLine(anchor, elbow, IM_COL32(0, 0, 0, 145), 2.4f);
     dl->AddLine(anchor, elbow, IM_COL32(235, 242, 250, 185), 1.15f);
 
@@ -3452,14 +3754,24 @@ static void RenderMlbbEspAndRadar(const WorldSnapshot& ws, const OverlayConfig& 
                 dl->AddLine(ImVec2(psx, psy + r - 3.0f * S), ImVec2(psx, psy + r + 4.0f * S), lead_c, 1.6f);
             }
         }
-        if (cfg.esp_cooldowns && e.has_cd) {
+        const bool draw_cds = cfg.esp_cooldowns && e.has_cd;
+        if (cfg.esp_enemy_callout) {
+            char lbl[64], hpbuf[32] = "";
+            if (cfg.esp_enemy_dist) std::snprintf(lbl, sizeof(lbl), "%s %.0fm", e.name.c_str(), e.dist_m);
+            else                    std::snprintf(lbl, sizeof(lbl), "%s", e.name.c_str());
+            if (cfg.esp_enemy_hp)   std::snprintf(hpbuf, sizeof(hpbuf), "%d/%d", e.hp, e.hp_max);
+            // Place Name + HP callout cleanly ABOVE hero when cooldown pills sit below (zero overlap!)
+            DrawTacticalCallout(dl, ImVec2(sx, sy), S, lbl, hpbuf, e.hp_pct, accent, HpColorFromPct(e.hp_pct),
+                                sx > sw * 0.78f, false, draw_cds || (sy > sh * 0.80f));
+        }
+        if (draw_cds) {
             const char* tags[4] = { "S1", "S2", "U", "SP" };
             const float secs[4] = { e.cd_s1, e.cd_s2, e.cd_ult, e.cd_spell };
-            const float fpx = 11.5f * S;
-            const float pw = 36.0f * S, ph = 16.0f * S, gap = 3.0f * S;
+            const float fpx = 10.8f * S;
+            const float pw = 32.0f * S, ph = 15.0f * S, gap = 3.0f * S;
             const float total_w = 4.0f * pw + 3.0f * gap;
-            float bx = sx - total_w * 0.5f;
-            const float by = sy + 18.0f * S;
+            float bx = std::clamp(sx - total_w * 0.5f, 6.0f, std::max(6.0f, sw - total_w - 6.0f));
+            const float by = std::min(sh - ph - 6.0f, sy + 14.0f * S);
             for (int ci = 0; ci < 4; ++ci) {
                 const bool rdy = (secs[ci] <= 0.1f);
                 char cbuf[16];
@@ -3475,13 +3787,6 @@ static void RenderMlbbEspAndRadar(const WorldSnapshot& ws, const OverlayConfig& 
                 DrawUiText(dl, ImVec2(bx + (pw - ts.x) * 0.5f, by + (ph - ts.y) * 0.5f), fpx, tx, cbuf);
                 bx += pw + gap;
             }
-        }
-        if (cfg.esp_enemy_callout) {
-            char lbl[64], hpbuf[32] = "";
-            if (cfg.esp_enemy_dist) std::snprintf(lbl, sizeof(lbl), "%s %.0fm", e.name.c_str(), e.dist_m);
-            else                    std::snprintf(lbl, sizeof(lbl), "%s", e.name.c_str());
-            if (cfg.esp_enemy_hp)   std::snprintf(hpbuf, sizeof(hpbuf), "%d/%d", e.hp, e.hp_max);
-            DrawTacticalCallout(dl, ImVec2(sx, sy), S, lbl, hpbuf, e.hp_pct, accent, HpColorFromPct(e.hp_pct), sx > sw * 0.78f, false);
         }
     }
 
@@ -3870,7 +4175,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.1";
+        const char* brand = "STUDIO · MLBB 2.2";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 6; ++i) {
@@ -4237,9 +4542,10 @@ static void RenderThreadMain() {
                 if (cam_cli.IsOpen()) {
                     if (lpid != cam_cli_pid) { cam_cli.SetTargetPid(lpid); cam_cli_pid = lpid; }
                     Mat4 fresh{};
-                    if (cam_cli.Read(lcam + loff, fresh)) {
+                    const bool lrm = g_eng.live_mat_row_major.load(std::memory_order_relaxed);
+                    if (cam_cli.Read(lcam + loff, fresh) && IsLiveNativeCamMat(fresh, lrm)) {
                         ws.cam.vp = fresh;
-                        ws.cam.row_major = g_eng.live_mat_row_major.load(std::memory_order_relaxed);
+                        ws.cam.row_major = lrm;
                     }
                 }
             }
