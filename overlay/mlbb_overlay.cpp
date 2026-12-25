@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.0 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.1 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -94,7 +94,7 @@ namespace mlbb_ext {
     }
 }
 
-static constexpr int kConfigVersion = 213;
+static constexpr int kConfigVersion = 214;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -162,7 +162,7 @@ struct OverlayConfig {
     float ling_btn_x_norm    = 0.560f;// Floating 1-tap SWORD button anchor
     float ling_btn_y_norm    = 0.520f;
     int   ling_drag_px       = 110;   // S2 directional drag radius (px)
-    int   ling_dash_delay_ms = 80;    // Minimum delay between S2 dashes (ms)
+    int   ling_dash_delay_ms = 60;    // Minimum delay between S2 dashes (ms)
     float ling_max_range     = 10.0f; // Max S2 reach to a sword (m)
     int   ling_ult_delay_ms  = 1520;  // Ult slam recovery gate (ms)
     float ling_geo_radius    = 3.00f; // Geo fallback: exact MLBB 4-sword radius around landing (m)
@@ -396,6 +396,7 @@ struct WorldSnapshot {
     float       ling_ult_cd     = 0.0f;
     int         ling_dash_count = 0;
     std::string ling_source_txt = "STANDBY";
+    std::string ling_gate_txt   = "IDLE";
     std::vector<LingSwordSnap> ling_swords;
 
     // External Room Info snapshot (Draft/Loading + Live Battle)
@@ -552,12 +553,14 @@ struct EngineState {
     // Non-blocking Ling S2 cast worker telemetry + Last-8-Dashes Ring Buffer
     std::atomic<int>  ling_dash_total{0};
     std::atomic<bool> ling_cast_busy{false};
+    std::atomic<bool> calib_ring_dragging{false}; // True ONLY while finger is actively dragging a calib ring!
     std::atomic<int>  tapper_max_slot{9};
     std::mutex        cast_log_mtx;
     LingDashLogEntry  cast_log[8]{};
     int               cast_log_head  = 0;
     int               cast_log_count = 0;
-    std::string       peak_ult_diag; // Auto-captured at Ult+2.1s while 4 swords are on the ground
+    std::string       peak_ult_diag;        // Auto-captured at Ult+1.58s while 4 swords are on the ground
+    std::string       last_sword_gate_diag; // Exact gate snapshot whenever >=1 sword is alive
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -744,7 +747,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "ling_btn_x_norm") c.ling_btn_x_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "ling_btn_y_norm") c.ling_btn_y_norm = std::clamp(fv, 0.05f, 0.98f);
         else if (k == "ling_drag_px") c.ling_drag_px = std::clamp(iv, 60, 180);
-        else if (k == "ling_dash_delay_ms" && ver >= 213) c.ling_dash_delay_ms = std::clamp(iv, 40, 300);
+        else if (k == "ling_dash_delay_ms" && ver >= 214) c.ling_dash_delay_ms = std::clamp(iv, 40, 300);
         else if (k == "ling_max_range" && ver >= 213) c.ling_max_range = std::clamp(fv, 4.0f, 11.5f);
         else if (k == "ling_ult_delay_ms" && ver >= 211) c.ling_ult_delay_ms = std::clamp(iv, 1000, 2200);
         else if (k == "ling_geo_radius" && ver >= 211) c.ling_geo_radius = std::clamp(fv, 2.8f, 5.5f);
@@ -1083,7 +1086,7 @@ public:
         push_ev(EV_SYN, SYN_REPORT, 0);
         if (!write_pkt(evs, n)) return false;
 
-        ::usleep(fast_ling ? 12000 : 16000);
+        ::usleep(fast_ling ? 10000 : 16000);
 
         // Clamp drag radius so DragCast NEVER enters MLBB's top-right X Cancel circle (y < 0.32)!
         float eff_drag = std::clamp(drag_px, 55.0f, 180.0f);
@@ -1111,9 +1114,9 @@ public:
             if (is_phys_) push_ev(EV_ABS, ABS_MT_SLOT, std::clamp(g_eng.hw_cur_slot.load(std::memory_order_relaxed), 0, 7));
             push_ev(EV_SYN, SYN_REPORT, 0);
             write_pkt(evs, n);
-            ::usleep(fast_ling ? 6000 : 10000);
+            ::usleep(fast_ling ? 5000 : 10000);
         }
-        ::usleep(fast_ling ? 8000 : 12000);
+        ::usleep(fast_ling ? 6000 : 12000);
 
         // 3. Atomic UP (fires skillshot!)
         const bool sdown = shared_mt && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
@@ -2188,6 +2191,7 @@ struct LingSwordTracker {
     int64_t        dash_unlock_ms  = 0;
     int64_t        geo_expire_ms   = 0;
     int64_t        first_sword_ms  = 0; // First tick id=8452 swords appeared on ground
+    int64_t        last_sword_ms   = 0; // Last tick id=8452 swords were seen (300ms debounce)
     byte_mem::Vec3 geo_center{};
     struct GeoSword { byte_mem::Vec3 pos{}; bool collected = false; int attempts = 0; };
     GeoSword       geo[4]{};
@@ -2217,7 +2221,7 @@ struct LingSwordTracker {
     void Reset() {
         ult_was_ready = ult_inited = ult_pending_lnd = ult_peak_snap = geo_active = false;
         prev_ult_sec = 0.0f;
-        ult_cast_ms = dash_unlock_ms = geo_expire_ms = first_sword_ms = last_dashed_ms = pending_geo_ms = prev_self_ms = 0;
+        ult_cast_ms = dash_unlock_ms = geo_expire_ms = first_sword_ms = last_sword_ms = last_dashed_ms = pending_geo_ms = prev_self_ms = 0;
         last_dashed_ptr = 0;
         pending_geo_idx = -1;
         geo_center = byte_mem::Vec3{};
@@ -2479,12 +2483,13 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm,
 
         if (!out_swords.empty()) {
             if (lt.first_sword_ms == 0) lt.first_sword_ms = now_ms;
+            lt.last_sword_ms = now_ms;
             lt.geo_active = false;
             out_source = "MEM (8452)";
-        } else {
+        } else if (lt.first_sword_ms > 0 && (now_ms - lt.last_sword_ms) >= 300) {
             lt.first_sword_ms = 0;
         }
-    } else {
+    } else if (lt.first_sword_ms > 0 && (now_ms - lt.last_sword_ms) >= 300) {
         lt.first_sword_ms = 0;
     }
 
@@ -4141,7 +4146,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.0) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.1) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -4179,11 +4184,25 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                  g_eng.display_rot.load(std::memory_order_relaxed), g_eng.touch_rot_override.load(std::memory_order_relaxed),
                  g_eng.tapper_max_slot.load(std::memory_order_relaxed),
                  g_eng.screen_w.load(std::memory_order_relaxed), g_eng.screen_h.load(std::memory_order_relaxed));
-    std::fprintf(f, "LingSword: selfHero='%s'(id=%d) isLing=%d S2_CD=%.2fs ULT_CD=%.2fs src='%s' swords=%zu dashes=%d busy=%d\n",
-                 ws.self_hero_name.c_str(), ws.self_hero_id, ws.is_ling_hero ? 1 : 0,
-                 ws.ling_s2_cd, ws.ling_ult_cd, ws.ling_source_txt.c_str(),
-                 ws.ling_swords.size(), ws.ling_dash_count,
-                 g_eng.ling_cast_busy.load(std::memory_order_relaxed) ? 1 : 0);
+    {
+        OverlayConfig c_snap;
+        { std::lock_guard<std::mutex> clk(g_eng.cfg_mtx); c_snap = g_eng.cfg; }
+        std::string g_copy;
+        { std::lock_guard<std::mutex> clk(g_eng.cast_log_mtx); g_copy = g_eng.last_sword_gate_diag; }
+        std::fprintf(f, "LingSword: selfHero='%s'(id=%d) isLing=%d S2_CD=%.2fs ULT_CD=%.2fs src='%s' gate='%s' swords=%zu dashes=%d busy=%d\n",
+                     ws.self_hero_name.c_str(), ws.self_hero_id, ws.is_ling_hero ? 1 : 0,
+                     ws.ling_s2_cd, ws.ling_ult_cd, ws.ling_source_txt.c_str(), ws.ling_gate_txt.c_str(),
+                     ws.ling_swords.size(), ws.ling_dash_count,
+                     g_eng.ling_cast_busy.load(std::memory_order_relaxed) ? 1 : 0);
+        std::fprintf(f, "LingCfg  : en=%d auto=%d esp=%d onlyLing=%d geo=%d calS2=%d calRt=%d menu=%d rng=%.1fm dly=%dms btn=(%.3f,%.3f)\n",
+                     c_snap.ling_enabled ? 1 : 0, c_snap.ling_auto_dash ? 1 : 0, c_snap.ling_show_esp ? 1 : 0,
+                     c_snap.ling_only_ling ? 1 : 0, c_snap.ling_geo_fallback ? 1 : 0,
+                     c_snap.ling_calib_drag ? 1 : 0, c_snap.retri_calib_drag ? 1 : 0, c_snap.menu_open ? 1 : 0,
+                     c_snap.ling_max_range, c_snap.ling_dash_delay_ms, c_snap.ling_s2_x_norm, c_snap.ling_s2_y_norm);
+        if (!g_copy.empty()) {
+            std::fprintf(f, "LastSwordGate: %s\n", g_copy.c_str());
+        }
+    }
     for (const auto& sw : ws.ling_swords) {
         std::fprintf(f, "  Sword #%d ptr=0x%llx %s dist=%.2fm inRng=%d Pos=(%.2f,%.2f,%.2f)\n",
                      sw.order, static_cast<unsigned long long>(sw.ent_ptr),
@@ -5955,7 +5974,8 @@ static void ReaderThreadMain() {
                 const bool ult_rdy    = (self_cds.ult_sec <= 0.25f);
                 const bool ult_jumped = (self_cds.ult_sec >= 1.8f) &&
                                         (ling_rt.ult_was_ready || (self_cds.ult_sec > ling_rt.prev_ult_sec + 1.5f));
-                if (ling_rt.ult_inited && ult_jumped && (track_now_ms - ling_rt.ult_cast_ms) >= 900) {
+                const bool swords_live_now = (ling_rt.first_sword_ms > 0 && (track_now_ms - ling_rt.last_sword_ms) < 250);
+                if (ling_rt.ult_inited && ult_jumped && !swords_live_now && (track_now_ms - ling_rt.ult_cast_ms) >= 900) {
                     ling_rt.ult_cast_ms = track_now_ms;
                     ling_rt.ult_pending_lnd = true;
                     ling_rt.ult_peak_snap = true;
@@ -6010,7 +6030,7 @@ static void ReaderThreadMain() {
             }
 
             // Pickup-confirmed flight hold:
-            // If we JUST dashed toward last_dashed_ptr and that exact sword is STILL on the ground (< 170ms),
+            // If we JUST dashed toward last_dashed_ptr and that exact sword is STILL on the ground (< 160ms),
             // HOLD FIRE until Ling arrives & picks it up (it disappears from LSkillComp+0x018 -> instant Dash #2!).
             bool in_flight_to_mem = false;
             if (ling_rt.last_dashed_ptr != 0ULL) {
@@ -6020,7 +6040,7 @@ static void ReaderThreadMain() {
                 }
                 if (!still_alive) {
                     ling_rt.last_dashed_ptr = 0ULL; // Confirmed picked up! Ready for next sword immediately!
-                } else if ((track_now_ms - ling_rt.last_dashed_ms) < 170) {
+                } else if ((track_now_ms - ling_rt.last_dashed_ms) < 160) {
                     in_flight_to_mem = true;
                 }
             }
@@ -6042,17 +6062,49 @@ static void ReaderThreadMain() {
             if (!ws.ling_swords.empty()) ling_hot_zone = true;
 
             const int64_t since_dash = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_ling_dash_tp).count();
-            const bool mem_landed = (ling_rt.first_sword_ms > 0 && (track_now_ms - ling_rt.first_sword_ms) >= 70) &&
-                                    (ws.self_pos.y <= 0.55f) &&
-                                    (ling_rt.ult_cast_ms == 0 || (track_now_ms - ling_rt.ult_cast_ms) >= 1420);
+            const int64_t sw_age_ms  = (ling_rt.first_sword_ms > 0) ? (track_now_ms - ling_rt.first_sword_ms) : 0;
+            const bool ring_dragging = g_eng.calib_ring_dragging.load(std::memory_order_relaxed);
+            const bool cast_busy     = g_eng.ling_cast_busy.load(std::memory_order_acquire);
+            // MLBB spawns id==8452 swords ONLY as they drop on slam -> 80ms self-timed landing gate (zero ult_cast_ms trap!)
+            const bool mem_landed    = (ling_rt.first_sword_ms > 0 && sw_age_ms >= 80) && (ws.self_pos.y <= 2.2f);
             const bool dash_unlocked = (target_sw != nullptr) &&
                                        (target_sw->from_mem ? mem_landed : (track_now_ms >= ling_rt.dash_unlock_ms));
-            const bool want_auto_s2 = hero_ok && cfg.ling_auto_dash && !cfg.menu_open && !cfg.ling_calib_drag &&
-                                      !cfg.retri_calib_drag && ws.ling_s2_ready && dash_unlocked &&
-                                      since_dash >= cfg.ling_dash_delay_ms;
-            const bool want_man_s2  = hero_ok && trig_req && (target_sw != nullptr) && since_dash >= 70;
+            const bool want_auto_s2  = hero_ok && cfg.ling_auto_dash && !cfg.menu_open && !ring_dragging &&
+                                       ws.ling_s2_ready && dash_unlocked && since_dash >= cfg.ling_dash_delay_ms;
+            const bool want_man_s2   = hero_ok && trig_req && (target_sw != nullptr) && since_dash >= 60;
 
-            if ((test_s2 || want_auto_s2 || want_man_s2) && !g_eng.ling_cast_busy.load(std::memory_order_acquire)) {
+            // Live Gate Diagnostics (shown in overlay + Ling tab + dc_m_diag.txt whenever swords are alive!)
+            if (!ws.ling_swords.empty()) {
+                const char* gt = "FIRE";
+                if (!hero_ok)                                gt = "NOT_LING";
+                else if (!cfg.ling_auto_dash)                gt = "AUTO_OFF";
+                else if (cfg.menu_open)                      gt = "MENU_OPEN";
+                else if (ring_dragging)                      gt = "DRAGGING";
+                else if (in_flight_to_mem)                   gt = "IN_FLIGHT";
+                else if (target_sw == nullptr)               gt = "OUT_RNG";
+                else if (!ws.ling_s2_ready)                  gt = "S2_CD";
+                else if (!dash_unlocked)                     gt = "LANDING";
+                else if (since_dash < cfg.ling_dash_delay_ms)gt = "DELAY";
+                else if (cast_busy)                          gt = "BUSY";
+                else if (!ws.cam.valid)                      gt = "NO_CAM";
+                ws.ling_gate_txt = gt;
+                char gb[240];
+                std::snprintf(gb, sizeof(gb),
+                              "gate=%s nSw=%zu swAge=%lldms selfY=%.2f s2Rdy=%d(%.2fs) auto=%d menu=%d drag=%d calS2=%d calRt=%d inFlt=%d tgt=%d since=%lld/%dms busy=%d cam=%d",
+                              gt, ws.ling_swords.size(), static_cast<long long>(sw_age_ms), ws.self_pos.y,
+                              ws.ling_s2_ready ? 1 : 0, ws.ling_s2_cd, cfg.ling_auto_dash ? 1 : 0,
+                              cfg.menu_open ? 1 : 0, ring_dragging ? 1 : 0,
+                              cfg.ling_calib_drag ? 1 : 0, cfg.retri_calib_drag ? 1 : 0,
+                              in_flight_to_mem ? 1 : 0, target_sw ? 1 : 0,
+                              static_cast<long long>(since_dash), cfg.ling_dash_delay_ms,
+                              cast_busy ? 1 : 0, ws.cam.valid ? 1 : 0);
+                std::lock_guard<std::mutex> glk(g_eng.cast_log_mtx);
+                g_eng.last_sword_gate_diag = gb;
+            } else {
+                ws.ling_gate_txt = "IDLE";
+            }
+
+            if ((test_s2 || want_auto_s2 || want_man_s2) && !cast_busy) {
                 float d_sx = 0.85f, d_sy = -0.52f;
                 bool dir_ok = test_s2;
                 if (target_sw != nullptr && ws.cam.valid) {
@@ -6062,6 +6114,8 @@ static void ReaderThreadMain() {
                     const CamGroundBasis cb = ComputeCameraGroundBasis(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh);
                     if (WorldDirToIsotropicJoy(cb, target_sw->world_pos.x - px, target_sw->world_pos.z - pz, d_sx, d_sy)) {
                         dir_ok = true;
+                    } else {
+                        ws.ling_gate_txt = "DIR_ERR";
                     }
                 }
                 if (dir_ok) {
@@ -6690,6 +6744,7 @@ static void DrawDraggableButtonRing(const char* win_id, const char* btn_id, cons
         ImGui::SetCursorScreenPos(winPos);
         ImGui::InvisibleButton(btn_id, ImVec2(winD, winD));
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 2.0f)) {
+            g_eng.calib_ring_dragging.store(true, std::memory_order_relaxed);
             x_norm = std::clamp((cx + ImGui::GetIO().MouseDelta.x) / std::max(1.0f, sw), 0.05f, 0.98f);
             y_norm = std::clamp((cy + ImGui::GetIO().MouseDelta.y) / std::max(1.0f, sh), 0.05f, 0.98f);
         }
@@ -6762,8 +6817,12 @@ static void RenderLingSwordOverlay(const WorldSnapshot& ws, const OverlayConfig&
         dl->AddPolyline(dia, 4, swd.in_range ? main_col : IM_COL32(255, 196, 56, 235), ImDrawFlags_Closed, swd.order == 1 ? 2.4f : 1.7f);
         dl->AddCircleFilled(cur_pt, 3.0f * S, IM_COL32(255, 255, 255, 255), 10);
 
-        char tag[24];
-        std::snprintf(tag, sizeof(tag), "#%d %.1fm", swd.order, swd.dist_m);
+        char tag[40];
+        if (swd.order == 1 && !ws.ling_gate_txt.empty() && ws.ling_gate_txt != "FIRE" && ws.ling_gate_txt != "IDLE") {
+            std::snprintf(tag, sizeof(tag), "#1 %.1fm [%s]", swd.dist_m, ws.ling_gate_txt.c_str());
+        } else {
+            std::snprintf(tag, sizeof(tag), "#%d %.1fm", swd.order, swd.dist_m);
+        }
         const float tpx = 11.8f * S;
         const ImVec2 ts = CalcFontSz(tag, tpx, true);
         const float tx = std::clamp(sx - ts.x * 0.5f, 8.0f, std::max(8.0f, sw - ts.x - 8.0f));
@@ -6774,6 +6833,7 @@ static void RenderLingSwordOverlay(const WorldSnapshot& ws, const OverlayConfig&
 }
 
 static void DrawRetriAndLingControls(const WorldSnapshot& ws, OverlayConfig& cfg, float sw, float sh, float S) {
+    g_eng.calib_ring_dragging.store(false, std::memory_order_relaxed);
     if (cfg.retri_calib_drag) {
         DrawDraggableButtonRing("##retri_calib_ring", "##retri_calib_drag_btn", "RETRI",
                                 cfg.retri_btn_x_norm, cfg.retri_btn_y_norm,
@@ -7369,9 +7429,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             } else if (cfg.active_page == 2) {
                 DrawSectionHeader("AUTO LING SWORD (TEMPEST OF BLADES)", cw, S, cfg);
                 char lt1[128], lt2[128];
-                std::snprintf(lt1, sizeof(lt1), "Hero: %s  |  Swords: %zu (%s)",
+                std::snprintf(lt1, sizeof(lt1), "Hero: %s  |  %s (%zu) [%s]",
                               ws.self_hero_name.empty() ? "-" : ws.self_hero_name.c_str(),
-                              ws.ling_swords.size(), ws.ling_source_txt.c_str());
+                              ws.ling_source_txt.c_str(), ws.ling_swords.size(), ws.ling_gate_txt.c_str());
                 std::snprintf(lt2, sizeof(lt2), "S2: %s (%.1fs)  |  ULT: %.1fs  |  Dashes: %d",
                               ws.ling_s2_ready ? "READY" : "CD", ws.ling_s2_cd, ws.ling_ult_cd, ws.ling_dash_count);
                 const ImVec2 lp0 = ImGui::GetCursorScreenPos();
@@ -7585,7 +7645,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.0 · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.1 · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
