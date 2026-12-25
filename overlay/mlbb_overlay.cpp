@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.7 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.8 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -52,7 +52,7 @@
 
 namespace {
 
-static constexpr int kConfigVersion = 203;
+static constexpr int kConfigVersion = 204;
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
 static inline std::string PathDebugDump()      { return DC_STR("/data/local/tmp/.dc_m_diag.txt"); }
 static inline std::string PathConfigFile()     { return DC_STR("/data/local/tmp/.dc_m_prefs.dat"); }
@@ -103,12 +103,34 @@ struct OverlayConfig {
     bool  esp_offscreen      = true;
     bool  esp_360_ring       = false;
     bool  esp_cooldowns      = true;  // Enemy S1/S2/ULT/Spell live cooldown pills
-    bool  esp_aim_predict    = true;  // 3D skillshot velocity lead reticle
-    bool  aim_auto_hero      = true;  // Auto-select speed/windup from your hero (Franco/Selena/Novaria/etc.)
-    float aim_proj_speed     = 18.0f; // Manual skillshot projectile speed (m/s)
-    int   aim_windup_ms      = 160;   // Manual skill cast windup (ms)
     bool  esp_jungle_callout = true;
     bool  esp_boss_only      = false;
+
+    // Dedicated External Auto Aim (Sole Tab — 90..360 FOV + Aim Line + PHYS-MT Directional Drag-Cast)
+    bool  aim_enabled        = false; // Master Auto Aim toggle (independent of 3D ESP)
+    bool  aim_show_line      = true;  // Glowing 3D Aim Lock Line from hero -> predicted intercept
+    bool  aim_show_fov       = true;  // 3D ground FOV cone/circle (90..360 deg)
+    bool  aim_show_reticle   = true;  // Predicted target reticle + lead timer badge
+    float aim_fov_deg        = 180.0f;// Draggable FOV angle: 90 .. 360 deg (presets: 90/180/270/360)
+    float aim_max_range      = 16.0f; // Draggable lock & aim line range (6..30 m)
+    float aim_line_width     = 3.0f;  // Draggable Aim Line thickness (1.5..6.0 px)
+    int   aim_priority       = 0;     // 0=FOV/Angle, 1=Nearest, 2=Lowest HP
+    int   aim_skill_slot     = 1;     // Active drag-cast skill: 0=S1, 1=S2, 2=ULT
+    bool  aim_fire_btn       = true;  // Floating on-screen AIM fire button (tap to drag-cast!)
+    bool  aim_auto_cast      = false; // Opt-in: auto drag-cast when skill ready & enemy in FOV
+    bool  aim_calib_drag     = false; // Draggable cyan SKILL & FIRE calibration rings
+    float aim_s1_x_norm      = 0.715f;// Normalized S1 button center
+    float aim_s1_y_norm      = 0.875f;
+    float aim_s2_x_norm      = 0.772f;// Normalized S2 button center (Novaria S2 / default)
+    float aim_s2_y_norm      = 0.735f;
+    float aim_s3_x_norm      = 0.858f;// Normalized ULT button center
+    float aim_s3_y_norm      = 0.625f;
+    float aim_fire_x_norm    = 0.680f;// Floating AIM trigger button center
+    float aim_fire_y_norm    = 0.640f;
+    int   aim_drag_px        = 115;   // Directional drag radius on MLBB skill joystick (px)
+    bool  aim_auto_hero      = true;  // Auto-select projectile speed/windup from your hero
+    float aim_proj_speed     = 18.0f; // Manual skillshot projectile speed (m/s)
+    int   aim_windup_ms      = 160;   // Manual skill cast windup (ms)
 
     // 45-Deg Fountain-Basis Minimap Maphack (Works immediately via verified offsets!)
     bool  radar_enabled      = false;
@@ -158,9 +180,19 @@ struct OverlayConfig {
                esp_enemy_hp == o.esp_enemy_hp && esp_enemy_dist == o.esp_enemy_dist &&
                esp_snaplines == o.esp_snaplines && esp_snap_from_self == o.esp_snap_from_self &&
                esp_offscreen == o.esp_offscreen && esp_360_ring == o.esp_360_ring && esp_cooldowns == o.esp_cooldowns &&
-               esp_aim_predict == o.esp_aim_predict && aim_auto_hero == o.aim_auto_hero &&
-               aim_proj_speed == o.aim_proj_speed && aim_windup_ms == o.aim_windup_ms &&
                esp_jungle_callout == o.esp_jungle_callout && esp_boss_only == o.esp_boss_only &&
+               aim_enabled == o.aim_enabled && aim_show_line == o.aim_show_line &&
+               aim_show_fov == o.aim_show_fov && aim_show_reticle == o.aim_show_reticle &&
+               aim_fov_deg == o.aim_fov_deg && aim_max_range == o.aim_max_range &&
+               aim_line_width == o.aim_line_width && aim_priority == o.aim_priority &&
+               aim_skill_slot == o.aim_skill_slot && aim_fire_btn == o.aim_fire_btn &&
+               aim_auto_cast == o.aim_auto_cast && aim_calib_drag == o.aim_calib_drag &&
+               aim_s1_x_norm == o.aim_s1_x_norm && aim_s1_y_norm == o.aim_s1_y_norm &&
+               aim_s2_x_norm == o.aim_s2_x_norm && aim_s2_y_norm == o.aim_s2_y_norm &&
+               aim_s3_x_norm == o.aim_s3_x_norm && aim_s3_y_norm == o.aim_s3_y_norm &&
+               aim_fire_x_norm == o.aim_fire_x_norm && aim_fire_y_norm == o.aim_fire_y_norm &&
+               aim_drag_px == o.aim_drag_px && aim_auto_hero == o.aim_auto_hero &&
+               aim_proj_speed == o.aim_proj_speed && aim_windup_ms == o.aim_windup_ms &&
                radar_enabled == o.radar_enabled && radar_align_box == o.radar_align_box &&
                radar_self_dot == o.radar_self_dot && radar_show_names == o.radar_show_names &&
                radar_show_minions == o.radar_show_minions && radar_flip_axis == o.radar_flip_axis &&
@@ -274,7 +306,20 @@ struct WorldSnapshot {
     bool     retri_contest_warn = false;
     bool     retri_contest_rdy  = false;
     std::string retri_contest_txt;
-    std::string aim_profile_txt = "Manual";
+    // Live Auto-Aim lock snapshot
+    float       self_face_x     = 1.0f;
+    float       self_face_z     = 0.0f;
+    bool        aim_has_target  = false;
+    uint64_t    aim_target_ptr  = 0;
+    std::string aim_target_name;
+    byte_mem::Vec3 aim_target_pos{};
+    byte_mem::Vec3 aim_pred_pos{};
+    float       aim_target_dist = 0.0f;
+    float       aim_target_lead = 0.0f;
+    float       aim_target_ang  = 0.0f;
+    int         aim_cast_count  = 0;
+    bool        aim_skill_ready = true;
+    std::string aim_profile_txt = "Auto Default";
     std::string status_diag     = "WAIT MLBB";
     std::string cam_diag        = "SCAN";
     std::string uinput_diag     = "INIT";
@@ -390,6 +435,8 @@ struct EngineState {
     std::atomic<bool> dump_debug_req{false};
     std::atomic<bool> rescan_req{false};
     std::atomic<bool> test_tap_req{false};
+    std::atomic<bool> aim_fire_req{false};
+    std::atomic<bool> aim_test_req{false};
     std::atomic<int>  bot_add_gold_req{0};
     std::atomic<bool> bot_reprobe_req{false};
 
@@ -480,7 +527,26 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "esp_offscreen=%d\n", c.esp_offscreen ? 1 : 0);
     std::fprintf(f, "esp_360_ring=%d\n", c.esp_360_ring ? 1 : 0);
     std::fprintf(f, "esp_cooldowns=%d\n", c.esp_cooldowns ? 1 : 0);
-    std::fprintf(f, "esp_aim_predict=%d\n", c.esp_aim_predict ? 1 : 0);
+    std::fprintf(f, "aim_enabled=%d\n", c.aim_enabled ? 1 : 0);
+    std::fprintf(f, "aim_show_line=%d\n", c.aim_show_line ? 1 : 0);
+    std::fprintf(f, "aim_show_fov=%d\n", c.aim_show_fov ? 1 : 0);
+    std::fprintf(f, "aim_show_reticle=%d\n", c.aim_show_reticle ? 1 : 0);
+    std::fprintf(f, "aim_fov_deg=%.1f\n", c.aim_fov_deg);
+    std::fprintf(f, "aim_max_range=%.2f\n", c.aim_max_range);
+    std::fprintf(f, "aim_line_width=%.2f\n", c.aim_line_width);
+    std::fprintf(f, "aim_priority=%d\n", c.aim_priority);
+    std::fprintf(f, "aim_skill_slot=%d\n", c.aim_skill_slot);
+    std::fprintf(f, "aim_fire_btn=%d\n", c.aim_fire_btn ? 1 : 0);
+    std::fprintf(f, "aim_auto_cast=%d\n", c.aim_auto_cast ? 1 : 0);
+    std::fprintf(f, "aim_s1_x_norm=%.4f\n", c.aim_s1_x_norm);
+    std::fprintf(f, "aim_s1_y_norm=%.4f\n", c.aim_s1_y_norm);
+    std::fprintf(f, "aim_s2_x_norm=%.4f\n", c.aim_s2_x_norm);
+    std::fprintf(f, "aim_s2_y_norm=%.4f\n", c.aim_s2_y_norm);
+    std::fprintf(f, "aim_s3_x_norm=%.4f\n", c.aim_s3_x_norm);
+    std::fprintf(f, "aim_s3_y_norm=%.4f\n", c.aim_s3_y_norm);
+    std::fprintf(f, "aim_fire_x_norm=%.4f\n", c.aim_fire_x_norm);
+    std::fprintf(f, "aim_fire_y_norm=%.4f\n", c.aim_fire_y_norm);
+    std::fprintf(f, "aim_drag_px=%d\n", c.aim_drag_px);
     std::fprintf(f, "aim_auto_hero=%d\n", c.aim_auto_hero ? 1 : 0);
     std::fprintf(f, "aim_proj_speed=%.2f\n", c.aim_proj_speed);
     std::fprintf(f, "aim_windup_ms=%d\n", c.aim_windup_ms);
@@ -552,7 +618,26 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "esp_offscreen") c.esp_offscreen = (iv != 0);
         else if (k == "esp_360_ring") c.esp_360_ring = (iv != 0);
         else if (k == "esp_cooldowns") c.esp_cooldowns = (iv != 0);
-        else if (k == "esp_aim_predict") c.esp_aim_predict = (iv != 0);
+        else if (k == "aim_enabled") c.aim_enabled = (iv != 0);
+        else if (k == "aim_show_line") c.aim_show_line = (iv != 0);
+        else if (k == "aim_show_fov") c.aim_show_fov = (iv != 0);
+        else if (k == "aim_show_reticle") c.aim_show_reticle = (iv != 0);
+        else if (k == "aim_fov_deg") c.aim_fov_deg = std::clamp(fv, 90.0f, 360.0f);
+        else if (k == "aim_max_range") c.aim_max_range = std::clamp(fv, 6.0f, 30.0f);
+        else if (k == "aim_line_width") c.aim_line_width = std::clamp(fv, 1.5f, 6.0f);
+        else if (k == "aim_priority") c.aim_priority = std::clamp(iv, 0, 2);
+        else if (k == "aim_skill_slot") c.aim_skill_slot = std::clamp(iv, 0, 2);
+        else if (k == "aim_fire_btn") c.aim_fire_btn = (iv != 0);
+        else if (k == "aim_auto_cast") c.aim_auto_cast = (iv != 0);
+        else if (k == "aim_s1_x_norm") c.aim_s1_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s1_y_norm") c.aim_s1_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s2_x_norm") c.aim_s2_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s2_y_norm") c.aim_s2_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s3_x_norm") c.aim_s3_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_s3_y_norm") c.aim_s3_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_fire_x_norm") c.aim_fire_x_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_fire_y_norm") c.aim_fire_y_norm = std::clamp(fv, 0.05f, 0.98f);
+        else if (k == "aim_drag_px") c.aim_drag_px = std::clamp(iv, 60, 200);
         else if (k == "aim_auto_hero") c.aim_auto_hero = (iv != 0);
         else if (k == "aim_proj_speed") c.aim_proj_speed = std::clamp(fv, 6.0f, 35.0f);
         else if (k == "aim_windup_ms") c.aim_windup_ms = std::clamp(iv, 0, 850);
@@ -589,6 +674,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     }
     c.menu_open = false;
     c.retri_calib_drag = false;
+    c.aim_calib_drag = false;
     // Safety-first: never auto-arm memory-write bot tools on cold boot
     c.bot_one_hit = false;
     c.bot_god_mode = false;
@@ -789,9 +875,98 @@ public:
 
         // Atomic single-write UP packet (preserves active user fingers on slots 0..8!)
         const bool sdown = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
-        const int restore_slot = std::clamp(g_eng.last_user_slot.load(std::memory_order_relaxed), 0, 8);
+        const int restore_slot = std::clamp(g_eng.last_user_slot.load(std::memory_order_relaxed), 0, 7);
         n = 0;
         std::memset(evs, 0, sizeof(evs));
+        push_ev(EV_ABS, ABS_MT_SLOT, slot);
+        push_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        if (!sdown) push_ev(EV_KEY, BTN_TOUCH, 0);
+        if (is_phys_) push_ev(EV_ABS, ABS_MT_SLOT, restore_slot);
+        push_ev(EV_SYN, SYN_REPORT, 0);
+        const ssize_t wr = ::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event));
+        return wr > 0;
+    }
+
+    // Smooth atomic directional drag-cast for MLBB skillshots (Press -> 4-step drag along (dir_sx, dir_sy) -> Release)
+    bool DragCastNormalized(float btn_x_norm, float btn_y_norm,
+                            float dir_sx, float dir_sy, float drag_px, int mt_slot = 8) {
+        if (!EnsureOpen()) return false;
+        const float sw = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
+        const float sh = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
+        const float dlen = std::hypot(dir_sx, dir_sy);
+        if (!std::isfinite(dlen) || dlen < 1e-4f) return false;
+        const float ux_dir = dir_sx / dlen;
+        const float uy_dir = dir_sy / dlen;
+
+        int rot = g_eng.display_rot.load(std::memory_order_relaxed);
+        const int rot_ov = g_eng.touch_rot_override.load(std::memory_order_relaxed);
+        if (rot_ov >= 0 && rot_ov <= 3) rot = rot_ov;
+
+        auto scr_to_raw = [&](float sx_n, float sy_n, int& out_rx, int& out_ry) {
+            const float sx = std::clamp(sx_n, 0.02f, 0.98f);
+            const float sy = std::clamp(sy_n, 0.02f, 0.98f);
+            float nx = sx, ny = sy;
+            if (rot == 1)      { nx = 1.0f - sy; ny = sx; }
+            else if (rot == 2) { nx = 1.0f - sx; ny = 1.0f - sy; }
+            else if (rot == 3) { nx = sy;        ny = 1.0f - sx; }
+            out_rx = std::clamp(min_x_ + static_cast<int>(std::lround(nx * static_cast<float>(max_x_ - min_x_))), min_x_, max_x_);
+            out_ry = std::clamp(min_y_ + static_cast<int>(std::lround(ny * static_cast<float>(max_y_ - min_y_))), min_y_, max_y_);
+        };
+
+        const int tid = ++track_id_;
+        if (track_id_ > 60000) track_id_ = 100;
+        const int slot = is_phys_ ? std::clamp(mt_slot, 7, 9) : 0;
+
+        int rx0 = 0, ry0 = 0;
+        scr_to_raw(btn_x_norm, btn_y_norm, rx0, ry0);
+
+        struct input_event evs[12]{};
+        int n = 0;
+        auto push_ev = [&](uint16_t t, uint16_t c, int32_t v) {
+            evs[n].type = t; evs[n].code = c; evs[n].value = v; ++n;
+        };
+
+        // 1. Atomic DOWN on calibrated skill button
+        const bool udown0 = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        push_ev(EV_ABS, ABS_MT_SLOT, slot);
+        push_ev(EV_ABS, ABS_MT_TRACKING_ID, tid);
+        push_ev(EV_ABS, ABS_MT_POSITION_X, rx0);
+        push_ev(EV_ABS, ABS_MT_POSITION_Y, ry0);
+        push_ev(EV_ABS, ABS_MT_TOUCH_MAJOR, 22);
+        push_ev(EV_ABS, ABS_MT_PRESSURE, 115);
+        if (!udown0) {
+            push_ev(EV_ABS, ABS_X, rx0);
+            push_ev(EV_ABS, ABS_Y, ry0);
+            push_ev(EV_KEY, BTN_TOUCH, 1);
+        }
+        push_ev(EV_SYN, SYN_REPORT, 0);
+        if (::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event)) <= 0) return false;
+
+        // Wait 1 full game tick (~16ms) so NGUI VirtualButton grabs the drag finger
+        ::usleep(16000);
+
+        // 2. Smooth 4-step directional drag outward along screen aim vector
+        const float dx_norm = (ux_dir * std::clamp(drag_px, 55.0f, 220.0f)) / sw;
+        const float dy_norm = (uy_dir * std::clamp(drag_px, 55.0f, 220.0f)) / sh;
+        const float steps[4] = { 0.28f, 0.60f, 0.88f, 1.00f };
+        for (float t : steps) {
+            int rxt = 0, ryt = 0;
+            scr_to_raw(btn_x_norm + dx_norm * t, btn_y_norm + dy_norm * t, rxt, ryt);
+            n = 0; std::memset(evs, 0, sizeof(evs));
+            push_ev(EV_ABS, ABS_MT_SLOT, slot);
+            push_ev(EV_ABS, ABS_MT_POSITION_X, rxt);
+            push_ev(EV_ABS, ABS_MT_POSITION_Y, ryt);
+            push_ev(EV_SYN, SYN_REPORT, 0);
+            const ssize_t mw = ::write(fd_, evs, static_cast<size_t>(n) * sizeof(struct input_event));
+            (void)mw;
+            ::usleep(10000);
+        }
+        ::usleep(12000); // Hold 12ms at final aim angle before release
+
+        // 3. Atomic UP (fires skillshot!) while preserving active user fingers on slots 0..7
+        const bool sdown = is_phys_ && (g_eng.user_slot_mask.load(std::memory_order_acquire) != 0U);
+        const int restore_slot = std::clamp(g_eng.last_user_slot.load(std::memory_order_relaxed), 0, 7);
+        n = 0; std::memset(evs, 0, sizeof(evs));
         push_ev(EV_ABS, ABS_MT_SLOT, slot);
         push_ev(EV_ABS, ABS_MT_TRACKING_ID, -1);
         if (!sdown) push_ev(EV_KEY, BTN_TOUCH, 0);
@@ -890,8 +1065,8 @@ static void TouchThreadMain() {
             if (e.type == EV_ABS) {
                 if (e.code == ABS_MT_SLOT) {
                     cur_slot = e.value;
-                    if (cur_slot >= 0 && cur_slot <= 8) g_eng.last_user_slot.store(cur_slot, std::memory_order_relaxed);
-                } else if (cur_slot >= 0 && cur_slot <= 8) {
+                    if (cur_slot >= 0 && cur_slot <= 7) g_eng.last_user_slot.store(cur_slot, std::memory_order_relaxed);
+                } else if (cur_slot >= 0 && cur_slot <= 7) {
                     if (e.code == ABS_MT_TRACKING_ID) {
                         if (e.value >= 0) slot_mask |= (1U << cur_slot);
                         else              slot_mask &= ~(1U << cur_slot);
@@ -1648,6 +1823,9 @@ static SkillPredProfile ResolveSkillPredProfile(int32_t hero_id, int32_t self_sp
         case 5:   return { 17.5f, 0.16f, 10.5f, 0.80f, false, "Nana S1" };
         case 91:  return { 22.0f, 0.24f, 11.5f, 0.85f, false, "Cecilion S1" };
         case 13:  return { 22.0f, 0.14f, 11.0f, 0.75f, false, "Clint S2" };
+        case 57:  return { 18.0f, 0.16f, 11.5f, 0.85f, false, "Valir S1" };
+        case 61:  return { 20.0f, 0.14f, 12.0f, 0.85f, false, "Chang'e S1/U" };
+        case 118: return { 20.0f, 0.14f, 12.5f, 0.90f, false, "Joy / Skill" };
         default: break;
     }
     if (self_spell == 20160) {
@@ -1706,7 +1884,13 @@ static bool ComputeSkillLead(uint64_t hero_ptr, const byte_mem::Vec3& pos,
 
     const float spd  = std::hypot(fx, fz);
     const float dist = std::hypot(pos.x - self_pos.x, pos.z - self_pos.z);
-    if (spd < 0.35f || dist < 1.0f || dist > std::max(28.0f, prof.max_range + 4.0f)) return false;
+    if (dist < 0.4f || dist > std::max(32.0f, prof.max_range + 6.0f)) return false;
+    if (spd < 0.35f) {
+        out_pred = pos;
+        out_lead_sec = 0.0f;
+        out_in_rng = (dist <= prof.max_range);
+        return true;
+    }
 
     const float delay_sec = prof.windup_sec + 0.055f;
     float total_t = 0.0f;
@@ -3066,7 +3250,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.7) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.8) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -3384,6 +3568,9 @@ static void ReaderThreadMain() {
     int      total_tap_count  = 0;
     uint64_t last_tap_mob_ptr = 0;
     int      same_mob_retries = 0;
+    auto     last_aim_cast_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    int      total_aim_casts  = 0;
+    float    last_face_x = 1.0f, last_face_z = 0.0f;
 
     // Counter-Enemy-Skill 1000Hz Sniper Lock state
     uint64_t sniper_mob_ptr     = 0;
@@ -3464,8 +3651,10 @@ static void ReaderThreadMain() {
                                (g_eng.bot_add_gold_req.load(std::memory_order_relaxed) > 0) ||
                                g_eng.bot_reprobe_req.load(std::memory_order_relaxed) ||
                                bot_rt.god_applied || bot_rt.applied_atk > 0;
-        const bool want_work = cfg.esp_enabled || cfg.radar_enabled || cfg.retri_enabled || want_bots ||
-                               (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3)) || dump_req;
+        const bool want_work = cfg.esp_enabled || cfg.aim_enabled || cfg.radar_enabled || cfg.retri_enabled || want_bots ||
+                               (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3 || cfg.active_page == 4)) ||
+                               g_eng.aim_fire_req.load(std::memory_order_relaxed) ||
+                               g_eng.aim_test_req.load(std::memory_order_relaxed) || dump_req;
 
         if (!want_work) {
             if (!was_idle) {
@@ -3482,6 +3671,8 @@ static void ReaderThreadMain() {
                     g_eng.dump_debug_req.load(std::memory_order_relaxed) ||
                     g_eng.rescan_req.load(std::memory_order_relaxed) ||
                     g_eng.test_tap_req.load(std::memory_order_relaxed) ||
+                    g_eng.aim_fire_req.load(std::memory_order_relaxed) ||
+                    g_eng.aim_test_req.load(std::memory_order_relaxed) ||
                     (g_eng.bot_add_gold_req.load(std::memory_order_relaxed) > 0) ||
                     g_eng.bot_reprobe_req.load(std::memory_order_relaxed)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -3561,11 +3752,11 @@ static void ReaderThreadMain() {
         }
 
         // Read live BattleManager / LogicBattleManager / ShowBattleCamera instances (ONLY what active features need!)
-        const bool need_lbm = cfg.retri_enabled || want_bots ||
+        const bool need_lbm = cfg.retri_enabled || (cfg.aim_enabled && cfg.aim_auto_cast) || want_bots ||
                               (cfg.esp_enabled && cfg.esp_cooldowns) ||
-                              (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3)) ||
+                              (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2 || cfg.active_page == 3 || cfg.active_page == 4)) ||
                               dump_req;
-        const bool need_sbc = cfg.esp_enabled || dump_req;
+        const bool need_sbc = cfg.esp_enabled || cfg.aim_enabled || dump_req;
 
         uint64_t bm = 0, lbm = 0, sbc = 0;
         ReadStaticSingleton(cli, tc.cls_bm, tc.static_off, tc.static_verified, mlbb::BattleManager::kStaticInstance, bm, true);
@@ -3605,9 +3796,9 @@ static void ReaderThreadMain() {
         local_player = byte_mem::Client::UntagUserPtr(local_player);
 
         const bool need_retri_info = cfg.retri_enabled ||
-                                     (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2)) ||
+                                     (cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 3)) ||
                                      dump_req;
-        const bool need_aim_pred   = cfg.esp_enabled && cfg.esp_aim_predict;
+        const bool need_aim_pred   = cfg.aim_enabled;
 
         if (IsValidPtr(local_player)) {
             ws.self_show_ptr = local_player;
@@ -3622,6 +3813,21 @@ static void ReaderThreadMain() {
             if (need_aim_pred && cached_self_hero_id == 0) {
                 cli.Read<int32_t>(local_player + mlbb::ShowPlayer::kOriginHeroId, cached_self_hero_id);
             }
+            if (need_aim_pred) {
+                byte_mem::Vec3 fdir{};
+                if (cli.Read(local_player + mlbb::ShowEntity::kFaceDir, fdir) &&
+                    std::isfinite(fdir.x) && std::isfinite(fdir.z)) {
+                    const float fl = std::hypot(fdir.x, fdir.z);
+                    if (fl > 0.05f && fl < 10.0f) { last_face_x = fdir.x / fl; last_face_z = fdir.z / fl; }
+                } else {
+                    byte_mem::Vec3 mdir{};
+                    if (cli.Read(local_player + mlbb::ShowEntity::kMoveDir, mdir) &&
+                        std::isfinite(mdir.x) && std::isfinite(mdir.z)) {
+                        const float ml = std::hypot(mdir.x, mdir.z);
+                        if (ml > 0.05f && ml < 10.0f) { last_face_x = mdir.x / ml; last_face_z = mdir.z / ml; }
+                    }
+                }
+            }
             bool self_dead = true;
             cli.Read<bool>(local_player + mlbb::ShowEntity::kDeath, self_dead);
             if (cli.Read<byte_mem::Vec3>(local_player + mlbb::ShowEntity::kCachePosition, ws.self_pos) &&
@@ -3629,11 +3835,15 @@ static void ReaderThreadMain() {
                 ws.has_self = !self_dead;
             }
         }
+        ws.self_face_x = last_face_x;
+        ws.self_face_z = last_face_z;
+        ws.aim_cast_count = total_aim_casts;
 
-        // Resolve active Skill Prediction ballistics ONLY when ESP + Aim Predict are enabled
+        // Resolve active Skill Prediction ballistics ONLY when Auto Aim is enabled
         SkillPredProfile aim_prof{};
         if (need_aim_pred) {
             aim_prof = ResolveSkillPredProfile(cached_self_hero_id, ws.self_spell_id, cfg);
+            aim_prof.max_range = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
             ws.aim_profile_txt = aim_prof.label;
         } else if (!g_vel_tracks.empty()) {
             g_vel_tracks.clear();
@@ -3670,7 +3880,7 @@ static void ReaderThreadMain() {
         }
 
         // 2b. Bot-Match-Only External Tools (Strictly locked OFF in PvP; skipped when all bot toggles OFF!)
-        if (want_bots || (cfg.menu_open && cfg.active_page == 3) || dump_req) {
+        if (want_bots || (cfg.menu_open && cfg.active_page == 4) || dump_req) {
             UpdateExternalBotTools(cli, lbm, local_player, cfg, rp, bot_rt, ws);
         }
 
@@ -3730,7 +3940,7 @@ static void ReaderThreadMain() {
         // 4. 3D Unity Camera Matrix Refresh / Auto-Probe — ZERO work when ESP is OFF!
         const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
         const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
-        if (cfg.esp_enabled && ws.has_self) {
+        if ((cfg.esp_enabled || cfg.aim_enabled) && ws.has_self) {
             const uint64_t session_sig =
                 (static_cast<uint64_t>(static_cast<uint32_t>(cli.TargetPid())) << 32) ^
                 (byte_mem::Client::UntagUserPtr(bm) * 1315423911ULL) ^
@@ -3847,21 +4057,25 @@ static void ReaderThreadMain() {
             ws.cam_diag = "OFF";
         }
 
-        const bool need_any_cd = cfg.retri_enabled || (cfg.esp_enabled && cfg.esp_cooldowns);
+        const bool need_any_cd = cfg.retri_enabled || (cfg.aim_enabled && cfg.aim_auto_cast) || (cfg.esp_enabled && cfg.esp_cooldowns);
         uint32_t live_frame_ms = 0;
         if (need_any_cd && IsValidPtr(lbm)) {
             cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(lbm) + 0x13CULL, live_frame_ms);
         }
         const int64_t track_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start.time_since_epoch()).count();
-        const HeroCooldowns self_cds = (cfg.retri_enabled && IsValidPtr(local_player) && live_frame_ms > 0U)
+        const HeroCooldowns self_cds = ((cfg.retri_enabled || (cfg.aim_enabled && cfg.aim_auto_cast)) && IsValidPtr(local_player) && live_frame_ms > 0U)
             ? ReadHeroCooldowns(cli, local_player, ws.self_spell_id, live_frame_ms) : HeroCooldowns{};
         const bool self_retri_ready = (!self_cds.valid || self_cds.spell_sec <= 0.05f);
+        const float sel_skill_cd = (cfg.aim_skill_slot == 0) ? self_cds.s1_sec
+                                 : (cfg.aim_skill_slot == 1) ? self_cds.s2_sec
+                                                             : self_cds.ult_sec;
+        ws.aim_skill_ready = (!self_cds.valid || sel_skill_cd <= 0.08f);
 
         // 5. Read Enemy Heroes — ONLY when an enemy-using feature is actually ON!
         const bool need_enemies_esp = cfg.esp_enabled && (cfg.esp_enemy_callout || cfg.esp_snaplines ||
-                                      cfg.esp_offscreen || cfg.esp_360_ring || cfg.esp_cooldowns || cfg.esp_aim_predict);
+                                      cfg.esp_offscreen || cfg.esp_360_ring || cfg.esp_cooldowns);
         const bool need_enemies_retri = cfg.retri_enabled && (cfg.retri_enemy_only || cfg.retri_contest_hud || cfg.retri_sniper_mode || cfg.retri_contest_lead);
-        const bool need_enemies = need_enemies_esp || cfg.radar_enabled || need_enemies_retri || dump_req;
+        const bool need_enemies = need_enemies_esp || cfg.aim_enabled || cfg.radar_enabled || need_enemies_retri || dump_req;
         if (need_enemies) {
             uint64_t plist_ptr = 0;
             if (cli.Read<uint64_t>(bm + mlbb::BattleManager::kShowPlayers, plist_ptr)) {
@@ -3955,6 +4169,111 @@ static void ReaderThreadMain() {
                     }
                     ws.enemies.push_back(std::move(es));
                 }
+            }
+        }
+
+        // 5b. Dedicated External Auto-Aim Target Lock (90..360 FOV) + PHYS-MT Directional Skill Drag-Cast
+        if (cfg.aim_enabled && ws.has_self) {
+            const float half_fov_deg = std::clamp(cfg.aim_fov_deg, 90.0f, 360.0f) * 0.5f;
+            const bool  full_360     = (cfg.aim_fov_deg >= 359.0f);
+            const float max_rng      = std::clamp(cfg.aim_max_range, 6.0f, 30.0f);
+
+            const EnemySnap* best_en = nullptr;
+            float best_score = FLT_MAX;
+            float best_ang   = 0.0f;
+
+            for (const auto& en : ws.enemies) {
+                if (en.dist_m > max_rng) continue;
+                const byte_mem::Vec3 aim_pt = en.has_pred ? en.pred_pos : en.world_pos;
+                const float dx = aim_pt.x - ws.self_pos.x;
+                const float dz = aim_pt.z - ws.self_pos.z;
+                const float dl = std::hypot(dx, dz);
+                if (dl < 0.25f) continue;
+
+                const float dotv = std::clamp((dx / dl) * ws.self_face_x + (dz / dl) * ws.self_face_z, -1.0f, 1.0f);
+                const float ang_deg = std::acos(dotv) * 57.2957795f;
+                if (!full_360 && ang_deg > half_fov_deg) continue;
+
+                float score = en.dist_m;
+                if (cfg.aim_priority == 0)      score = full_360 ? en.dist_m : (ang_deg + en.dist_m * 1.4f);
+                else if (cfg.aim_priority == 1) score = en.dist_m;
+                else                            score = static_cast<float>(en.hp) + en.dist_m * 35.0f;
+
+                if (score < best_score) {
+                    best_score = score;
+                    best_en = &en;
+                    best_ang = ang_deg;
+                }
+            }
+
+            if (best_en) {
+                ws.aim_has_target  = true;
+                ws.aim_target_ptr  = best_en->hero_ptr;
+                ws.aim_target_name = best_en->name;
+                ws.aim_target_pos  = best_en->world_pos;
+                ws.aim_pred_pos    = best_en->has_pred ? best_en->pred_pos : best_en->world_pos;
+                ws.aim_target_dist = best_en->dist_m;
+                ws.aim_target_lead = best_en->has_pred ? best_en->pred_lead_s : 0.0f;
+                ws.aim_target_ang  = best_ang;
+            }
+
+            const bool req_test = g_eng.aim_test_req.exchange(false, std::memory_order_acq_rel);
+            const bool req_fire = g_eng.aim_fire_req.exchange(false, std::memory_order_acq_rel);
+            const int64_t since_aim_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_aim_cast_tp).count();
+            const bool want_auto = cfg.aim_auto_cast && !cfg.menu_open && !cfg.aim_calib_drag &&
+                                   ws.aim_has_target && ws.aim_skill_ready && since_aim_ms >= 550;
+
+            if ((req_test || (req_fire && ws.aim_has_target && !cfg.aim_calib_drag) || want_auto) &&
+                (ws.aim_has_target || req_test)) {
+                float b_x = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_x_norm
+                          : (cfg.aim_skill_slot == 1) ? cfg.aim_s2_x_norm
+                                                      : cfg.aim_s3_x_norm;
+                float b_y = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_y_norm
+                          : (cfg.aim_skill_slot == 1) ? cfg.aim_s2_y_norm
+                                                      : cfg.aim_s3_y_norm;
+                float dir_sx = 1.0f, dir_sy = 0.0f;
+                bool dir_ok = false;
+
+                if (ws.aim_has_target && ws.cam.valid) {
+                    const float wdx = ws.aim_pred_pos.x - ws.self_pos.x;
+                    const float wdz = ws.aim_pred_pos.z - ws.self_pos.z;
+                    const float wdl = std::hypot(wdx, wdz);
+                    if (wdl > 0.1f) {
+                        // Project 2.5m step along exact world intercept ray -> immune to offscreen clipping!
+                        const byte_mem::Vec3 step_pt{ ws.self_pos.x + (wdx / wdl) * 2.5f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 2.5f };
+                        float sx0 = 0, sy0 = 0, w0 = 0, sx1 = 0, sy1 = 0, w1 = 0;
+                        if (ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, sx0, sy0, w0) &&
+                            ProjectMat4(ws.cam.vp, ws.cam.row_major, step_pt,    sw, sh, sx1, sy1, w1)) {
+                            const float sl = std::hypot(sx1 - sx0, sy1 - sy0);
+                            if (sl > 1.0f) {
+                                dir_sx = (sx1 - sx0) / sl;
+                                dir_sy = (sy1 - sy0) / sl;
+                                dir_ok = true;
+                            }
+                        }
+                    }
+                }
+                if (!dir_ok && req_test) {
+                    dir_sx = 0.85f; dir_sy = -0.52f; dir_ok = true;
+                }
+                if (dir_ok) {
+                    last_aim_cast_tp = loop_start;
+                    if (tapper.DragCastNormalized(b_x, b_y, dir_sx, dir_sy, static_cast<float>(cfg.aim_drag_px), 8)) {
+                        total_aim_casts++;
+                        ws.aim_cast_count = total_aim_casts;
+                        if (req_test) SetToast(ws.aim_has_target ? ("Aim Drag -> " + ws.aim_target_name) : "Test Aim Drag sent");
+                    } else if (req_test) {
+                        SetToast(tapper.Status());
+                    }
+                    ws.uinput_diag = tapper.Status();
+                }
+            } else if (req_fire && !ws.aim_has_target) {
+                SetToast("No enemy in FOV / range", 1100);
+            }
+        } else {
+            g_eng.aim_fire_req.store(false, std::memory_order_relaxed);
+            if (g_eng.aim_test_req.exchange(false, std::memory_order_acq_rel)) {
+                SetToast("Enable Auto Aim first");
             }
         }
 
@@ -4282,7 +4601,7 @@ static void ReaderThreadMain() {
 
         // Adaptive Hz: 2ms in active Retri hot/sniper zone (+ 1ms BatchRead burst), 10ms (100Hz) 3D ESP, 16ms cruising Retri, 30ms Radar/Bot-only!
         const int sleep_ms = (retri_hot_zone || enemy_cast_hot) ? 2
-                           : cfg.esp_enabled                    ? 10
+                           : (cfg.esp_enabled || cfg.aim_enabled) ? 10
                            : cfg.retri_enabled                  ? 16
                                                                 : 30;
         const auto wake_tp = loop_start + std::chrono::milliseconds(sleep_ms);
@@ -4441,7 +4760,7 @@ static void RenderMlbbEspAndRadar(const WorldSnapshot& ws, const OverlayConfig& 
         const float bs = static_cast<float>(std::clamp(cfg.radar_box_size, 80, 600));
         const float ir = static_cast<float>(std::clamp(cfg.radar_icon_size, 10, 40)) * 0.5f;
 
-        const bool show_frame = cfg.radar_align_box || (cfg.menu_open && cfg.active_page == 4);
+        const bool show_frame = cfg.radar_align_box || (cfg.menu_open && cfg.active_page == 5);
         if (show_frame) {
             dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bs, by + bs), IM_COL32(10, 14, 22, 42), 4.0f);
             dl->AddRect(ImVec2(bx, by), ImVec2(bx + bs, by + bs), IM_COL32(64, 232, 142, 230), 4.0f, 0, 1.5f);
@@ -4573,29 +4892,7 @@ static void RenderMlbbEspAndRadar(const WorldSnapshot& ws, const OverlayConfig& 
             dl->AddLine(snap_origin, ImVec2(sx, sy), WithAlphaU32(accent, 0.22f), 2.8f);
             dl->AddLine(snap_origin, ImVec2(sx, sy), accent, 1.2f);
         }
-        if (cfg.esp_aim_predict && e.has_pred) {
-            float psx = 0.0f, psy = 0.0f, pw = 0.0f;
-            if (ProjectMat4(ws.cam.vp, ws.cam.row_major, e.pred_pos, sw, sh, psx, psy, pw) &&
-                psx >= -80.0f && psx <= sw + 80.0f && psy >= -80.0f && psy <= sh + 80.0f) {
-                const ImU32 lead_c = e.pred_in_rng ? IM_COL32(56, 238, 255, 240) : IM_COL32(255, 196, 72, 185);
-                const ImU32 line_c = e.pred_in_rng ? IM_COL32(56, 238, 255, 155) : IM_COL32(255, 196, 72, 110);
-                dl->AddLine(ImVec2(sx, sy), ImVec2(psx, psy), line_c, 2.0f);
-                const float r = (e.pred_in_rng ? 12.5f : 9.5f) * S;
-                dl->AddCircleFilled(ImVec2(psx, psy), r, WithAlphaU32(lead_c, 0.14f), 20);
-                dl->AddCircle(ImVec2(psx, psy), r, lead_c, 20, 2.0f);
-                dl->AddCircleFilled(ImVec2(psx, psy), 2.8f * S, IM_COL32(255, 255, 255, 245));
-                dl->AddLine(ImVec2(psx - r - 4.0f * S, psy), ImVec2(psx - r + 3.0f * S, psy), lead_c, 1.6f);
-                dl->AddLine(ImVec2(psx + r - 3.0f * S, psy), ImVec2(psx + r + 4.0f * S, psy), lead_c, 1.6f);
-                dl->AddLine(ImVec2(psx, psy - r - 4.0f * S), ImVec2(psx, psy - r + 3.0f * S), lead_c, 1.6f);
-                dl->AddLine(ImVec2(psx, psy + r - 3.0f * S), ImVec2(psx, psy + r + 4.0f * S), lead_c, 1.6f);
-                char ltag[16];
-                std::snprintf(ltag, sizeof(ltag), "+%.2fs", e.pred_lead_s);
-                const float lpx = 10.5f * S;
-                const ImVec2 lsz = CalcFontSz(ltag, lpx, true);
-                DrawUiText(dl, ImVec2(psx - lsz.x * 0.5f + 1.0f, psy + r + 3.0f * S + 1.0f), lpx, IM_COL32(0, 0, 0, 210), ltag, true);
-                DrawUiText(dl, ImVec2(psx - lsz.x * 0.5f, psy + r + 3.0f * S), lpx, lead_c, ltag, true);
-            }
-        }
+
         const bool draw_cds = cfg.esp_cooldowns && e.has_cd;
         if (cfg.esp_enemy_callout) {
             char lbl[64], hpbuf[32] = "";
@@ -4697,11 +4994,184 @@ static void DrawDraggableButtonRing(const char* win_id, const char* btn_id, cons
     ImGui::PopStyleVar(2);
 }
 
-static void DrawRetriCalibCrosshair(OverlayConfig& cfg, float sw, float sh, float S) {
+static void RenderMlbbAimOverlay(const WorldSnapshot& ws, const OverlayConfig& cfg, float sw, float sh, float S) {
+    if (!cfg.aim_enabled || !ws.in_battle || !ws.has_self || !ws.cam.valid) return;
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    if (!dl) return;
+
+    float self_sx = 0.0f, self_sy = 0.0f, self_w = 0.0f;
+    const bool has_self_scr = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.self_pos, sw, sh, self_sx, self_sy, self_w);
+
+    const ImU32 fov_col    = ws.aim_has_target ? IM_COL32(56, 238, 255, 225) : IM_COL32(148, 174, 255, 155);
+    const ImU32 fov_fill   = ws.aim_has_target ? IM_COL32(56, 238, 255, 22)  : IM_COL32(148, 174, 255, 16);
+    const ImU32 line_core  = IM_COL32(64, 246, 255, 250);
+    const ImU32 line_glow  = IM_COL32(56, 238, 255, 72);
+
+    // 1. 3D Ground FOV Arc / 360 Circle (90..360 deg, projected directly on MLBB ground plane!)
+    if (cfg.aim_show_fov && has_self_scr) {
+        const float fov_deg = std::clamp(cfg.aim_fov_deg, 90.0f, 360.0f);
+        const bool  is_360  = (fov_deg >= 359.0f);
+        const float vis_r   = std::clamp(cfg.aim_max_range, 5.0f, 18.0f);
+        const float base_ang = std::atan2(ws.self_face_z, ws.self_face_x);
+        const float half_rad = (fov_deg * 0.5f) * 0.0174532925f;
+        const int   segs     = is_360 ? 48 : std::max(14, static_cast<int>(fov_deg / 6.0f));
+
+        std::vector<ImVec2> pts;
+        pts.reserve(static_cast<size_t>(segs) + 3U);
+        if (!is_360) pts.push_back(ImVec2(self_sx, self_sy));
+        for (int i = 0; i <= segs; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(segs);
+            const float a = is_360 ? (t * 6.2831853f) : (base_ang - half_rad + t * 2.0f * half_rad);
+            const byte_mem::Vec3 wp{ ws.self_pos.x + std::cos(a) * vis_r, ws.self_pos.y, ws.self_pos.z + std::sin(a) * vis_r };
+            float px = 0.0f, py = 0.0f, pw = 0.0f;
+            if (ProjectMat4(ws.cam.vp, ws.cam.row_major, wp, sw, sh, px, py, pw)) {
+                pts.push_back(ImVec2(px, py));
+            }
+        }
+        if (pts.size() >= 3U) {
+            if (!is_360) {
+                for (size_t i = 1; i + 1 < pts.size(); ++i) {
+                    dl->AddTriangleFilled(pts[0], pts[i], pts[i + 1], fov_fill);
+                }
+                dl->AddLine(pts[0], pts[1], fov_col, 2.0f);
+                dl->AddLine(pts[0], pts.back(), fov_col, 2.0f);
+                dl->AddPolyline(pts.data() + 1, static_cast<int>(pts.size() - 1), fov_col, ImDrawFlags_None, 2.2f);
+            } else {
+                dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), fov_col, ImDrawFlags_Closed, 2.2f);
+            }
+            // Small FOV degree badge on the arc center
+            const ImVec2 mid = pts[pts.size() / 2];
+            if (mid.x > 20.0f && mid.x < sw - 20.0f && mid.y > 20.0f && mid.y < sh - 20.0f) {
+                char ftag[24];
+                std::snprintf(ftag, sizeof(ftag), "%.0f° · %.0fm", fov_deg, cfg.aim_max_range);
+                const float fpx = 11.5f * S;
+                const ImVec2 fsz = CalcFontSz(ftag, fpx, true);
+                dl->AddRectFilled(ImVec2(mid.x - fsz.x * 0.5f - 6.0f, mid.y - fsz.y * 0.5f - 3.0f),
+                                  ImVec2(mid.x + fsz.x * 0.5f + 6.0f, mid.y + fsz.y * 0.5f + 3.0f),
+                                  IM_COL32(10, 14, 24, 195), 5.0f);
+                DrawUiText(dl, ImVec2(mid.x - fsz.x * 0.5f, mid.y - fsz.y * 0.5f), fpx, fov_col, ftag, true);
+            }
+        }
+    }
+
+    if (!ws.aim_has_target) return;
+
+    // Project target live position + predicted intercept position
+    float esx = 0.0f, esy = 0.0f, ew = 0.0f;
+    float psx = 0.0f, psy = 0.0f, pw = 0.0f;
+    const bool e_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.aim_target_pos, sw, sh, esx, esy, ew);
+    const bool p_ok = ProjectMat4(ws.cam.vp, ws.cam.row_major, ws.aim_pred_pos,   sw, sh, psx, psy, pw);
+    const bool p_on = p_ok && psx >= 0.0f && psx <= sw && psy >= 0.0f && psy <= sh;
+
+    // 2. Crisp Aim Lock Line (works on-screen AND clips ray cleanly for long-range offscreen snipes!)
+    if (cfg.aim_show_line && has_self_scr) {
+        const float lw = std::clamp(cfg.aim_line_width, 1.5f, 6.0f);
+        ImVec2 end_pt(psx, psy);
+        bool have_end = p_on;
+        if (!have_end) {
+            const float wdx = ws.aim_pred_pos.x - ws.self_pos.x;
+            const float wdz = ws.aim_pred_pos.z - ws.self_pos.z;
+            const float wdl = std::hypot(wdx, wdz);
+            if (wdl > 0.1f) {
+                const byte_mem::Vec3 sp{ ws.self_pos.x + (wdx / wdl) * 3.0f, ws.self_pos.y, ws.self_pos.z + (wdz / wdl) * 3.0f };
+                float sx1 = 0.0f, sy1 = 0.0f, w1 = 0.0f;
+                if (ProjectMat4(ws.cam.vp, ws.cam.row_major, sp, sw, sh, sx1, sy1, w1)) {
+                    const float rdx = sx1 - self_sx, rdy = sy1 - self_sy;
+                    const float rl = std::hypot(rdx, rdy);
+                    if (rl > 1.0f) {
+                        const float ray_len = std::min(sw, sh) * 0.42f;
+                        end_pt = ImVec2(std::clamp(self_sx + (rdx / rl) * ray_len, 24.0f, sw - 24.0f),
+                                        std::clamp(self_sy + (rdy / rl) * ray_len, 24.0f, sh - 24.0f));
+                        have_end = true;
+                    }
+                }
+            }
+        }
+        if (have_end) {
+            dl->AddLine(ImVec2(self_sx, self_sy), end_pt, line_glow, lw + 4.5f);
+            dl->AddLine(ImVec2(self_sx, self_sy), end_pt, line_core, lw);
+            dl->AddCircleFilled(ImVec2(self_sx, self_sy), 4.0f * S, line_core, 12);
+        }
+    }
+
+    // 3. Target Intercept Reticle + Lead Bridge
+    if (cfg.aim_show_reticle && p_on) {
+        if (e_ok && std::hypot(psx - esx, psy - esy) > 4.0f) {
+            dl->AddLine(ImVec2(esx, esy), ImVec2(psx, psy), IM_COL32(255, 214, 72, 195), 2.0f);
+        }
+        const float r = 15.0f * S;
+        dl->AddCircleFilled(ImVec2(psx, psy), r, IM_COL32(56, 238, 255, 36), 24);
+        dl->AddCircle(ImVec2(psx, psy), r, line_core, 24, 2.2f);
+        dl->AddCircleFilled(ImVec2(psx, psy), 3.2f * S, IM_COL32(255, 255, 255, 255), 12);
+        dl->AddLine(ImVec2(psx - r - 6.0f * S, psy), ImVec2(psx - r + 4.0f * S, psy), line_core, 1.8f);
+        dl->AddLine(ImVec2(psx + r - 4.0f * S, psy), ImVec2(psx + r + 6.0f * S, psy), line_core, 1.8f);
+        dl->AddLine(ImVec2(psx, psy - r - 6.0f * S), ImVec2(psx, psy - r + 4.0f * S), line_core, 1.8f);
+        dl->AddLine(ImVec2(psx, psy + r - 4.0f * S), ImVec2(psx, psy + r + 6.0f * S), line_core, 1.8f);
+
+        char ltag[64];
+        if (ws.aim_target_lead > 0.01f)
+            std::snprintf(ltag, sizeof(ltag), "%s  %.0fm  +%.2fs", ws.aim_target_name.c_str(), ws.aim_target_dist, ws.aim_target_lead);
+        else
+            std::snprintf(ltag, sizeof(ltag), "%s  %.0fm  LOCK", ws.aim_target_name.c_str(), ws.aim_target_dist);
+        const float lpx = 12.0f * S;
+        const ImVec2 lsz = CalcFontSz(ltag, lpx, true);
+        const float tx = std::clamp(psx - lsz.x * 0.5f, 8.0f, std::max(8.0f, sw - lsz.x - 8.0f));
+        const float ty = std::min(sh - lsz.y - 8.0f, psy + r + 5.0f * S);
+        dl->AddRectFilled(ImVec2(tx - 6.0f, ty - 2.0f), ImVec2(tx + lsz.x + 6.0f, ty + lsz.y + 2.0f), IM_COL32(10, 14, 24, 210), 5.0f);
+        DrawUiText(dl, ImVec2(tx, ty), lpx, line_core, ltag, true);
+    }
+}
+
+static void DrawRetriAndAimControls(const WorldSnapshot& ws, OverlayConfig& cfg, float sw, float sh, float S) {
     if (cfg.retri_calib_drag) {
         DrawDraggableButtonRing("##retri_calib_ring", "##retri_calib_drag_btn", "RETRI",
                                 cfg.retri_btn_x_norm, cfg.retri_btn_y_norm,
                                 IM_COL32(62, 255, 148, 245), IM_COL32(16, 48, 30, 120), sw, sh, S);
+    }
+    if (cfg.aim_calib_drag) {
+        const char* stag = (cfg.aim_skill_slot == 0) ? "SKILL 1" : (cfg.aim_skill_slot == 1 ? "SKILL 2" : "ULT");
+        float& sx = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_x_norm : (cfg.aim_skill_slot == 1 ? cfg.aim_s2_x_norm : cfg.aim_s3_x_norm);
+        float& sy = (cfg.aim_skill_slot == 0) ? cfg.aim_s1_y_norm : (cfg.aim_skill_slot == 1 ? cfg.aim_s2_y_norm : cfg.aim_s3_y_norm);
+        DrawDraggableButtonRing("##aim_skill_ring", "##aim_skill_drag_btn", stag, sx, sy,
+                                IM_COL32(56, 238, 255, 248), IM_COL32(12, 42, 54, 130), sw, sh, S);
+        DrawDraggableButtonRing("##aim_fire_ring", "##aim_fire_drag_btn", "FIRE BTN",
+                                cfg.aim_fire_x_norm, cfg.aim_fire_y_norm,
+                                IM_COL32(255, 196, 56, 248), IM_COL32(54, 36, 12, 130), sw, sh, S);
+    }
+    // Floating Combat AIM Fire Trigger Button (instant drag-cast on tap!)
+    if (cfg.aim_enabled && cfg.aim_fire_btn && !cfg.menu_open && !cfg.aim_calib_drag && ws.in_battle) {
+        const float rad  = 34.0f * S;
+        const float winD = rad * 2.0f + 16.0f * S;
+        const float cx   = std::clamp(cfg.aim_fire_x_norm * sw, rad + 8.0f, sw - rad - 8.0f);
+        const float cy   = std::clamp(cfg.aim_fire_y_norm * sh, rad + 8.0f, sh - rad - 8.0f);
+        const ImVec2 wp(cx - winD * 0.5f, cy - winD * 0.5f);
+
+        ImGui::SetNextWindowPos(wp, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(winD, winD), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        if (ImGui::Begin("##aim_combat_fire", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::SetCursorScreenPos(wp);
+            ImGui::InvisibleButton("##aim_combat_fire_btn", ImVec2(winD, winD));
+            if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+                g_eng.aim_fire_req.store(true, std::memory_order_release);
+            }
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            const ImVec2 c(cx, cy);
+            const ImU32 ring = ws.aim_has_target ? IM_COL32(56, 244, 255, 245) : IM_COL32(140, 152, 180, 175);
+            const ImU32 bg   = ws.aim_has_target ? IM_COL32(10, 38, 52, 215)  : IM_COL32(18, 22, 34, 175);
+            d->AddCircleFilled(c, rad, bg, 32);
+            d->AddCircle(c, rad, ring, 32, 2.4f);
+            const char* t1 = (cfg.aim_skill_slot == 0) ? "AIM S1" : (cfg.aim_skill_slot == 1 ? "AIM S2" : "AIM U");
+            const float fpx = 12.5f * S;
+            const ImVec2 ts = CalcFontSz(t1, fpx, true);
+            DrawUiText(d, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), fpx, ring, t1, true);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
     }
 }
 
@@ -4761,15 +5231,15 @@ static void UpdateSmoothTouchScroll(TouchScrollState& st, ImVec2 pane_pos, ImVec
 static void DrawSectionHeader(const char* title, float w, float S, const OverlayConfig& cfg) {
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
     const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 ink = WithAlphaU32(IsDarkStudioTheme(cfg.theme_id) ? IM_COL32(240, 244, 252, 255) : IM_COL32(28, 34, 48, 255), op);
+    const ImU32 ink = WithAlphaU32(IsDarkStudioTheme(cfg.theme_id) ? IM_COL32(244, 247, 255, 255) : IM_COL32(24, 30, 44, 255), op);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* d = ImGui::GetWindowDrawList();
-    const float h = 26.0f * S, cy = p.y + h * 0.5f;
-    d->AddRectFilled(ImVec2(p.x, cy - 6.0f * S), ImVec2(p.x + 3.5f * S, cy + 6.0f * S), WithAlphaU32(acc, op), 2.0f);
-    const ImVec2 ts = CalcFontSz(title, 12.2f * S, true);
-    DrawUiText(d, ImVec2(p.x + 10.0f * S, cy - ts.y * 0.5f), 12.2f * S, ink, title, true);
-    d->AddLine(ImVec2(p.x + 16.0f * S + ts.x, cy), ImVec2(p.x + w, cy), WithAlphaU32(acc, 0.30f * op), 1.0f);
-    ImGui::Dummy(ImVec2(w, h + 4.0f * S));
+    const float h = 30.0f * S, cy = p.y + h * 0.5f;
+    d->AddRectFilled(ImVec2(p.x, cy - 8.0f * S), ImVec2(p.x + 4.5f * S, cy + 8.0f * S), WithAlphaU32(acc, op), 2.5f);
+    const ImVec2 ts = CalcFontSz(title, 13.8f * S, true);
+    DrawUiText(d, ImVec2(p.x + 12.0f * S, cy - ts.y * 0.5f), 13.8f * S, ink, title, true);
+    d->AddLine(ImVec2(p.x + 20.0f * S + ts.x, cy), ImVec2(p.x + w, cy), WithAlphaU32(acc, 0.34f * op), 1.2f);
+    ImGui::Dummy(ImVec2(w, h + 6.0f * S));
 }
 
 static bool DrawToggleRow(const char* id, const char* title, const char* desc, bool* val,
@@ -4777,39 +5247,38 @@ static bool DrawToggleRow(const char* id, const char* title, const char* desc, b
     const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
     const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 245, 252, 255) : IM_COL32(28, 33, 46, 255), 0.96f * op);
-    const ImU32 mut = WithAlphaU32(dark ? IM_COL32(148, 156, 178, 255) : IM_COL32(126, 134, 152, 255), 0.92f * op);
-    const ImU32 divC = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 34, 58, 255), 0.08f * op);
+    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(246, 248, 255, 255) : IM_COL32(22, 28, 42, 255), 0.98f * op);
+    const ImU32 mut = WithAlphaU32(dark ? IM_COL32(158, 168, 192, 255) : IM_COL32(114, 124, 144, 255), 0.94f * op);
+    const ImU32 cardBg = WithAlphaU32(dark ? IM_COL32(22, 26, 40, 255) : IM_COL32(248, 250, 255, 255), 0.92f * op);
 
-    const float h = 46.0f * S;
+    const float h = 56.0f * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
     ImGui::InvisibleButton(id, ImVec2(w, h));
     const bool tap = IsScrollSafeTap(sc);
     if (tap) *val = !(*val);
 
+    d->AddRectFilled(p, q, cardBg, 13.0f * S);
+    d->AddRect(p, q, WithAlphaU32(*val ? acc : mut, (*val ? 0.45f : 0.14f) * op), 13.0f * S, 0, 1.1f);
+
     const float cy = p.y + h * 0.5f;
-    const float tpx = 14.0f * S, dpx = 12.0f * S;
-    const ImVec2 tsz = CalcFontSz(title, tpx, true);
-    DrawUiText(d, ImVec2(p.x + 2.0f * S, cy - tsz.y * 0.5f), tpx, ink, title, true);
+    const float tpx = 15.5f * S, dpx = 12.2f * S;
     if (desc && desc[0]) {
-        const float dx = p.x + 2.0f * S + tsz.x + 8.0f * S;
-        const ImVec2 dsz = CalcFontSz(desc, dpx, false);
-        if (dx + dsz.x < q.x - 56.0f * S) {
-            d->AddCircleFilled(ImVec2(dx - 4.0f * S, cy), 1.6f * S, mut, 8);
-            DrawUiText(d, ImVec2(dx + 2.0f * S, cy - dsz.y * 0.5f), dpx, mut, desc, false);
-        }
+        DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 9.0f * S), tpx, ink, title, true);
+        DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 32.0f * S), dpx, mut, desc, false);
+    } else {
+        const ImVec2 tsz = CalcFontSz(title, tpx, true);
+        DrawUiText(d, ImVec2(p.x + 13.0f * S, cy - tsz.y * 0.5f), tpx, ink, title, true);
     }
 
-    const float swW = 44.0f * S, swH = 24.0f * S;
-    const ImVec2 s0(q.x - swW - 2.0f * S, cy - swH * 0.5f), s1(s0.x + swW, s0.y + swH);
-    const ImU32 trackOff = WithAlphaU32(dark ? IM_COL32(54, 58, 76, 255) : IM_COL32(218, 224, 236, 255), op);
+    const float swW = 52.0f * S, swH = 28.0f * S;
+    const ImVec2 s0(q.x - swW - 12.0f * S, cy - swH * 0.5f), s1(s0.x + swW, s0.y + swH);
+    const ImU32 trackOff = WithAlphaU32(dark ? IM_COL32(52, 58, 78, 255) : IM_COL32(214, 220, 234, 255), op);
     d->AddRectFilled(s0, s1, *val ? WithAlphaU32(acc, op) : trackOff, swH * 0.5f);
-    const float knR = swH * 0.5f - 3.0f * S;
+    const float knR = swH * 0.5f - 3.5f * S;
     const float knX = *val ? (s1.x - swH * 0.5f) : (s0.x + swH * 0.5f);
-    d->AddCircleFilled(ImVec2(knX, cy), knR, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 16);
-    d->AddLine(ImVec2(p.x, q.y), ImVec2(q.x, q.y), divC, 1.0f);
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 1.0f));
+    d->AddCircleFilled(ImVec2(knX, cy), knR, WithAlphaU32(IM_COL32(255, 255, 255, 255), op), 18);
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
     return tap;
 }
 
@@ -4818,24 +5287,28 @@ static bool DrawSliderFloatRow(const char* id, const char* label, float* val, fl
     const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
     const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(236, 240, 250, 255) : IM_COL32(28, 33, 46, 255), op);
-    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(26, 30, 44, 255) : IM_COL32(244, 246, 252, 255), op);
+    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 246, 255, 255) : IM_COL32(24, 30, 44, 255), op);
+    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(24, 28, 44, 255) : IM_COL32(246, 248, 255, 255), op);
 
-    const float h = 50.0f * S;
+    const float h = 64.0f * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
-    d->AddRectFilled(p, q, bg, 12.0f * S);
-    d->AddRect(p, q, WithAlphaU32(acc, 0.25f * op), 12.0f * S, 0, 1.0f);
+    d->AddRectFilled(p, q, bg, 13.0f * S);
+    d->AddRect(p, q, WithAlphaU32(acc, 0.30f * op), 13.0f * S, 0, 1.15f);
 
-    char vb[40];
+    char vb[48];
     std::snprintf(vb, sizeof(vb), fmt, *val);
-    const ImVec2 vsz = CalcFontSz(vb, 12.5f * S, true);
-    DrawUiText(d, ImVec2(p.x + 10.0f * S, p.y + 6.0f * S), 12.5f * S, ink, label, true);
-    DrawUiText(d, ImVec2(q.x - vsz.x - 10.0f * S, p.y + 6.0f * S), 12.5f * S, WithAlphaU32(acc, op), vb, true);
+    const float lpx = 14.5f * S, vpx = 13.8f * S;
+    const ImVec2 vsz = CalcFontSz(vb, vpx, true);
+    DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 9.0f * S), lpx, ink, label, true);
+    const ImVec2 bp0(q.x - vsz.x - 24.0f * S, p.y + 6.0f * S);
+    const ImVec2 bp1(q.x - 10.0f * S, p.y + 6.0f * S + vsz.y + 6.0f * S);
+    d->AddRectFilled(bp0, bp1, WithAlphaU32(acc, 0.20f * op), 7.0f * S);
+    DrawUiText(d, ImVec2(bp0.x + 7.0f * S, bp0.y + 3.0f * S), vpx, WithAlphaU32(acc, op), vb, true);
 
-    const float tL = p.x + 14.0f * S, tR = q.x - 14.0f * S, rY = p.y + 34.0f * S;
-    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 20.0f * S));
-    ImGui::InvisibleButton(id, ImVec2(w, 28.0f * S));
+    const float tL = p.x + 16.0f * S, tR = q.x - 16.0f * S, rY = p.y + 44.0f * S;
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 24.0f * S));
+    ImGui::InvisibleButton(id, ImVec2(w, 36.0f * S));
     bool changed = false;
     if (ImGui::IsItemActive()) {
         sc.slider_locked = true;
@@ -4846,11 +5319,12 @@ static bool DrawSliderFloatRow(const char* id, const char* label, float* val, fl
     *val = std::clamp(*val, lo, hi);
     const float frac = std::clamp((*val - lo) / std::max(1e-5f, hi - lo), 0.0f, 1.0f);
     const float kx = tL + (tR - tL) * frac;
-    d->AddRectFilled(ImVec2(tL, rY - 2.5f * S), ImVec2(tR, rY + 2.5f * S), WithAlphaU32(ink, 0.20f), 2.5f * S);
-    d->AddRectFilled(ImVec2(tL, rY - 2.5f * S), ImVec2(kx, rY + 2.5f * S), WithAlphaU32(acc, op), 2.5f * S);
-    d->AddCircleFilled(ImVec2(kx, rY), 6.5f * S, IM_COL32(255, 255, 255, 255), 16);
+    d->AddRectFilled(ImVec2(tL, rY - 3.2f * S), ImVec2(tR, rY + 3.2f * S), WithAlphaU32(ink, 0.20f), 3.2f * S);
+    d->AddRectFilled(ImVec2(tL, rY - 3.2f * S), ImVec2(kx, rY + 3.2f * S), WithAlphaU32(acc, op), 3.2f * S);
+    d->AddCircleFilled(ImVec2(kx, rY), 9.5f * S, WithAlphaU32(acc, 0.35f * op), 18);
+    d->AddCircleFilled(ImVec2(kx, rY), 7.2f * S, IM_COL32(255, 255, 255, 255), 18);
 
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 6.0f * S));
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
     return changed;
 }
 
@@ -4865,33 +5339,75 @@ static bool DrawSliderIntRow(const char* id, const char* label, int* val, int lo
     return ch;
 }
 
+static bool DrawChipSelectorRow(const char* id_prefix, const char* label, int* selected,
+                                const char* const* labels, int count,
+                                float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
+    const bool dark = IsDarkStudioTheme(cfg.theme_id);
+    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
+    const ImU32 acc = ThemeAccentCol(cfg.theme_id);
+    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(242, 246, 255, 255) : IM_COL32(24, 30, 44, 255), op);
+    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(24, 28, 44, 255) : IM_COL32(246, 248, 255, 255), op);
+
+    const float h = 64.0f * S;
+    const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(p, q, bg, 13.0f * S);
+    d->AddRect(p, q, WithAlphaU32(acc, 0.25f * op), 13.0f * S, 0, 1.0f);
+    DrawUiText(d, ImVec2(p.x + 13.0f * S, p.y + 7.0f * S), 13.5f * S, ink, label, true);
+
+    const float gap = 7.0f * S;
+    const float padX = 10.0f * S;
+    const float cw = (w - padX * 2.0f - gap * static_cast<float>(count - 1)) / static_cast<float>(std::max(1, count));
+    const float ch = 28.0f * S;
+    const float cy0 = p.y + 30.0f * S;
+    bool changed = false;
+
+    for (int i = 0; i < count; ++i) {
+        const float cx0 = p.x + padX + static_cast<float>(i) * (cw + gap);
+        char cid[48];
+        std::snprintf(cid, sizeof(cid), "%s_%d", id_prefix, i);
+        ImGui::SetCursorScreenPos(ImVec2(cx0, cy0));
+        ImGui::InvisibleButton(cid, ImVec2(cw, ch));
+        if (IsScrollSafeTap(sc) && *selected != i) { *selected = i; changed = true; }
+        const bool act = (*selected == i);
+        const ImU32 cbg = act ? WithAlphaU32(acc, 0.90f * op)
+                              : WithAlphaU32(dark ? IM_COL32(36, 42, 62, 255) : IM_COL32(226, 232, 246, 255), op);
+        d->AddRectFilled(ImVec2(cx0, cy0), ImVec2(cx0 + cw, cy0 + ch), cbg, 8.0f * S);
+        const ImVec2 tsz = CalcFontSz(labels[i], 13.0f * S, true);
+        DrawUiText(d, ImVec2(cx0 + (cw - tsz.x) * 0.5f, cy0 + (ch - tsz.y) * 0.5f),
+                   13.0f * S, act ? IM_COL32(255, 255, 255, 255) : ink, labels[i], true);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
+    return changed;
+}
+
 static bool DrawActionButtonRow(const char* id, const char* title, const char* sub, ImU32 tint,
                                 float w, float S, const OverlayConfig& cfg, const TouchScrollState& sc) {
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
     const bool dark = IsDarkStudioTheme(cfg.theme_id);
-    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(26, 30, 44, 255) : IM_COL32(246, 248, 254, 255), op);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(245, 248, 255, 255) : IM_COL32(24, 30, 44, 255), op);
+    const ImU32 bg  = WithAlphaU32(dark ? IM_COL32(24, 28, 44, 255) : IM_COL32(246, 248, 254, 255), op);
+    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(248, 250, 255, 255) : IM_COL32(22, 28, 42, 255), op);
 
-    const float h = 46.0f * S;
+    const float h = 56.0f * S;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w, p.y + h);
     ImDrawList* d = ImGui::GetWindowDrawList();
     ImGui::InvisibleButton(id, ImVec2(w, h));
     const bool tap = IsScrollSafeTap(sc);
 
-    d->AddRectFilled(p, q, bg, 12.0f * S);
-    d->AddRectFilled(p, q, WithAlphaU32(tint, (ImGui::IsItemHovered() ? 0.24f : 0.14f) * op), 12.0f * S);
-    d->AddRect(p, q, WithAlphaU32(tint, 0.72f * op), 12.0f * S, 0, 1.2f);
-    DrawUiText(d, ImVec2(p.x + 12.0f * S, p.y + 7.0f * S), 13.0f * S, ink, title, true);
-    DrawUiText(d, ImVec2(p.x + 12.0f * S, p.y + 25.0f * S), 11.0f * S, WithAlphaU32(tint, op), sub, false);
+    d->AddRectFilled(p, q, bg, 13.0f * S);
+    d->AddRectFilled(p, q, WithAlphaU32(tint, (ImGui::IsItemHovered() ? 0.28f : 0.16f) * op), 13.0f * S);
+    d->AddRect(p, q, WithAlphaU32(tint, 0.78f * op), 13.0f * S, 0, 1.35f);
+    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 9.0f * S), 14.8f * S, ink, title, true);
+    DrawUiText(d, ImVec2(p.x + 14.0f * S, p.y + 31.0f * S), 12.2f * S, WithAlphaU32(tint, op), sub, false);
 
-    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 6.0f * S));
+    ImGui::SetCursorScreenPos(ImVec2(p.x, q.y + 7.0f * S));
     return tap;
 }
 
 static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
     const bool stealth = (!cfg.menu_open && cfg.pill_mode == 1);
     const bool ghost   = (!cfg.menu_open && cfg.pill_mode == 2);
-    const float pillW = 240.0f * S, pillH = 44.0f * S, glow = 8.0f * S;
+    const float pillW = 264.0f * S, pillH = 48.0f * S, glow = 8.0f * S;
     const ImVec2 winSz = stealth ? ImVec2(116.0f * S, 54.0f * S)
                        : ghost   ? ImVec2(170.0f * S, 54.0f * S)
                                  : ImVec2(pillW + glow * 2.0f, pillH + glow * 2.0f);
@@ -4899,7 +5415,7 @@ static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
     static bool s_drag = false;
 
     const float bx = (sw - winSz.x) * 0.5f;
-    const float by = (stealth || ghost) ? (6.0f * S) : (14.0f * S);
+    const float by = (stealth || ghost) ? (6.0f * S) : (12.0f * S);
     const ImVec2 winPos(std::clamp(bx + s_off.x, 4.0f, std::max(4.0f, sw - winSz.x - 4.0f)),
                         std::clamp(by + s_off.y, 4.0f, std::max(4.0f, sh - winSz.y - 4.0f)));
 
@@ -4932,23 +5448,23 @@ static void DrawDynamicIsland(OverlayConfig& cfg, float sw, float sh, float S) {
             // 0 pixels drawn
         } else if (stealth) {
             const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 18.0f * S);
-            d->AddCircleFilled(ctr, 6.0f * S, IM_COL32(16, 18, 24, 56), 14);
-            d->AddCircleFilled(ctr, 3.5f * S, WithAlphaU32(dotCol, 0.30f), 14);
+            d->AddCircleFilled(ctr, 6.5f * S, IM_COL32(16, 18, 24, 56), 14);
+            d->AddCircleFilled(ctr, 3.8f * S, WithAlphaU32(dotCol, 0.34f), 14);
         } else {
             const ImVec2 p(winPos.x + glow, winPos.y + glow);
             const ImVec2 q(p.x + pillW, p.y + pillH);
-            d->AddRectFilled(p, q, WithAlphaU32(IM_COL32(16, 18, 26, 255), 0.95f * op), pillH * 0.5f);
-            d->AddRect(p, q, WithAlphaU32(acc, (cfg.menu_open ? 0.72f : 0.32f) * op), pillH * 0.5f, 0, 1.25f);
+            d->AddRectFilled(p, q, WithAlphaU32(IM_COL32(14, 17, 26, 255), 0.96f * op), pillH * 0.5f);
+            d->AddRect(p, q, WithAlphaU32(acc, (cfg.menu_open ? 0.80f : 0.38f) * op), pillH * 0.5f, 0, 1.5f);
 
             const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
-            const float lpx = 14.5f * S;
+            const float lpx = 15.5f * S;
             const ImVec2 tsz = CalcFontSz(lbl, lpx, true);
-            const float dotR = 4.5f * S;
+            const float dotR = 5.0f * S;
             const float tw = dotR * 2.0f + 10.0f * S + tsz.x;
             const float sx = p.x + (pillW - tw) * 0.5f;
             const float cy = p.y + pillH * 0.5f;
             d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 14);
-            DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, IM_COL32(246, 248, 252, 255), lbl, true);
+            DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, IM_COL32(248, 250, 255, 255), lbl, true);
         }
     }
     ImGui::End();
@@ -4965,20 +5481,21 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         }
         if (!tmsg.empty()) {
             ImDrawList* fg = ImGui::GetForegroundDrawList();
-            const float px = 14.0f * S;
+            const float px = 15.5f * S;
             const ImVec2 ts = CalcFontSz(tmsg.c_str(), px, true);
-            const float pw = ts.x + 26.0f * S, ph = ts.y + 12.0f * S;
+            const float pw = ts.x + 30.0f * S, ph = ts.y + 14.0f * S;
             const ImVec2 p0((sw - pw) * 0.5f, sh - ph - 26.0f * S);
-            fg->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), IM_COL32(14, 16, 24, 232), ph * 0.5f);
-            fg->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.85f), ph * 0.5f, 0, 1.3f);
-            DrawUiText(fg, ImVec2(p0.x + 13.0f * S, p0.y + 6.0f * S), px, IM_COL32(248, 250, 255, 255), tmsg.c_str(), true);
+            fg->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), IM_COL32(14, 16, 24, 238), ph * 0.5f);
+            fg->AddRect(p0, ImVec2(p0.x + pw, p0.y + ph), WithAlphaU32(ThemeAccentCol(cfg.theme_id), 0.90f), ph * 0.5f, 0, 1.5f);
+            DrawUiText(fg, ImVec2(p0.x + 15.0f * S, p0.y + 7.0f * S), px, IM_COL32(248, 250, 255, 255), tmsg.c_str(), true);
         }
     }
 
     if (!cfg.menu_open) return;
 
-    const float winW = std::clamp(760.0f * S, 500.0f, sw - 28.0f);
-    const float winH = std::clamp(490.0f * S, 340.0f, sh - 86.0f);
+    // Bigger, spacious, super-readable Control Center (~74% width x ~84% height on 2712x1220!)
+    const float winW = std::clamp(980.0f * S, 640.0f, sw - 40.0f);
+    const float winH = std::clamp(585.0f * S, 420.0f, sh - 96.0f);
     static ImVec2 s_pos(-1.0f, -1.0f);
     if (s_pos.x < 0.0f || s_pos.y < 0.0f) {
         s_pos = ImVec2((sw - winW) * 0.5f, std::max(72.0f * S, (sh - winH) * 0.5f));
@@ -4989,10 +5506,11 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
     const bool dark = IsDarkStudioTheme(cfg.theme_id);
     const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
     const ImU32 acc = ThemeAccentCol(cfg.theme_id);
-    const ImU32 winBg = WithAlphaU32(dark ? IM_COL32(13, 15, 23, 255) : IM_COL32(242, 245, 252, 255), 0.96f * op);
-    const ImU32 cardBg = WithAlphaU32(dark ? IM_COL32(22, 25, 38, 255) : IM_COL32(252, 253, 255, 255), op);
-    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(244, 247, 255, 255) : IM_COL32(22, 28, 40, 255), op);
-    const ImU32 muted = WithAlphaU32(dark ? IM_COL32(150, 160, 182, 255) : IM_COL32(110, 118, 138, 255), op);
+    const ImU32 winBg = WithAlphaU32(dark ? IM_COL32(12, 15, 24, 255) : IM_COL32(240, 244, 252, 255), 0.97f * op);
+    const ImU32 hdrBg = WithAlphaU32(dark ? IM_COL32(18, 22, 36, 255) : IM_COL32(232, 238, 250, 255), 0.98f * op);
+    const ImU32 cardBg = WithAlphaU32(dark ? IM_COL32(22, 26, 40, 255) : IM_COL32(252, 253, 255, 255), op);
+    const ImU32 ink = WithAlphaU32(dark ? IM_COL32(246, 248, 255, 255) : IM_COL32(20, 26, 38, 255), op);
+    const ImU32 muted = WithAlphaU32(dark ? IM_COL32(158, 168, 192, 255) : IM_COL32(106, 116, 138, 255), op);
 
     ImGui::SetNextWindowPos(s_pos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(winW, winH), ImGuiCond_Always);
@@ -5004,17 +5522,24 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground)) {
         ImDrawList* d = ImGui::GetWindowDrawList();
         const ImVec2 wEnd(s_pos.x + winW, s_pos.y + winH);
-        d->AddRectFilled(s_pos, wEnd, winBg, 22.0f * S);
-        d->AddRect(s_pos, wEnd, WithAlphaU32(acc, 0.62f * op), 22.0f * S, 0, 1.4f);
+        const float topH = 60.0f * S;
 
-        // Top tab bar + drag handle (non-overlapping with the 6 tabs!)
-        const float topH = 48.0f * S;
-        static const char* kTabs[6] = { "Home", "Visuals", "Retri", "Bots", "Radar", "Settings" };
-        const float tabW = 76.0f * S, tabH = 30.0f * S, tabGap = 5.0f * S;
-        const float tabsTotal = 6.0f * tabW + 5.0f * tabGap;
-        float tx = wEnd.x - tabsTotal - 14.0f * S;
+        // Window body + top header bar
+        d->AddRectFilled(s_pos, wEnd, winBg, 24.0f * S);
+        d->AddRectFilled(s_pos, ImVec2(wEnd.x, s_pos.y + topH), hdrBg, 24.0f * S, ImDrawFlags_RoundCornersTop);
+        d->AddRect(s_pos, wEnd, WithAlphaU32(acc, 0.68f * op), 24.0f * S, 0, 1.6f);
 
-        const float dragW = std::max(80.0f * S, (tx - s_pos.x) - 10.0f * S);
+        // 7 Clean Tabs (Home, Visuals, Aim, Retri, Bots, Radar, Settings)
+        static const char* kTabs[7] = { "Home", "Visuals", "Aim", "Retri", "Bots", "Radar", "Settings" };
+        const float tabGap = 6.0f * S;
+        const float availTabsW = std::min(winW * 0.68f, 640.0f * S);
+        const float tabW = (availTabsW - 6.0f * tabGap) / 7.0f;
+        const float tabH = 36.0f * S;
+        const float tabsTotal = 7.0f * tabW + 6.0f * tabGap;
+        float tx = wEnd.x - tabsTotal - 16.0f * S;
+
+        // Drag handle on brand area
+        const float dragW = std::max(100.0f * S, (tx - s_pos.x) - 10.0f * S);
         ImGui::SetCursorScreenPos(s_pos);
         ImGui::InvisibleButton("##mlbb_hdr_drag", ImVec2(dragW, topH));
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 4.0f)) {
@@ -5022,31 +5547,39 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.7";
-        DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
+        const char* brand = "STUDIO · MLBB 2.8";
+        DrawUiText(d, ImVec2(s_pos.x + 18.0f * S, s_pos.y + 11.0f * S), 16.5f * S, WithAlphaU32(acc, op), brand, true);
+        const ImU32 stCol = ws.in_battle ? IM_COL32(64, 232, 146, 255) : IM_COL32(252, 194, 52, 255);
+        d->AddCircleFilled(ImVec2(s_pos.x + 23.0f * S, s_pos.y + 42.0f * S), 4.2f * S, WithAlphaU32(stCol, op), 12);
+        DrawUiText(d, ImVec2(s_pos.x + 33.0f * S, s_pos.y + 34.0f * S), 12.2f * S, muted, ws.status_diag.c_str(), true);
+
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
-        for (int i = 0; i < 6; ++i) {
+        cfg.active_page = std::clamp(cfg.active_page, 0, 6);
+        for (int i = 0; i < 7; ++i) {
             char tid[24];
             std::snprintf(tid, sizeof(tid), "##mtab_%d", i);
             ImGui::SetCursorScreenPos(ImVec2(tx, ty));
             if (ImGui::InvisibleButton(tid, ImVec2(tabW, tabH))) cfg.active_page = i;
             const bool act = (cfg.active_page == i);
             d->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + tabW, ty + tabH),
-                             act ? WithAlphaU32(acc, 0.24f * op) : cardBg, tabH * 0.5f);
-            d->AddRect(ImVec2(tx, ty), ImVec2(tx + tabW, ty + tabH),
-                       WithAlphaU32(acc, (act ? 0.90f : 0.22f) * op), tabH * 0.5f, 0, 1.1f);
-            const ImVec2 tsz = CalcFontSz(kTabs[i], 12.2f * S, act);
+                             act ? WithAlphaU32(acc, 0.92f * op) : cardBg, tabH * 0.5f);
+            if (!act) {
+                d->AddRect(ImVec2(tx, ty), ImVec2(tx + tabW, ty + tabH),
+                           WithAlphaU32(acc, 0.24f * op), tabH * 0.5f, 0, 1.0f);
+            }
+            const float fpx = 13.5f * S;
+            const ImVec2 tsz = CalcFontSz(kTabs[i], fpx, true);
             DrawUiText(d, ImVec2(tx + (tabW - tsz.x) * 0.5f, ty + (tabH - tsz.y) * 0.5f),
-                       12.2f * S, act ? WithAlphaU32(acc, op) : ink, kTabs[i], act);
+                       fpx, act ? IM_COL32(255, 255, 255, 255) : ink, kTabs[i], true);
             tx += tabW + tabGap;
         }
         d->AddLine(ImVec2(s_pos.x + 14.0f * S, s_pos.y + topH), ImVec2(wEnd.x - 14.0f * S, s_pos.y + topH),
-                   WithAlphaU32(acc, 0.22f * op), 1.0f);
+                   WithAlphaU32(acc, 0.30f * op), 1.2f);
 
         // Two-column scrollable body
-        const float bodyY = s_pos.y + topH + 10.0f * S;
-        const float bodyH = winH - topH - 22.0f * S;
-        const float padX = 14.0f * S, gapX = 14.0f * S;
+        const float bodyY = s_pos.y + topH + 12.0f * S;
+        const float bodyH = winH - topH - 24.0f * S;
+        const float padX = 16.0f * S, gapX = 16.0f * S;
         const float colW = (winW - padX * 2.0f - gapX) * 0.5f;
 
         // LEFT PANE
@@ -5058,19 +5591,19 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawSectionHeader("LIVE KERNEL TELEMETRY", lw, S, cfg);
                 ImDrawList* ld = ImGui::GetWindowDrawList();
                 const ImVec2 p0 = ImGui::GetCursorScreenPos();
-                const float ch = 104.0f * S;
-                ld->AddRectFilled(p0, ImVec2(p0.x + lw, p0.y + ch), cardBg, 12.0f * S);
-                ld->AddRect(p0, ImVec2(p0.x + lw, p0.y + ch), WithAlphaU32(acc, 0.42f * op), 12.0f * S, 0, 1.0f);
+                const float ch = 122.0f * S;
+                ld->AddRectFilled(p0, ImVec2(p0.x + lw, p0.y + ch), cardBg, 14.0f * S);
+                ld->AddRect(p0, ImVec2(p0.x + lw, p0.y + ch), WithAlphaU32(acc, 0.45f * op), 14.0f * S, 0, 1.2f);
                 char l1[96], l2[96], l3[96], l4[96];
-                std::snprintf(l1, sizeof(l1), "PID: %d  |  Status: %s", ws.pid, ws.status_diag.c_str());
-                std::snprintf(l2, sizeof(l2), "BM: 0x%llx  |  Cam: %s", static_cast<unsigned long long>(ws.bm_inst), ws.cam_diag.c_str());
-                std::snprintf(l3, sizeof(l3), "Retri Dmg: %d (Cache:%d)  |  Uinput: %s", ws.computed_retri_dmg, ws.hunt_cache_dmg, ws.uinput_diag.c_str());
-                std::snprintf(l4, sizeof(l4), "En:%zu Jg:%d/%d Taps:%d | CamR:%u FbRej:%u", ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count, g_eng.cam_rescan_count, g_eng.fallback_reject_count);
-                DrawUiText(ld, ImVec2(p0.x + 10.0f * S, p0.y + 10.0f * S), 12.2f * S, WithAlphaU32(acc, op), l1, true);
-                DrawUiText(ld, ImVec2(p0.x + 10.0f * S, p0.y + 33.0f * S), 11.5f * S, ink, l2, false);
-                DrawUiText(ld, ImVec2(p0.x + 10.0f * S, p0.y + 56.0f * S), 11.5f * S, ink, l3, false);
-                DrawUiText(ld, ImVec2(p0.x + 10.0f * S, p0.y + 79.0f * S), 11.2f * S, muted, l4, false);
-                ImGui::Dummy(ImVec2(lw, ch + 8.0f * S));
+                std::snprintf(l1, sizeof(l1), "PID: %d   |   Status: %s", ws.pid, ws.status_diag.c_str());
+                std::snprintf(l2, sizeof(l2), "Cam: %s   |   Input: %s", ws.cam_diag.c_str(), ws.uinput_diag.c_str());
+                std::snprintf(l3, sizeof(l3), "Auto Retri: %d Dmg   |   Aim: %s", ws.computed_retri_dmg, ws.aim_has_target ? ws.aim_target_name.c_str() : "STANDBY");
+                std::snprintf(l4, sizeof(l4), "Enemies:%zu  Jungle:%d/%d  Retri:%d  AimCasts:%d", ws.enemies.size(), ws.wild_mobs_visible, ws.total_mobs_list, ws.retri_tap_count, ws.aim_cast_count);
+                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S), 14.0f * S, WithAlphaU32(acc, op), l1, true);
+                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 39.0f * S), 13.0f * S, ink, l2, false);
+                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 66.0f * S), 13.0f * S, ink, l3, false);
+                DrawUiText(ld, ImVec2(p0.x + 13.0f * S, p0.y + 93.0f * S), 12.5f * S, muted, l4, false);
+                ImGui::Dummy(ImVec2(lw, ch + 10.0f * S));
 
                 DrawSectionHeader("QUICK PRESETS", lw, S, cfg);
                 if (DrawActionButtonRow("##pre_jg", "Jungler Safe Preset", "Maphack + Auto Retri + Jungle ESP", IM_COL32(64, 214, 146, 255), lw, S, cfg, g_eng.scroll_l)) {
@@ -5078,30 +5611,39 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     cfg.retri_enabled = true; cfg.retri_uinput_tap = true; cfg.retri_show_banner = true;
                     SetToast("Jungler preset ON");
                 }
-                if (DrawActionButtonRow("##pre_vis", "Visual-Only Safe", "Maphack + RETRI! flash (no tap)", IM_COL32(72, 188, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
-                    cfg.radar_enabled = true; cfg.esp_enabled = true; cfg.esp_jungle_callout = true;
-                    cfg.retri_enabled = true; cfg.retri_uinput_tap = false; cfg.retri_show_banner = true;
-                    SetToast("Visual-Only preset ON");
+                if (DrawActionButtonRow("##pre_aim", "Skillshot Sniper Preset", "Auto Aim (180° FOV + Line + FIRE Btn) + ESP", IM_COL32(56, 238, 255, 255), lw, S, cfg, g_eng.scroll_l)) {
+                    cfg.esp_enabled = true; cfg.aim_enabled = true; cfg.aim_show_line = true;
+                    cfg.aim_show_fov = true; cfg.aim_show_reticle = true; cfg.aim_fire_btn = true;
+                    SetToast("Sniper preset ON");
                 }
                 if (DrawActionButtonRow("##pre_off", "Turn All Off", "Zero background kernel reads", IM_COL32(238, 62, 88, 255), lw, S, cfg, g_eng.scroll_l)) {
-                    cfg.esp_enabled = false; cfg.radar_enabled = false; cfg.retri_enabled = false;
-                    cfg.retri_calib_drag = false;
+                    cfg.esp_enabled = false; cfg.aim_enabled = false; cfg.radar_enabled = false;
+                    cfg.retri_enabled = false; cfg.retri_calib_drag = false; cfg.aim_calib_drag = false;
                     cfg.bot_one_hit = false; cfg.bot_god_mode = false; cfg.bot_keep_gold = false;
                     SetToast("All features OFF");
                 }
             } else if (cfg.active_page == 1) {
                 DrawSectionHeader("3D WORLD ESP (READ-ONLY)", lw, S, cfg);
                 DrawToggleRow("##v_esp", "Master 3D ESP", "Requires Unity Camera lock", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_ec",  "Enemy Callouts", "Diamond + HP bar", &cfg.esp_enemy_callout, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_ehp", "Numeric HP", "Exact HP/Max", &cfg.esp_enemy_hp, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_ed",  "Distance Tag", "Meters to enemy", &cfg.esp_enemy_dist, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_off", "Off-Screen Arrows", "Screen edge chevrons", &cfg.esp_offscreen, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_360", "360 Hero Ring", "Nearby indicator ring", &cfg.esp_360_ring, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_cd",  "Enemy Cooldowns", "Live S1/S2/ULT/Spell CD", &cfg.esp_cooldowns, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##v_aim", "Aim Predict Lead", "3D skillshot intercept", &cfg.esp_aim_predict, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_ec",  "Enemy Callouts", "Diamond emblem + HP bar", &cfg.esp_enemy_callout, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_ehp", "Numeric HP", "Exact current / max HP", &cfg.esp_enemy_hp, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_ed",  "Distance Tag", "Live meters to enemy", &cfg.esp_enemy_dist, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_off", "Off-Screen Arrows", "Directional screen edge chevrons", &cfg.esp_offscreen, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_360", "360 Hero Ring", "Nearby enemy compass ring", &cfg.esp_360_ring, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##v_cd",  "Enemy Cooldowns", "Live S1 / S2 / ULT / Spell CD", &cfg.esp_cooldowns, lw, S, cfg, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
+                DrawSectionHeader("EXTERNAL AUTO AIM (SOLE TAB)", lw, S, cfg);
+                DrawToggleRow("##a_en",   "Enable Auto Aim", "Locks moving & stationary enemies", &cfg.aim_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_line", "Show Aim Lock Line", "Glowing ray from hero to target", &cfg.aim_show_line, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_fov",  "Show 3D FOV Cone", "Draws 90°..360° ground arc", &cfg.aim_show_fov, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_ret",  "Show Target Reticle", "Predicted intercept crosshair", &cfg.aim_show_reticle, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_fbtn", "Floating AIM Button", "Tap on screen to drag-cast skill", &cfg.aim_fire_btn, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_auto", "Auto-Cast in FOV", "Auto drag-cast when skill ready", &cfg.aim_auto_cast, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_cal",  "Drag SKILL & FIRE", "Align cyan SKILL & amber FIRE rings", &cfg.aim_calib_drag, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##a_hero", "Auto Hero Ballistics", "Novaria/Franco/Selena/Xavier/etc.", &cfg.aim_auto_hero, lw, S, cfg, g_eng.scroll_l);
+            } else if (cfg.active_page == 3) {
                 DrawSectionHeader("EXTERNAL AUTO RETRIBUTION", lw, S, cfg);
-                DrawToggleRow("##r_en",  "Enable Auto Retri", "Exact execute + Lord hitbox fix", &cfg.retri_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##r_en",  "Enable Auto Retri", "100% auto damage + Lord hitbox fix", &cfg.retri_enabled, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_ui",  "External uinput Tap", "OFF = Visual-Only RETRI!", &cfg.retri_uinput_tap, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_snp", "1000Hz Counter-Snipe", "1ms HP lock on enemy skill cast", &cfg.retri_sniper_mode, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_chd", "Contest Threat HUD", "Enemy RT/S2/U + steal HP warning", &cfg.retri_contest_hud, lw, S, cfg, g_eng.scroll_l);
@@ -5112,14 +5654,14 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawToggleRow("##r_hum", "Humanized Jitter", "OFF = atomic 16ms frame-safe tap", &cfg.retri_humanize, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_ban", "Top RETRI! Banner", "Big green execute alert", &cfg.retri_show_banner, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##r_cal", "Drag RETRI Ring", "Align green ring on Retri", &cfg.retri_calib_drag, lw, S, cfg, g_eng.scroll_l);
-            } else if (cfg.active_page == 3) {
+            } else if (cfg.active_page == 4) {
                 DrawSectionHeader("BOT-MATCH ONLY (PVP SAFE LOCKED)", lw, S, cfg);
                 ImDrawList* ld = ImGui::GetWindowDrawList();
                 const ImVec2 bp0 = ImGui::GetCursorScreenPos();
-                const float bch = 84.0f * S;
+                const float bch = 98.0f * S;
                 const ImU32 bcol = ws.bot_is_bot_match ? IM_COL32(64, 214, 146, 255) : IM_COL32(238, 68, 92, 255);
-                ld->AddRectFilled(bp0, ImVec2(bp0.x + lw, bp0.y + bch), cardBg, 12.0f * S);
-                ld->AddRect(bp0, ImVec2(bp0.x + lw, bp0.y + bch), WithAlphaU32(bcol, 0.72f * op), 12.0f * S, 0, 1.2f);
+                ld->AddRectFilled(bp0, ImVec2(bp0.x + lw, bp0.y + bch), cardBg, 14.0f * S);
+                ld->AddRect(bp0, ImVec2(bp0.x + lw, bp0.y + bch), WithAlphaU32(bcol, 0.72f * op), 14.0f * S, 0, 1.3f);
                 const char* bstatus = ws.bot_is_bot_match
                     ? (ws.bot_is_warm_rank ? "WARM-RANK BOTS - UNLOCKED" : "SOLO BOT / PRACTICE - UNLOCKED")
                     : (ws.bot_is_warm_rank ? "WARM-RANK MATCH - SAFE LOCKED" : "PVP / IDLE - SAFE LOCKED");
@@ -5128,26 +5670,26 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                               ws.bot_real_players, ws.bot_count, ws.bot_other_humans, ws.bot_current_gold);
                 std::snprintf(bl3, sizeof(bl3), "Attr: %s  |  Boost: +%d",
                               ws.bot_attr_diag.c_str(), ws.bot_applied_atk);
-                DrawUiText(ld, ImVec2(bp0.x + 10.0f * S, bp0.y + 9.0f * S),  12.0f * S, WithAlphaU32(bcol, op), bstatus, true);
-                DrawUiText(ld, ImVec2(bp0.x + 10.0f * S, bp0.y + 33.0f * S), 11.2f * S, ink, bl2, false);
-                DrawUiText(ld, ImVec2(bp0.x + 10.0f * S, bp0.y + 56.0f * S), 11.0f * S, muted, bl3, false);
-                ImGui::Dummy(ImVec2(lw, bch + 8.0f * S));
+                DrawUiText(ld, ImVec2(bp0.x + 13.0f * S, bp0.y + 11.0f * S), 13.8f * S, WithAlphaU32(bcol, op), bstatus, true);
+                DrawUiText(ld, ImVec2(bp0.x + 13.0f * S, bp0.y + 40.0f * S), 12.8f * S, ink, bl2, false);
+                DrawUiText(ld, ImVec2(bp0.x + 13.0f * S, bp0.y + 66.0f * S), 12.4f * S, muted, bl3, false);
+                ImGui::Dummy(ImVec2(lw, bch + 9.0f * S));
 
                 DrawToggleRow("##b_1h",   "1-Hit Attack Boost", "Auto-probed LogicAttrComp (+Phy/Mag)", &cfg.bot_one_hit, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##b_god",  "God Mode (Invincible)", "LogicFighter::kCantBeHurt (+0x760)", &cfg.bot_god_mode, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##b_gld",  "Auto Keep 9999 Gold", "PlayerData::kGold (+0x60)", &cfg.bot_keep_gold, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##b_warm", "Allow Warm-Rank Bots", "OFF by default (Ranked safety)", &cfg.bot_allow_warm_rank, lw, S, cfg, g_eng.scroll_l);
-            } else if (cfg.active_page == 4) {
+            } else if (cfg.active_page == 5) {
                 DrawSectionHeader("45-DEG FOUNTAIN MINIMAP MAPHACK", lw, S, cfg);
-                DrawToggleRow("##m_en",  "Enable Minimap Radar", "Works without 3D cam", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##m_en",  "Enable Minimap Radar", "Works without 3D camera", &cfg.radar_enabled, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##m_box", "Keep Align Frame", "Green calibration border", &cfg.radar_align_box, lw, S, cfg, g_eng.scroll_l);
-                DrawToggleRow("##m_slf", "Self Cyan Dot", "Verify alignment on hero", &cfg.radar_self_dot, lw, S, cfg, g_eng.scroll_l);
+                DrawToggleRow("##m_slf", "Self Cyan Dot", "Verify alignment on your hero", &cfg.radar_self_dot, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##m_nam", "Show Hero Short Tag", "OFF = clean circle only", &cfg.radar_show_names, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##m_min", "Minion & Boss Dots", "Enemy waves + Lord/Turtle", &cfg.radar_show_minions, lw, S, cfg, g_eng.scroll_l);
                 DrawToggleRow("##m_flp", "Flip Side Axis", "Mirror Top-L <-> Bot-R", &cfg.radar_flip_axis, lw, S, cfg, g_eng.scroll_l);
             } else {
                 DrawSectionHeader("STEALTH & HOST CONTROLS", lw, S, cfg);
-                if (DrawToggleRow("##s_sp", "Protected Layer", "Hide from screencap", &cfg.streamproof, lw, S, cfg, g_eng.scroll_l)) {
+                if (DrawToggleRow("##s_sp", "Protected Layer", "Hide overlay from screencap", &cfg.streamproof, lw, S, cfg, g_eng.scroll_l)) {
                     g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
                 }
                 DrawToggleRow("##s_td", "Show Touch Dot", "Debug touch calibration", &cfg.show_touch_dot, lw, S, cfg, g_eng.scroll_l);
@@ -5168,34 +5710,58 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawSectionHeader("SETUP GUIDE (PRACTICE MODE FIRST)", rw, S, cfg);
                 ImDrawList* rd = ImGui::GetWindowDrawList();
                 const ImVec2 p0 = ImGui::GetCursorScreenPos();
-                const float gh = 148.0f * S;
-                rd->AddRectFilled(p0, ImVec2(p0.x + rw, p0.y + gh), cardBg, 12.0f * S);
-                rd->AddRect(p0, ImVec2(p0.x + rw, p0.y + gh), WithAlphaU32(acc, 0.30f * op), 12.0f * S, 0, 1.0f);
-                DrawUiText(rd, ImVec2(p0.x + 10.0f * S, p0.y + 10.0f * S), 11.8f * S, ink, "1. Enter MLBB Practice with Retribution", false);
-                DrawUiText(rd, ImVec2(p0.x + 10.0f * S, p0.y + 34.0f * S), 11.8f * S, ink, "2. Auto Retri -> Drag Retri Crosshair onto button", false);
-                DrawUiText(rd, ImVec2(p0.x + 10.0f * S, p0.y + 58.0f * S), 11.8f * S, ink, "3. Tap 'Test Retri Tap' to verify button hit", false);
-                DrawUiText(rd, ImVec2(p0.x + 10.0f * S, p0.y + 82.0f * S), 11.8f * S, ink, "4. Radar tab -> align green box on minimap", false);
-                DrawUiText(rd, ImVec2(p0.x + 10.0f * S, p0.y + 106.0f * S), 11.8f * S, WithAlphaU32(acc, op), "5. Settings -> Save Config (keeps alignment)", true);
-                ImGui::Dummy(ImVec2(rw, gh + 8.0f * S));
+                const float gh = 176.0f * S;
+                rd->AddRectFilled(p0, ImVec2(p0.x + rw, p0.y + gh), cardBg, 14.0f * S);
+                rd->AddRect(p0, ImVec2(p0.x + rw, p0.y + gh), WithAlphaU32(acc, 0.34f * op), 14.0f * S, 0, 1.1f);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 12.0f * S),  13.2f * S, ink, "1. Aim Tab -> Enable Auto Aim + set 90°..360° FOV", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 42.0f * S),  13.2f * S, ink, "2. Aim Tab -> Drag SKILL ring onto S1/S2/ULT button", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 72.0f * S),  13.2f * S, ink, "3. Tap floating AIM button in match to drag-cast!", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 102.0f * S), 13.2f * S, ink, "4. Retri Tab -> align green ring on Retribution", false);
+                DrawUiText(rd, ImVec2(p0.x + 13.0f * S, p0.y + 132.0f * S), 13.5f * S, WithAlphaU32(acc, op), "5. Settings -> Save Config (keeps all positions)", true);
+                ImGui::Dummy(ImVec2(rw, gh + 10.0f * S));
 
                 if (DrawActionButtonRow("##h_rescan", "Rescan MLBB Libs", "Re-resolve BattleManager & Camera", IM_COL32(158, 122, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
                     g_eng.rescan_req.store(true, std::memory_order_release);
                 }
             } else if (cfg.active_page == 1) {
                 DrawSectionHeader("SNAPLINES & JUNGLE ESP", rw, S, cfg);
-                DrawToggleRow("##v_sn",  "Snaplines", "Thin line to enemy", &cfg.esp_snaplines, rw, S, cfg, g_eng.scroll_r);
+                DrawToggleRow("##v_sn",  "Snaplines", "Thin tactical line to enemy", &cfg.esp_snaplines, rw, S, cfg, g_eng.scroll_r);
                 DrawToggleRow("##v_sns", "Line From Self Hero", "OFF = from top center", &cfg.esp_snap_from_self, rw, S, cfg, g_eng.scroll_r);
                 DrawToggleRow("##v_jg",  "Jungle Callouts", "Real creeps/buffs + RETRI!", &cfg.esp_jungle_callout, rw, S, cfg, g_eng.scroll_r);
-                DrawToggleRow("##v_bo",  "Boss & Buffs Only", "Lord/Turtle/Orange/Purple", &cfg.esp_boss_only, rw, S, cfg, g_eng.scroll_r);
-                DrawSectionHeader("SKILL PREDICTION BALLISTICS", rw, S, cfg);
-                DrawToggleRow("##v_ah",  "Auto Hero Ballistics", "Franco/Selena/Novaria/Xavier/etc.", &cfg.aim_auto_hero, rw, S, cfg, g_eng.scroll_r);
-                DrawSliderFloatRow("##v_ps", "Manual Proj Speed", &cfg.aim_proj_speed, 6.0f, 35.0f, "%.1f m/s", rw, S, cfg, g_eng.scroll_r);
-                DrawSliderIntRow("##v_wu",   "Manual Windup (ms)", &cfg.aim_windup_ms, 0, 850, "%d ms", rw, S, cfg, g_eng.scroll_r);
-                char ap_txt[80];
-                std::snprintf(ap_txt, sizeof(ap_txt), "Active Predict: %s", ws.aim_profile_txt.c_str());
-                DrawUiText(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), 11.2f * S, muted, ap_txt, false);
-                ImGui::Dummy(ImVec2(rw, 20.0f * S));
+                DrawToggleRow("##v_bo",  "Boss & Buffs Only", "Lord / Turtle / Orange / Purple", &cfg.esp_boss_only, rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
+                DrawSectionHeader("FOV (90°..360°), LINE & SKILL TUNING", rw, S, cfg);
+                DrawSliderFloatRow("##a_fovs", "FOV Angle (90° - 360°)", &cfg.aim_fov_deg, 90.0f, 360.0f, "%.0f deg", rw, S, cfg, g_eng.scroll_r);
+                int fov_preset = (cfg.aim_fov_deg <= 105.0f) ? 0
+                               : (cfg.aim_fov_deg <= 200.0f) ? 1
+                               : (cfg.aim_fov_deg <= 300.0f) ? 2 : 3;
+                static const char* kFovChips[4] = { "90°", "180°", "270°", "360°" };
+                if (DrawChipSelectorRow("##a_fovp", "Quick FOV Presets", &fov_preset, kFovChips, 4, rw, S, cfg, g_eng.scroll_r)) {
+                    const float kAngles[4] = { 90.0f, 180.0f, 270.0f, 360.0f };
+                    cfg.aim_fov_deg = kAngles[fov_preset];
+                }
+                DrawSliderFloatRow("##a_rngs", "Aim Line & Lock Range", &cfg.aim_max_range, 6.0f, 30.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
+                DrawSliderFloatRow("##a_lw",   "Aim Line Thickness", &cfg.aim_line_width, 1.5f, 6.0f, "%.1f px", rw, S, cfg, g_eng.scroll_r);
+                static const char* kSkillChips[3] = { "Skill 1", "Skill 2", "Ultimate" };
+                DrawChipSelectorRow("##a_slot", "Target Skill Button", &cfg.aim_skill_slot, kSkillChips, 3, rw, S, cfg, g_eng.scroll_r);
+                static const char* kPrioChips[3] = { "FOV Center", "Nearest", "Lowest HP" };
+                DrawChipSelectorRow("##a_prio", "Target Priority", &cfg.aim_priority, kPrioChips, 3, rw, S, cfg, g_eng.scroll_r);
+                DrawSliderIntRow("##a_dpx",   "Drag Radius (px)", &cfg.aim_drag_px, 60, 200, "%d px", rw, S, cfg, g_eng.scroll_r);
+                if (!cfg.aim_auto_hero) {
+                    DrawSliderFloatRow("##a_ps", "Manual Proj Speed", &cfg.aim_proj_speed, 6.0f, 35.0f, "%.1f m/s", rw, S, cfg, g_eng.scroll_r);
+                    DrawSliderIntRow("##a_wu",   "Manual Windup (ms)", &cfg.aim_windup_ms, 0, 850, "%d ms", rw, S, cfg, g_eng.scroll_r);
+                }
+                if (DrawActionButtonRow("##a_test", "Test Aim Drag Now", "Drags calibrated skill toward locked target", IM_COL32(56, 238, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
+                    g_eng.aim_test_req.store(true, std::memory_order_release);
+                }
+                char at[128];
+                std::snprintf(at, sizeof(at), "Profile: %s | Lock: %s (%.1fm) | Casts: %d",
+                              ws.aim_profile_txt.c_str(),
+                              ws.aim_has_target ? ws.aim_target_name.c_str() : "NONE",
+                              ws.aim_target_dist, ws.aim_cast_count);
+                DrawUiText(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), 12.6f * S, muted, at, false);
+                ImGui::Dummy(ImVec2(rw, 24.0f * S));
+            } else if (cfg.active_page == 3) {
                 DrawSectionHeader("COUNTER-SNIPE & RETRI TUNING", rw, S, cfg);
                 DrawSliderFloatRow("##r_rng", "Base Range (+1.6m Lord)", &cfg.retri_max_range, 4.0f, 10.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
                 DrawSliderFloatRow("##r_rad", "Enemy Contest Radius", &cfg.retri_enemy_radius, 6.0f, 24.0f, "%.1f m", rw, S, cfg, g_eng.scroll_r);
@@ -5213,11 +5779,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 std::snprintf(rt, sizeof(rt), "Auto Dmg=%d | %s | DPS=%d/s | Near=%dHP @ %.1fm",
                               ws.computed_retri_dmg, ws.retri_sniper_lock ? "1000Hz LOCK" : "STANDBY",
                               ws.retri_live_dps, ws.nearest_mob_hp, ws.nearest_mob_dist);
-                ImDrawList* rd = ImGui::GetWindowDrawList();
-                const ImVec2 tp = ImGui::GetCursorScreenPos();
-                DrawUiText(rd, tp, 11.2f * S, muted, rt, false);
-                ImGui::Dummy(ImVec2(rw, 22.0f * S));
-            } else if (cfg.active_page == 3) {
+                DrawUiText(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), 12.6f * S, muted, rt, false);
+                ImGui::Dummy(ImVec2(rw, 24.0f * S));
+            } else if (cfg.active_page == 4) {
                 DrawSectionHeader("BOT TOOLS TUNING & ACTIONS", rw, S, cfg);
                 DrawSliderIntRow("##b_atk", "1-Hit Atk Boost (+)", &cfg.bot_atk_boost, 2000, 25000, "%d", rw, S, cfg, g_eng.scroll_r);
                 if (DrawActionButtonRow("##b_addg", "Add +9999 Gold Now", "Writes PlayerData::kGold in bot lobby", IM_COL32(242, 184, 56, 255), rw, S, cfg, g_eng.scroll_r)) {
@@ -5231,7 +5795,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 if (DrawActionButtonRow("##b_diag", "Dump Practice Diag", "Dumps LogicAttrComp to .dc_m_diag.txt", IM_COL32(92, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
                     g_eng.dump_debug_req.store(true, std::memory_order_release);
                 }
-            } else if (cfg.active_page == 4) {
+            } else if (cfg.active_page == 5) {
                 DrawSectionHeader("MINIMAP ALIGNMENT SLIDERS", rw, S, cfg);
                 DrawSliderIntRow("##m_x",   "Map Position X", &cfg.radar_pos_x, -40, 450, "%d px", rw, S, cfg, g_eng.scroll_r);
                 DrawSliderIntRow("##m_y",   "Map Position Y", &cfg.radar_pos_y, -40, 320, "%d px", rw, S, cfg, g_eng.scroll_r);
@@ -5241,10 +5805,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             } else {
                 DrawSectionHeader("THEME & ACTIONS", rw, S, cfg);
                 DrawSliderIntRow("##s_th", ThemeName(cfg.theme_id), &cfg.theme_id, 0, THEME_COUNT - 1, "%d", rw, S, cfg, g_eng.scroll_r);
-                if (DrawActionButtonRow("##s_save", "Save Config", "Persists toggles, radar & Retri pos", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
+                if (DrawActionButtonRow("##s_save", "Save Config", "Persists Aim, Retri, Radar & Theme", IM_COL32(64, 214, 146, 255), rw, S, cfg, g_eng.scroll_r)) {
                     SaveConfigToFile(cfg);
                 }
-                // Seal Hook button removed until MLBB tuning is complete
                 if (DrawActionButtonRow("##s_dbg", "Dump Practice Diag", "Writes /data/local/tmp/.dc_m_diag.txt", IM_COL32(92, 168, 255, 255), rw, S, cfg, g_eng.scroll_r)) {
                     g_eng.dump_debug_req.store(true, std::memory_order_release);
                 }
@@ -5260,9 +5823,10 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
     OverlayConfig cfg;
     { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
-    const float S = std::clamp(std::min(sw, sh) / 700.0f, 0.72f, 1.42f);
+    const float S = std::clamp(std::min(sw, sh) / 620.0f, 0.85f, 1.72f);
     RenderMlbbEspAndRadar(ws, cfg, sw, sh, S);
-    DrawRetriCalibCrosshair(cfg, sw, sh, S);
+    RenderMlbbAimOverlay(ws, cfg, sw, sh, S);
+    DrawRetriAndAimControls(ws, cfg, sw, sh, S);
     RenderControlCenter(ws, cfg, sw, sh, S);
     DrawDynamicIsland(cfg, sw, sh, S);
     if (cfg.show_touch_dot) {
@@ -5324,8 +5888,8 @@ static void RenderThreadMain() {
     io.MouseDragThreshold = 4.0f;
 
     ImFontConfig fc; fc.FontDataOwnedByAtlas = false; fc.OversampleH = 2; fc.OversampleV = 1;
-    g_eng.body_font  = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(StudioUI::RegularFontData), StudioUI::RegularFontDataSize, 24.0f, &fc);
-    g_eng.title_font = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(StudioUI::HeadingFontData), StudioUI::HeadingFontDataSize, 26.0f, &fc);
+    g_eng.body_font  = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(StudioUI::RegularFontData), StudioUI::RegularFontDataSize, 32.0f, &fc);
+    g_eng.title_font = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(StudioUI::HeadingFontData), StudioUI::HeadingFontDataSize, 36.0f, &fc);
     if (!g_eng.body_font) g_eng.body_font = io.Fonts->AddFontDefault();
     if (!g_eng.title_font) g_eng.title_font = g_eng.body_font;
     io.FontDefault = g_eng.body_font;
@@ -5376,8 +5940,8 @@ static void RenderThreadMain() {
         }
 
         OverlayConfig cfg; { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
-        const bool any_visual = cfg.menu_open || cfg.esp_enabled || cfg.radar_enabled ||
-                                cfg.retri_enabled || cfg.retri_calib_drag || cfg.show_touch_dot;
+        const bool any_visual = cfg.menu_open || cfg.esp_enabled || cfg.aim_enabled || cfg.radar_enabled ||
+                                cfg.retri_enabled || cfg.retri_calib_drag || cfg.aim_calib_drag || cfg.show_touch_dot;
         const bool had_touch = g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel);
         const bool want_shot = g_eng.shot_requested.load(std::memory_order_relaxed);
         if (!any_visual && !had_touch && !want_shot) {
@@ -5395,7 +5959,7 @@ static void RenderThreadMain() {
         }
 
         WorldSnapshot ws; { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
-        if (cfg.esp_enabled && ws.in_battle && ws.cam.valid && IsValidPtr(ws.cam.native_cam)) {
+        if ((cfg.esp_enabled || cfg.aim_enabled) && ws.in_battle && ws.cam.valid && IsValidPtr(ws.cam.native_cam)) {
             const int32_t lpid = g_eng.live_pid.load(std::memory_order_relaxed);
             const uint64_t lcam = g_eng.live_native_cam.load(std::memory_order_acquire);
             const uint64_t loff = g_eng.live_mat_off.load(std::memory_order_relaxed);
@@ -5480,7 +6044,14 @@ static void RenderThreadMain() {
                             const size_t bi = static_cast<size_t>(en_bi0) + i;
                             if (bi < batch.size() && batch[bi].status == 0 &&
                                 std::isfinite(live_en[i].x) && std::isfinite(live_en[i].z)) {
+                                const float dx = live_en[i].x - ws.enemies[i].world_pos.x;
+                                const float dz = live_en[i].z - ws.enemies[i].world_pos.z;
                                 ws.enemies[i].world_pos = live_en[i];
+                                if (ws.aim_has_target && ws.enemies[i].hero_ptr == ws.aim_target_ptr) {
+                                    ws.aim_target_pos = live_en[i];
+                                    ws.aim_pred_pos.x += dx;
+                                    ws.aim_pred_pos.z += dz;
+                                }
                                 pos_ok++;
                             }
                         }
