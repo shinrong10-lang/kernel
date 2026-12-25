@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.2 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 2.3 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -183,6 +183,7 @@ struct CameraState {
 };
 
 struct EnemySnap {
+    uint64_t    hero_ptr     = 0;
     std::string name;
     char        short_tag[4] = "EN";
     int32_t     hp           = 0;
@@ -202,6 +203,7 @@ struct EnemySnap {
 };
 
 struct JungleSnap {
+    uint64_t    mob_ptr      = 0;
     std::string name;
     int32_t     hp           = 0;
     int32_t     hp_max       = 1;
@@ -228,6 +230,7 @@ struct WorldSnapshot {
     uint64_t lbm_inst         = 0;
     uint64_t sbc_inst         = 0;
     bool     in_battle        = false;
+    uint64_t self_show_ptr    = 0;
     bool     has_self         = false;
     int32_t  local_camp       = 0;
     int32_t  self_level       = 1;
@@ -314,6 +317,9 @@ struct EngineState {
     uint32_t fallback_reject_count = 0;
     std::atomic<uint64_t> live_mat_off{0};
     std::atomic<bool>     live_mat_row_major{false};
+    std::atomic<uint32_t> rt_cam_ok{0};
+    std::atomic<uint32_t> rt_cam_fail{0};
+    std::atomic<uint32_t> rt_batch_pos_ok{0};
 
     PanelCalib panel;
     std::string dev_path;
@@ -1388,6 +1394,45 @@ static bool IsLiveNativeCamMat(const Mat4& m, bool row_major) {
     return (std::fabs(w_a) + std::fabs(w_b) > 0.05f) && (std::sqrt(w_a*w_a + w_b*w_b + w_c*w_c) > 0.10f);
 }
 
+static inline Mat4 Mat4MulColMajor(const Mat4& p, const Mat4& v) {
+    Mat4 r{};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            r.m[col * 4 + row] =
+                p.m[0 * 4 + row] * v.m[col * 4 + 0] +
+                p.m[1 * 4 + row] * v.m[col * 4 + 1] +
+                p.m[2 * 4 + row] * v.m[col * 4 + 2] +
+                p.m[3 * 4 + row] * v.m[col * 4 + 3];
+        }
+    }
+    return r;
+}
+
+// Reads +0x5C View, +0x9C Proj, +0xDC CachedVP in ONE 192B read and computes fresh P*V!
+static bool ReadFreshUnityVp(const byte_mem::Client& cli, uint64_t native_cam,
+                             uint64_t mat_off, bool row_major, Mat4& out_vp) {
+    if (!IsValidPtr(native_cam) || mat_off == 0) return false;
+    if (mat_off == 0xDCULL && !row_major) {
+        Mat4 mats[3]{};
+        if (cli.ReadRaw(native_cam + 0x5CULL, mats, sizeof(mats))) {
+            const bool v_ok = std::fabs(mats[0].m[3]) < 0.01f && std::fabs(mats[0].m[7]) < 0.01f &&
+                              std::fabs(mats[0].m[11]) < 0.01f && std::fabs(mats[0].m[15] - 1.0f) < 0.05f;
+            const bool p_ok = std::fabs(mats[1].m[11] + 1.0f) < 0.05f && std::fabs(mats[1].m[15]) < 0.05f &&
+                              std::isfinite(mats[1].m[0]) && std::isfinite(mats[1].m[5]) &&
+                              std::fabs(mats[1].m[0]) > 0.2f && std::fabs(mats[1].m[5]) > 0.2f;
+            if (v_ok && p_ok) {
+                const Mat4 pv = Mat4MulColMajor(mats[1], mats[0]);
+                if (IsLiveNativeCamMat(pv, false)) { out_vp = pv; return true; }
+            }
+            if (IsLiveNativeCamMat(mats[2], false)) { out_vp = mats[2]; return true; }
+            return false;
+        }
+    }
+    Mat4 m{};
+    if (cli.Read(native_cam + mat_off, m) && IsLiveNativeCamMat(m, row_major)) { out_vp = m; return true; }
+    return false;
+}
+
 static std::string ReadUnityGoName(const byte_mem::Client& cli, uint64_t cam_ptr) {
     uint64_t go = 0;
     if (!cli.Read<uint64_t>(cam_ptr + 0x30ULL, go) || !IsValidPtr(go)) return {};
@@ -1854,9 +1899,14 @@ struct BotToolsRuntime {
     uint32_t attr_sub_off    = 0;
     int32_t  attr_scale      = 1;
     BotAttrSlot phy_att{};
+    BotAttrSlot phy_att_c1{};
+    BotAttrSlot phy_att_c2{};
     BotAttrSlot mag_att{};
+    BotAttrSlot mag_att_c1{};
+    BotAttrSlot mag_att_c2{};
     BotAttrSlot phy_pen{};
     BotAttrSlot mag_pen{};
+    int32_t     pen_scale = 1;
     bool     god_applied     = false;
     int      applied_atk     = 0;
     std::string diag         = "IDLE";
@@ -1868,10 +1918,9 @@ struct BotToolsRuntime {
         attr_container = 0;
         attr_sub_off = 0;
         attr_scale = 1;
-        phy_att = BotAttrSlot{};
-        mag_att = BotAttrSlot{};
-        phy_pen = BotAttrSlot{};
-        mag_pen = BotAttrSlot{};
+        phy_att = BotAttrSlot{}; phy_att_c1 = BotAttrSlot{}; phy_att_c2 = BotAttrSlot{};
+        mag_att = BotAttrSlot{}; mag_att_c1 = BotAttrSlot{}; mag_att_c2 = BotAttrSlot{};
+        phy_pen = BotAttrSlot{}; mag_pen = BotAttrSlot{}; pen_scale = 1;
         applied_atk = 0;
         diag = "IDLE";
     }
@@ -1971,7 +2020,7 @@ static uint32_t DetectIntDictStride(const byte_mem::Client& cli, uint64_t dic_ob
     }
     if (got < 32U) return 0U;
 
-    const uint32_t strides[] = { 16U, 24U, 32U, 40U, 48U, 20U, 28U, 56U, 64U };
+    const uint32_t strides[] = { 44U, 16U, 24U, 32U, 36U, 40U, 48U, 20U, 28U, 52U, 56U, 60U, 64U };
     uint32_t best_stride = 0U;
     int best_hits = 0;
     for (uint32_t st : strides) {
@@ -2349,15 +2398,75 @@ static bool ProbeLogicAttrComp(const byte_mem::Client& cli, uint64_t attr_comp,
         return false;
     };
 
+    auto try_attrdata44_dict = [&](uint64_t field_off) -> bool {
+        uint64_t cand = 0;
+        if (!cli.Read<uint64_t>(attr_comp + field_off, cand) || !IsValidPtr(cand)) return false;
+        uint64_t edata = 0; int32_t dcnt = 0;
+        std::vector<ProbedDictEntry> ents;
+        if (DetectIntDictStride(cli, cand, edata, dcnt, ents) != 44U || ents.empty()) return false;
+
+        const ProbedDictEntry *e102 = nullptr, *e103 = nullptr, *e105 = nullptr, *e12 = nullptr, *e13 = nullptr;
+        int kind_matches = 0;
+        for (const auto& e : ents) {
+            int32_t vk = -999; std::memcpy(&vk, e.raw + 12, 4);
+            if (vk == e.key) kind_matches++;
+            if (e.key == mlbb::AttrKind::kPhyAtt) e102 = &e;
+            else if (e.key == mlbb::AttrKind::kMagAtt) e103 = &e;
+            else if (e.key == mlbb::AttrKind::kMovSpeed) e105 = &e;
+            else if (e.key == mlbb::AttrKind::kPhyThrough) e12 = &e;
+            else if (e.key == mlbb::AttrKind::kMagThrough) e13 = &e;
+        }
+        if (kind_matches < 2 || (!e102 && !e103)) return false;
+
+        int32_t sc = 1;
+        if (e105) { int32_t ms = 0; std::memcpy(&ms, e105->raw + 16, 4); MatchMoveSpeedScale(ms, ref_ms, sc); }
+        else if (e102) {
+            int32_t ab = 0; std::memcpy(&ab, e102->raw + 16, 4);
+            for (int32_t cs : {1, 100, 1000, 10000}) { if (SaneAttackVal(ab, cs)) { sc = cs; break; } }
+        }
+
+        auto bind44 = [&](const ProbedDictEntry* e, BotAttrSlot& s_add, BotAttrSlot& s_c1, BotAttrSlot& s_c2) {
+            if (!e) return;
+            s_add.addr = e->entry_addr + 0x18ULL; s_add.is_float = false;
+            int32_t f5 = 0, f6 = 0;
+            std::memcpy(&f5, e->raw + 0x24, 4); std::memcpy(&f6, e->raw + 0x28, 4);
+            if (f5 >= 0 && f5 <= 500000) { s_c1.addr = e->entry_addr + 0x24ULL; s_c1.is_float = false; }
+            if (f6 >= 0 && f6 <= 500000) { s_c2.addr = e->entry_addr + 0x28ULL; s_c2.is_float = false; }
+        };
+
+        rt.attr_locked = true; rt.attr_mode = 3; rt.attr_container = cand; rt.attr_sub_off = 0x18U; rt.attr_scale = sc;
+        bind44(e102, rt.phy_att, rt.phy_att_c1, rt.phy_att_c2);
+        bind44(e103, rt.mag_att, rt.mag_att_c1, rt.mag_att_c2);
+        if (e12) { rt.phy_pen.addr = e12->entry_addr + 0x18ULL; rt.pen_scale = sc; }
+        if (e13) { rt.mag_pen.addr = e13->entry_addr + 0x18ULL; rt.pen_scale = sc; }
+
+        if (rt.phy_pen.addr == 0ULL || rt.mag_pen.addr == 0ULL) {
+            uint64_t d30 = 0;
+            if (cli.Read<uint64_t>(attr_comp + 0x30ULL, d30) && IsValidPtr(d30)) {
+                uint64_t ed30 = 0; int32_t c30 = 0; std::vector<ProbedDictEntry> e30;
+                if (DetectIntDictStride(cli, d30, ed30, c30, e30) == 16U) {
+                    for (const auto& pe : e30) {
+                        if (pe.key == mlbb::AttrKind::kPhyThrough && rt.phy_pen.addr == 0ULL) { rt.phy_pen.addr = pe.entry_addr + 12ULL; rt.pen_scale = 10; }
+                        else if (pe.key == mlbb::AttrKind::kMagThrough && rt.mag_pen.addr == 0ULL) { rt.mag_pen.addr = pe.entry_addr + 12ULL; rt.pen_scale = 10; }
+                    }
+                }
+            }
+        }
+        char db[64];
+        std::snprintf(db, sizeof(db), "OK AD44 +0x%llX x%d (P=%d M=%d)",
+                      static_cast<unsigned long long>(field_off), sc, e102 ? 1 : 0, e103 ? 1 : 0);
+        rt.diag = db;
+        return true;
+    };
+
     if (rp.attr_arr_off != 0ULL) {
+        if (try_attrdata44_dict(rp.attr_arr_off)) return true;
         if (try_slot(rp.attr_arr_off, rp.attr_mode, rp.attr_sub_off, rp.attr_scale)) return true;
     }
-    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) {
-        if (try_slot(off, 0, 0, 0)) return true;
-    }
-    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) {
-        if (try_any_dict_slot(off)) return true;
-    }
+    if (try_attrdata44_dict(0x38ULL)) return true;
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) { if (off != 0x38ULL && try_attrdata44_dict(off)) return true; }
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) { if (try_slot(off, 0, 0, 0)) return true; }
+    for (uint64_t off = 0x10ULL; off <= 0x240ULL; off += 8ULL) { if (try_any_dict_slot(off)) return true; }
     rt.diag = "PROBE NEEDED (DUMP DIAG)";
     return false;
 }
@@ -2429,10 +2538,9 @@ static void SyncBotAttrSlot(const byte_mem::Client& cli, BotAttrSlot& s, int32_t
 
 static void RestoreBotToolsIfApplied(const byte_mem::Client& cli, BotToolsRuntime& rt) {
     if (rt.attr_locked) {
-        SyncBotAttrSlot(cli, rt.phy_att, 0);
-        SyncBotAttrSlot(cli, rt.mag_att, 0);
-        SyncBotAttrSlot(cli, rt.phy_pen, 0);
-        SyncBotAttrSlot(cli, rt.mag_pen, 0);
+        SyncBotAttrSlot(cli, rt.phy_att, 0); SyncBotAttrSlot(cli, rt.phy_att_c1, 0); SyncBotAttrSlot(cli, rt.phy_att_c2, 0);
+        SyncBotAttrSlot(cli, rt.mag_att, 0); SyncBotAttrSlot(cli, rt.mag_att_c1, 0); SyncBotAttrSlot(cli, rt.mag_att_c2, 0);
+        SyncBotAttrSlot(cli, rt.phy_pen, 0); SyncBotAttrSlot(cli, rt.mag_pen, 0);
     }
     if (rt.god_applied && IsValidPtr(rt.last_self_logic)) {
         const uint8_t z = 0U;
@@ -2544,19 +2652,19 @@ static void UpdateExternalBotTools(const byte_mem::Client& cli, uint64_t lbm,
         if (rt.attr_locked) {
             const int32_t want_atk = std::clamp(cfg.bot_atk_boost, 1000, 25000);
             const int32_t scaled_atk = want_atk * rt.attr_scale;
-            const int32_t scaled_pen = 500 * rt.attr_scale;
-            SyncBotAttrSlot(cli, rt.phy_att, scaled_atk);
-            SyncBotAttrSlot(cli, rt.mag_att, scaled_atk);
-            SyncBotAttrSlot(cli, rt.phy_pen, scaled_pen);
-            SyncBotAttrSlot(cli, rt.mag_pen, scaled_pen);
+            const int32_t scaled_pen = 500 * std::max<int32_t>(1, rt.pen_scale);
+            SyncBotAttrSlot(cli, rt.phy_att, scaled_atk); SyncBotAttrSlot(cli, rt.phy_att_c1, scaled_atk); SyncBotAttrSlot(cli, rt.phy_att_c2, scaled_atk);
+            SyncBotAttrSlot(cli, rt.mag_att, scaled_atk); SyncBotAttrSlot(cli, rt.mag_att_c1, scaled_atk); SyncBotAttrSlot(cli, rt.mag_att_c2, scaled_atk);
+            SyncBotAttrSlot(cli, rt.phy_pen, scaled_pen); SyncBotAttrSlot(cli, rt.mag_pen, scaled_pen);
             rt.applied_atk = want_atk;
         }
     } else {
-        if (rt.attr_locked && (rt.phy_att.active || rt.mag_att.active || rt.phy_pen.active || rt.mag_pen.active)) {
-            SyncBotAttrSlot(cli, rt.phy_att, 0);
-            SyncBotAttrSlot(cli, rt.mag_att, 0);
-            SyncBotAttrSlot(cli, rt.phy_pen, 0);
-            SyncBotAttrSlot(cli, rt.mag_pen, 0);
+        if (rt.attr_locked && (rt.phy_att.active || rt.phy_att_c1.active || rt.phy_att_c2.active ||
+                               rt.mag_att.active || rt.mag_att_c1.active || rt.mag_att_c2.active ||
+                               rt.phy_pen.active || rt.mag_pen.active)) {
+            SyncBotAttrSlot(cli, rt.phy_att, 0); SyncBotAttrSlot(cli, rt.phy_att_c1, 0); SyncBotAttrSlot(cli, rt.phy_att_c2, 0);
+            SyncBotAttrSlot(cli, rt.mag_att, 0); SyncBotAttrSlot(cli, rt.mag_att_c1, 0); SyncBotAttrSlot(cli, rt.mag_att_c2, 0);
+            SyncBotAttrSlot(cli, rt.phy_pen, 0); SyncBotAttrSlot(cli, rt.mag_pen, 0);
         }
         rt.applied_atk = 0;
     }
@@ -2600,7 +2708,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.2) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 2.3) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -2692,8 +2800,11 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     }
 
     std::fprintf(f, "\n--- Camera Recovery & BotTools Telemetry ---\n");
-    std::fprintf(f, "CamRecovery: rescan_cnt=%u fallback_reject=%u\n",
-                 g_eng.cam_rescan_count, g_eng.fallback_reject_count);
+    std::fprintf(f, "CamRecovery: rescan_cnt=%u fallback_reject=%u | RT_Cam ok=%u fail=%u batchPos=%u\n",
+                 g_eng.cam_rescan_count, g_eng.fallback_reject_count,
+                 g_eng.rt_cam_ok.load(std::memory_order_relaxed),
+                 g_eng.rt_cam_fail.load(std::memory_order_relaxed),
+                 g_eng.rt_batch_pos_ok.load(std::memory_order_relaxed));
     std::fprintf(f, "BotTools   : isBot=%d warmRank=%d realCnt=%d bots=%d otherHumans=%d gold=%d atkApplied=%d god=%d diag='%s'\n",
                  ws.bot_is_bot_match ? 1 : 0, ws.bot_is_warm_rank ? 1 : 0,
                  ws.bot_real_players, ws.bot_count, ws.bot_other_humans,
@@ -2734,6 +2845,31 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                 std::fprintf(f, "  +0x%03X CM: self_ok=%d (%.0f,%.0f w=%.1f) en0_ok=%d (%.0f,%.0f w=%.1f) row3=(%.2f,%.2f,%.2f,%.2f)\n",
                              mo, ok0 ? 1 : 0, sx0, sy0, w0, oke ? 1 : 0, esx, esy, ew,
                              m.m[3], m.m[7], m.m[11], m.m[15]);
+            }
+            Mat4 mv{}, mp{};
+            if (cli.Read(ws.cam.native_cam + 0x5CULL, mv) && cli.Read(ws.cam.native_cam + 0x9CULL, mp)) {
+                const Mat4 pv = Mat4MulColMajor(mp, mv);
+                float sx0 = 0, sy0 = 0, w0 = 0, esx = 0, esy = 0, ew = 0;
+                const bool ok0 = ProjectMat4(pv, false, ws.self_pos, dsw, dsh, sx0, sy0, w0);
+                const bool oke = !ws.enemies.empty() && ProjectMat4(pv, false, ws.enemies[0].world_pos, dsw, dsh, esx, esy, ew);
+                std::fprintf(f, "  P*V    CM: self_ok=%d (%.0f,%.0f w=%.1f) en0_ok=%d (%.0f,%.0f w=%.1f) P00=%.3f P11=%.3f\n",
+                             ok0 ? 1 : 0, sx0, sy0, w0, oke ? 1 : 0, esx, esy, ew, mp.m[0], mp.m[5]);
+            }
+            if (IsValidPtr(ws.self_show_ptr)) {
+                byte_mem::Vec3 p29c{}, p2a8{}, p318{};
+                cli.Read(ws.self_show_ptr + mlbb::ShowEntity::kCachePosition, p29c);
+                cli.Read(ws.self_show_ptr + mlbb::ShowEntity::kUnityCachePosition, p2a8);
+                cli.Read(ws.self_show_ptr + mlbb::ShowEntity::kEntityObjPos, p318);
+                std::fprintf(f, "  SelfPosCmp: +0x29C=(%.2f,%.2f,%.2f) +0x2A8=(%.2f,%.2f,%.2f) +0x318=(%.2f,%.2f,%.2f)\n",
+                             p29c.x, p29c.y, p29c.z, p2a8.x, p2a8.y, p2a8.z, p318.x, p318.y, p318.z);
+            }
+            if (!ws.enemies.empty() && IsValidPtr(ws.enemies[0].hero_ptr)) {
+                byte_mem::Vec3 p29c{}, p2a8{}, p318{};
+                cli.Read(ws.enemies[0].hero_ptr + mlbb::ShowEntity::kCachePosition, p29c);
+                cli.Read(ws.enemies[0].hero_ptr + mlbb::ShowEntity::kUnityCachePosition, p2a8);
+                cli.Read(ws.enemies[0].hero_ptr + mlbb::ShowEntity::kEntityObjPos, p318);
+                std::fprintf(f, "  En0PosCmp : +0x29C=(%.2f,%.2f,%.2f) +0x2A8=(%.2f,%.2f,%.2f) +0x318=(%.2f,%.2f,%.2f)\n",
+                             p29c.x, p29c.y, p29c.z, p2a8.x, p2a8.y, p2a8.z, p318.x, p318.y, p318.z);
             }
         }
         if (IsValidPtr(ws.bot_attr_comp)) {
@@ -2789,6 +2925,10 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                                         std::fprintf(f, "      [%2zu] k=%-4d ptr=0x%llx('%s') sub=(%d,%d,%d,%d,%d,%d)\n",
                                                      di, de.key, static_cast<unsigned long long>(upv), pcn.c_str(),
                                                      sub[0], sub[1], sub[2], sub[3], sub[4], sub[5]);
+                                    } else if (st == 44U) {
+                                        int32_t flds[8] = {}; std::memcpy(flds, de.raw + 12, sizeof(flds));
+                                        std::fprintf(f, "      [%2zu] k=%-4d Attr44(kind=%d base=%d per=%d add=%d ap=%d ex=%d c1=%d c2=%d)\n",
+                                                     di, de.key, flds[0], flds[1], flds[2], flds[3], flds[4], flds[5], flds[6], flds[7]);
                                     } else {
                                         std::fprintf(f, "      [%2zu] k=%-4d i32=(%d,%d,%d)\n", di, de.key, iv12, iv16, iv20);
                                     }
@@ -3037,6 +3177,7 @@ static void ReaderThreadMain() {
         local_player = byte_mem::Client::UntagUserPtr(local_player);
 
         if (IsValidPtr(local_player)) {
+            ws.self_show_ptr = local_player;
             cli.Read<int32_t>(local_player + mlbb::ShowEntity::kEntityCampType, ws.local_camp);
             cli.Read<int32_t>(local_player + mlbb::ShowEntity::kLevel, ws.self_level);
             cli.Read<int32_t>(local_player + mlbb::ShowPlayer::kSummonSkillId, ws.self_spell_id);
@@ -3145,14 +3286,27 @@ static void ReaderThreadMain() {
         const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
         const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
         if (cfg.esp_enabled && ws.has_self) {
+            const uint64_t session_sig =
+                (static_cast<uint64_t>(static_cast<uint32_t>(cli.TargetPid())) << 32) ^
+                (byte_mem::Client::UntagUserPtr(bm) * 1315423911ULL) ^
+                (byte_mem::Client::UntagUserPtr(lbm) * 2654435761ULL) ^
+                byte_mem::Client::UntagUserPtr(local_player);
+            if (g_eng.last_cam_session_sig != session_sig) {
+                g_eng.last_cam_session_sig = session_sig;
+                cam_state.valid = false;
+                g_ncam.Reset(cli.TargetPid());
+                g_vel_tracks.clear();
+                g_eng.live_native_cam.store(0ULL, std::memory_order_release);
+                g_eng.live_mat_off.store(0ULL, std::memory_order_relaxed);
+                ++g_eng.cam_rescan_count;
+            }
             if (cam_state.valid && IsValidPtr(cam_state.native_cam)) {
                 uint64_t vt_chk = 0;
                 const bool vt_ok = (!IsValidPtr(g_ncam.cam_vt)) ||
                     (cli.Read<uint64_t>(cam_state.native_cam, vt_chk) &&
                      byte_mem::Client::UntagUserPtr(vt_chk) == g_ncam.cam_vt);
                 Mat4 fresh{};
-                if (vt_ok && cli.Read(cam_state.native_cam + cam_state.mat_off, fresh) &&
-                    IsLiveNativeCamMat(fresh, cam_state.row_major)) {
+                if (vt_ok && ReadFreshUnityVp(cli, cam_state.native_cam, cam_state.mat_off, cam_state.row_major, fresh)) {
                     cam_state.vp = fresh;
                     g_eng.live_native_cam.store(cam_state.native_cam, std::memory_order_release);
                     g_eng.live_mat_off.store(cam_state.mat_off, std::memory_order_relaxed);
@@ -3184,17 +3338,7 @@ static void ReaderThreadMain() {
                 {
                     const float sw_n = static_cast<float>(std::max(1, g_eng.screen_w.load(std::memory_order_relaxed)));
                     const float sh_n = static_cast<float>(std::max(1, g_eng.screen_h.load(std::memory_order_relaxed)));
-                    const uint64_t session_sig =
-                        (static_cast<uint64_t>(static_cast<uint32_t>(cli.TargetPid())) << 32) ^
-                        (byte_mem::Client::UntagUserPtr(bm) * 1315423911ULL) ^
-                        (byte_mem::Client::UntagUserPtr(lbm) * 2654435761ULL) ^
-                        byte_mem::Client::UntagUserPtr(local_player);
-                    if (g_eng.last_cam_session_sig != session_sig) {
-                        g_eng.last_cam_session_sig = session_sig;
-                        g_ncam.Reset(cli.TargetPid());
-                        g_vel_tracks.clear();
-                        ++g_eng.cam_rescan_count;
-                    }
+
                     if (ScanScudoForNativeBattleCam(cli, tc, unity_maps.base, ws.has_self, ws.self_pos, sw_n, sh_n, cam_state)) {
                         ws.cam = cam_state;
                         g_eng.live_native_cam.store(cam_state.native_cam, std::memory_order_release);
@@ -3286,6 +3430,7 @@ static void ReaderThreadMain() {
                         !std::isfinite(pos.x) || !std::isfinite(pos.z)) continue;
 
                     EnemySnap es{};
+                    es.hero_ptr = hero;
                     es.hp = hp;
                     es.hp_max = hp_max;
                     es.hp_pct = std::clamp(static_cast<float>(hp) / static_cast<float>(hp_max), 0.0f, 1.0f);
@@ -3389,6 +3534,7 @@ static void ReaderThreadMain() {
 
                     if ((!cfg.esp_boss_only || is_major) && (cfg.esp_jungle_callout || dump_req)) {
                         JungleSnap js{};
+                        js.mob_ptr = mob;
                         js.name = mname;
                         js.hp = hp;
                         js.hp_max = hp_max;
@@ -3466,7 +3612,7 @@ static void ReaderThreadMain() {
             g_eng.snap = std::move(ws);
         }
 
-        const int sleep_ms = cfg.retri_enabled ? 8 : 16; // ~125Hz when Auto-Retri armed, ~60Hz otherwise
+        const int sleep_ms = (cfg.retri_enabled || cfg.esp_enabled) ? 8 : 16;
         const auto wake_tp = loop_start + std::chrono::milliseconds(sleep_ms);
         if (std::chrono::steady_clock::now() < wake_tp) {
             std::this_thread::sleep_until(wake_tp);
@@ -4175,7 +4321,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             s_pos.y += ImGui::GetIO().MouseDelta.y;
         }
 
-        const char* brand = "STUDIO · MLBB 2.2";
+        const char* brand = "STUDIO · MLBB 2.3";
         DrawUiText(d, ImVec2(s_pos.x + 16.0f * S, s_pos.y + 15.0f * S), 14.5f * S, WithAlphaU32(acc, op), brand, true);
         const float ty = s_pos.y + (topH - tabH) * 0.5f;
         for (int i = 0; i < 6; ++i) {
@@ -4537,17 +4683,73 @@ static void RenderThreadMain() {
             const int32_t lpid = g_eng.live_pid.load(std::memory_order_relaxed);
             const uint64_t lcam = g_eng.live_native_cam.load(std::memory_order_acquire);
             const uint64_t loff = g_eng.live_mat_off.load(std::memory_order_relaxed);
+            const bool lrm = g_eng.live_mat_row_major.load(std::memory_order_relaxed);
             if (lpid > 0 && IsValidPtr(lcam) && loff != 0) {
                 try_attach_cam_cli();
                 if (cam_cli.IsOpen()) {
                     if (lpid != cam_cli_pid) { cam_cli.SetTargetPid(lpid); cam_cli_pid = lpid; }
-                    Mat4 fresh{};
-                    const bool lrm = g_eng.live_mat_row_major.load(std::memory_order_relaxed);
-                    if (cam_cli.Read(lcam + loff, fresh) && IsLiveNativeCamMat(fresh, lrm)) {
-                        ws.cam.vp = fresh;
-                        ws.cam.row_major = lrm;
+                    const bool use_pv = (loff == 0xDCULL && !lrm);
+                    Mat4 cm[3]{}; Mat4 sm{}; byte_mem::Vec3 lself{};
+                    std::vector<byte_mem::Vec3> len(ws.enemies.size()), ljg(ws.jungles.size());
+                    std::vector<byte_batch_item> batch;
+                    batch.reserve(2U + ws.enemies.size() + ws.jungles.size());
+                    {
+                        byte_batch_item bi{};
+                        bi.target_addr = use_pv ? (lcam + 0x5CULL) : (lcam + loff);
+                        bi.user_buf = reinterpret_cast<uint64_t>(use_pv ? static_cast<void*>(cm) : static_cast<void*>(&sm));
+                        bi.size = use_pv ? static_cast<uint32_t>(sizeof(cm)) : static_cast<uint32_t>(sizeof(Mat4));
+                        batch.push_back(bi);
                     }
-                }
+                    int sbi = -1;
+                    if (IsValidPtr(ws.self_show_ptr)) {
+                        sbi = static_cast<int>(batch.size());
+                        byte_batch_item bi{}; bi.target_addr = ws.self_show_ptr + mlbb::ShowEntity::kCachePosition;
+                        bi.user_buf = reinterpret_cast<uint64_t>(&lself); bi.size = sizeof(byte_mem::Vec3);
+                        batch.push_back(bi);
+                    }
+                    const int ebi0 = static_cast<int>(batch.size());
+                    for (size_t i = 0; i < ws.enemies.size() && batch.size() < BYTE_MAX_BATCH_OPS; ++i) {
+                        byte_batch_item bi{}; bi.target_addr = IsValidPtr(ws.enemies[i].hero_ptr) ? (ws.enemies[i].hero_ptr + mlbb::ShowEntity::kCachePosition) : 0ULL;
+                        bi.user_buf = reinterpret_cast<uint64_t>(&len[i]); bi.size = sizeof(byte_mem::Vec3);
+                        batch.push_back(bi);
+                    }
+                    const int jbi0 = static_cast<int>(batch.size());
+                    for (size_t i = 0; i < ws.jungles.size() && batch.size() < BYTE_MAX_BATCH_OPS; ++i) {
+                        byte_batch_item bi{}; bi.target_addr = IsValidPtr(ws.jungles[i].mob_ptr) ? (ws.jungles[i].mob_ptr + mlbb::ShowEntity::kCachePosition) : 0ULL;
+                        bi.user_buf = reinterpret_cast<uint64_t>(&ljg[i]); bi.size = sizeof(byte_mem::Vec3);
+                        batch.push_back(bi);
+                    }
+                    if (cam_cli.BatchRead(batch)) {
+                        bool cok = false;
+                        if (batch[0].status == 0) {
+                            if (use_pv) {
+                                const bool vok = std::fabs(cm[0].m[3]) < 0.01f && std::fabs(cm[0].m[7]) < 0.01f &&
+                                                 std::fabs(cm[0].m[11]) < 0.01f && std::fabs(cm[0].m[15] - 1.0f) < 0.05f;
+                                const bool pok = std::fabs(cm[1].m[11] + 1.0f) < 0.05f && std::fabs(cm[1].m[15]) < 0.05f &&
+                                                 std::isfinite(cm[1].m[0]) && std::isfinite(cm[1].m[5]) &&
+                                                 std::fabs(cm[1].m[0]) > 0.2f && std::fabs(cm[1].m[5]) > 0.2f;
+                                if (vok && pok) {
+                                    const Mat4 pv = Mat4MulColMajor(cm[1], cm[0]);
+                                    if (IsLiveNativeCamMat(pv, false)) { ws.cam.vp = pv; ws.cam.row_major = false; cok = true; }
+                                }
+                                if (!cok && IsLiveNativeCamMat(cm[2], false)) { ws.cam.vp = cm[2]; ws.cam.row_major = false; cok = true; }
+                            } else if (IsLiveNativeCamMat(sm, lrm)) { ws.cam.vp = sm; ws.cam.row_major = lrm; cok = true; }
+                        }
+                        if (cok) g_eng.rt_cam_ok.fetch_add(1U, std::memory_order_relaxed);
+                        else     g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed);
+                        if (sbi >= 0 && batch[static_cast<size_t>(sbi)].status == 0 && std::isfinite(lself.x) && std::isfinite(lself.z)) ws.self_pos = lself;
+                        uint32_t pok_n = 0;
+                        for (size_t i = 0; i < ws.enemies.size(); ++i) {
+                            const size_t bi = static_cast<size_t>(ebi0) + i;
+                            if (bi < batch.size() && batch[bi].status == 0 && std::isfinite(len[i].x) && std::isfinite(len[i].z)) { ws.enemies[i].world_pos = len[i]; pok_n++; }
+                        }
+                        for (size_t i = 0; i < ws.jungles.size(); ++i) {
+                            const size_t bi = static_cast<size_t>(jbi0) + i;
+                            if (bi < batch.size() && batch[bi].status == 0 && std::isfinite(ljg[i].x) && std::isfinite(ljg[i].z)) { ws.jungles[i].world_pos = ljg[i]; pok_n++; }
+                        }
+                        if (pok_n > 0) g_eng.rt_batch_pos_ok.fetch_add(1U, std::memory_order_relaxed);
+                    } else { g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed); }
+                } else { g_eng.rt_cam_fail.fetch_add(1U, std::memory_order_relaxed); }
             }
         }
 
