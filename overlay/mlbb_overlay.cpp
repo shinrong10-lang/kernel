@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.9b External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.9c External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -4625,45 +4625,20 @@ static void UpdateExternalBotTools(const byte_mem::Client& cli, uint64_t lbm,
 // =========================================================================
 
 // =========================================================================
-// Stage 4.9b Read-Only No-Touch Discovery Probe (Runs ONLY on Dump Diag!)
-// 1) Dumps BM_cls & ShowSelfPlayer_cls raw qwords + vtable MethodInfo to lock MLBB's exact Il2CppClass/MethodInfo layout
-// 2) Calibrates Il2CppMethodLayout across multiple classes (BM, LBM, SelfShow, SelfLogic, slot_tables[1..3])
-// 3) Reads ELF .dynsym of liblogic.so & libcsharp.so for il2cpp_* exports (using ReadTextPatch for cold .text!)
-// 4) Scans the exact VMA containing "BattleManager" string for "SendSkillRequest" / "SkillRequest" strings
-// 5) Scans slot_tables[1..3] (fallback when asms==0) for SendSkillRequest + Ctrl/Bridge/KeySkill classes & live instances!
+// Stage 4.9c Read-Only Internal Ling (No-Touch) Exact ABI & Ctrl Resolver
+// Runs ONLY on manual Dump Diag (zero runtime overhead, zero game writes!):
+//  1) Dumps ARM64 instructions of liblogic.so il2cpp_method_get_name / param_count / param / param_name
+//  2) Dumps raw 80-byte MethodInfo structs of ShowSelfPlayer, BattleManager, BattleBridge, UIKeySkill (+0x90 methods array)
+//  3) Parses global-csharp-metadata.dat header + MethodDefinitions + ParameterDefinitions + TypeDefinitions directly
+//     around 'SendSkillRequest' / 'SendUseSkill' / 'CastSkillRequest' / 'SendSkill' (+ BattleManager::Update for UpPC!)
+//  4) Resolves live MethodInfo*, Fn (Mod+RVA), ARM64[0..23] prologue, and live Ctrl (`this`) pointer chain!
 // =========================================================================
-struct Il2CppMethodLayout {
-    bool     valid       = false;
-    uint32_t methods_off = 0; // Offset of `const MethodInfo** methods` inside Il2CppClass
-    uint32_t mcnt_off    = 0; // Offset of `uint16_t method_count` inside Il2CppClass
-    uint32_t fn_off      = 0; // Offset of `methodPointer` inside MethodInfo
-    uint32_t name_off    = 0; // Offset of `const char* name` inside MethodInfo
-    uint32_t klass_off   = 0; // Offset of `Il2CppClass* klass` inside MethodInfo
-};
-
 static bool IsPrintableIdent(const std::string& s, size_t min_len = 2) {
     if (s.size() < min_len || s.size() > 64) return false;
     for (unsigned char c : s) {
         if (c < 32 || c >= 127) return false;
     }
     return true;
-}
-
-static bool ContainsCaseInsensitive(const std::string& hay, const char* needle) {
-    if (!needle || !needle[0]) return false;
-    const size_t nlen = std::strlen(needle);
-    if (hay.size() < nlen) return false;
-    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < nlen; ++j) {
-            if (std::tolower(static_cast<unsigned char>(hay[i + j])) !=
-                std::tolower(static_cast<unsigned char>(needle[j]))) {
-                ok = false; break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
 }
 
 struct ProbeExecSeg { uint64_t s; uint64_t e; char tag[16]; char perms[8]; };
@@ -4674,200 +4649,94 @@ static bool AddrInExecSegs(uint64_t addr, const std::vector<ProbeExecSeg>& segs)
     return false;
 }
 
-static void DumpIl2CppClassRawLayout(const byte_mem::Client& cli, const char* label, uint64_t cls_ptr,
-                                     const std::vector<ProbeExecSeg>& exec_segs, FILE* f) {
+static void DumpArm64Words(const byte_mem::Client& cli, const char* prefix, uint64_t addr,
+                           int count, FILE* f, bool follow_branch = false) {
+    if (!f || !IsValidAddr4(addr) || count <= 0) return;
+    addr = byte_mem::Client::UntagUserPtr(addr);
+    const int n = std::min(count, 24);
+    uint32_t code[24] = {};
+    if (!cli.ReadTextPatch(addr, code, static_cast<uint32_t>(n * 4)) &&
+        !cli.ReadRaw(addr, code, static_cast<uint32_t>(n * 4))) {
+        std::fprintf(f, "%s @0x%llx: <read failed>\n", prefix, static_cast<unsigned long long>(addr));
+        return;
+    }
+    for (int row = 0; row < n; row += 8) {
+        std::fprintf(f, "%s[%2d..%2d]:", prefix, row, std::min(n - 1, row + 7));
+        for (int k = row; k < n && k < row + 8; ++k) std::fprintf(f, " %08X", code[k]);
+        std::fprintf(f, "\n");
+    }
+    if (follow_branch && (code[0] & 0xFC000000U) == 0x14000000U) {
+        int32_t imm26 = static_cast<int32_t>(code[0] & 0x03FFFFFFU);
+        if (imm26 & 0x02000000) imm26 |= static_cast<int32_t>(0xFC000000U);
+        const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(addr) + static_cast<int64_t>(imm26) * 4LL);
+        if (IsValidAddr4(tgt) && tgt != addr) {
+            char p2[64];
+            std::snprintf(p2, sizeof(p2), "%s->B(0x%llx)", prefix, static_cast<unsigned long long>(tgt));
+            DumpArm64Words(cli, p2, tgt, 12, f, false);
+        }
+    }
+}
+
+static void DumpRawMethodInfosOfClass(const byte_mem::Client& cli, const char* label, uint64_t cls_ptr,
+                                      uint64_t meta_s, uint64_t meta_e,
+                                      const std::vector<ProbeExecSeg>& exec_segs, FILE* f) {
     if (!f || !IsValidPtr(cls_ptr)) return;
     cls_ptr = byte_mem::Client::UntagUserPtr(cls_ptr);
-    uint64_t q[56] = {}; // +0x00 .. +0x1B8 (448 bytes)
-    if (!cli.ReadRaw(cls_ptr, q, sizeof(q))) return;
-    std::fprintf(f, "RawClass %s @0x%llx (+0x00..+0x1B8):\n", label, static_cast<unsigned long long>(cls_ptr));
-    for (int i = 0; i < 56; ++i) {
-        if (q[i] == 0ULL) continue;
-        const uint64_t u = byte_mem::Client::UntagUserPtr(q[i]);
-        char tag[96] = "";
-        if (u == cls_ptr) {
-            std::snprintf(tag, sizeof(tag), " [SELF_CLS]");
-        } else if (AddrInExecSegs(u, exec_segs)) {
-            std::snprintf(tag, sizeof(tag), " [EXEC]");
-        } else if (IsValidUserAddr(u)) {
-            const std::string s = ReadCString(cli, u, 32);
-            if (IsPrintableIdent(s, 3)) {
-                std::snprintf(tag, sizeof(tag), " [STR='%s']", s.c_str());
-            } else if (IsValidPtr(u)) {
-                uint64_t p0 = 0, p1 = 0;
-                if (cli.Read<uint64_t>(u, p0) && cli.Read<uint64_t>(u + 8ULL, p1)) {
-                    const uint64_t up0 = byte_mem::Client::UntagUserPtr(p0);
-                    const uint64_t up1 = byte_mem::Client::UntagUserPtr(p1);
-                    if (AddrInExecSegs(up0, exec_segs) || AddrInExecSegs(up1, exec_segs)) {
-                        std::snprintf(tag, sizeof(tag), " [->EXEC p0=0x%llx p1=0x%llx]",
-                                      static_cast<unsigned long long>(up0), static_cast<unsigned long long>(up1));
-                    } else if (IsValidPtr(up0)) {
-                        uint64_t pp0 = 0;
-                        if (cli.Read<uint64_t>(up0, pp0) && AddrInExecSegs(pp0, exec_segs)) {
-                            std::snprintf(tag, sizeof(tag), " [->->EXEC m0=0x%llx fn=0x%llx]",
-                                          static_cast<unsigned long long>(up0),
-                                          static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(pp0)));
-                        }
-                    }
-                }
+    uint64_t marr = 0;
+    uint16_t mcnt = 0;
+    cli.Read<uint64_t>(cls_ptr + 0x90ULL, marr);
+    cli.Read<uint16_t>(cls_ptr + 0x100ULL, mcnt);
+    marr = byte_mem::Client::UntagUserPtr(marr);
+    std::fprintf(f, "RawMethodInfos %s (cls=0x%llx marr=0x%llx mcnt=%u):\n",
+                 label, static_cast<unsigned long long>(cls_ptr), static_cast<unsigned long long>(marr), mcnt);
+    if (!IsValidPtr(marr)) return;
+    uint64_t mptrs[3] = {};
+    if (!cli.ReadRaw(marr, mptrs, sizeof(mptrs))) return;
+    for (int mi_i = 0; mi_i < 2; ++mi_i) {
+        if (!IsValidPtr(mptrs[mi_i])) continue;
+        const uint64_t mp = byte_mem::Client::UntagUserPtr(mptrs[mi_i]);
+        uint64_t q[10] = {};
+        if (!cli.ReadRaw(mp, q, sizeof(q))) continue;
+        std::fprintf(f, "  methods[%d] @0x%llx:\n", mi_i, static_cast<unsigned long long>(mp));
+        for (int k = 0; k < 10; ++k) {
+            const uint64_t u = byte_mem::Client::UntagUserPtr(q[k]);
+            char tag[80] = "";
+            if (u == cls_ptr) std::snprintf(tag, sizeof(tag), " [CLS]");
+            else if (AddrInExecSegs(u, exec_segs)) std::snprintf(tag, sizeof(tag), " [EXEC]");
+            else if (meta_s && u >= meta_s && u < meta_e) {
+                const std::string s = ReadCString(cli, u, 32);
+                if (IsPrintableIdent(s, 2)) std::snprintf(tag, sizeof(tag), " [META+0x%llX STR='%s']", static_cast<unsigned long long>(u - meta_s), s.c_str());
+                else std::snprintf(tag, sizeof(tag), " [META+0x%llX]", static_cast<unsigned long long>(u - meta_s));
+            } else if (IsValidUserAddr(u)) {
+                const std::string s = ReadCString(cli, u, 32);
+                if (IsPrintableIdent(s, 3)) std::snprintf(tag, sizeof(tag), " [STR='%s']", s.c_str());
             }
-        }
-        std::fprintf(f, "  +0x%03X: %016llx%s\n", i * 8, static_cast<unsigned long long>(q[i]), tag);
-    }
-
-    // Scan vtable tail (+0x100..+0x280) for first VirtualInvokeData { fn_in_exec, MethodInfo* } and dump MethodInfo!
-    uint64_t vtq[48] = {};
-    if (cli.ReadRaw(cls_ptr + 0x100ULL, vtq, sizeof(vtq))) {
-        int dumped_mi = 0;
-        for (int i = 0; i + 1 < 48 && dumped_mi < 2; ++i) {
-            if (!AddrInExecSegs(vtq[i], exec_segs) || !IsValidPtr(vtq[i + 1])) continue;
-            const uint64_t mi = byte_mem::Client::UntagUserPtr(vtq[i + 1]);
-            uint64_t miq[10] = {};
-            if (!cli.ReadRaw(mi, miq, sizeof(miq))) continue;
-            std::fprintf(f, "  VTableMI @+0x%03X fn=0x%llx mi=0x%llx:\n",
-                         0x100 + i * 8,
-                         static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(vtq[i])),
-                         static_cast<unsigned long long>(mi));
-            for (int k = 0; k < 10; ++k) {
-                const uint64_t uv = byte_mem::Client::UntagUserPtr(miq[k]);
-                char mt[64] = "";
-                if (uv == cls_ptr) std::snprintf(mt, sizeof(mt), " [CLS]");
-                else if (AddrInExecSegs(uv, exec_segs)) std::snprintf(mt, sizeof(mt), " [EXEC]");
-                else if (IsValidUserAddr(uv)) {
-                    const std::string ms = ReadCString(cli, uv, 32);
-                    if (IsPrintableIdent(ms, 2)) std::snprintf(mt, sizeof(mt), " [STR='%s']", ms.c_str());
-                }
-                std::fprintf(f, "    MI+0x%02X: %016llx%s\n", k * 8, static_cast<unsigned long long>(miq[k]), mt);
-            }
-            dumped_mi++;
+            std::fprintf(f, "    +0x%02X: %016llx%s\n", k * 8, static_cast<unsigned long long>(q[k]), tag);
         }
     }
 }
 
-static bool TryCalibrateOnClass(const byte_mem::Client& cli, uint64_t cls_ptr,
-                                const std::vector<ProbeExecSeg>& exec_segs,
-                                Il2CppMethodLayout& out, FILE* f) {
-    if (!IsValidPtr(cls_ptr)) return false;
-    cls_ptr = byte_mem::Client::UntagUserPtr(cls_ptr);
-    uint8_t cls_buf[0x1A0] = {};
-    if (!cli.ReadRaw(cls_ptr, cls_buf, sizeof(cls_buf))) return false;
+struct ElfSymHit {
+    uint64_t method_get_name = 0;
+    uint64_t method_get_param_count = 0;
+    uint64_t method_get_param = 0;
+    uint64_t method_get_param_name = 0;
+    uint64_t class_get_method_from_name = 0;
+    uint64_t runtime_invoke = 0;
+};
 
-    for (uint32_t moff = 0x40U; moff <= 0x110U; moff += 8U) {
-        uint64_t marr = 0;
-        std::memcpy(&marr, cls_buf + moff, 8);
-        if (!IsValidPtr(marr)) continue;
-        marr = byte_mem::Client::UntagUserPtr(marr);
-
-        uint64_t mptrs[6] = {};
-        if (!cli.ReadRaw(marr, mptrs, sizeof(mptrs))) continue;
-        if (!IsValidPtr(mptrs[0]) || !IsValidPtr(mptrs[1])) continue;
-
-        uint8_t mb0[0x60] = {}, mb1[0x60] = {};
-        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(mptrs[0]), mb0, sizeof(mb0))) continue;
-        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(mptrs[1]), mb1, sizeof(mb1))) continue;
-
-        // 1. Find klass back-pointer equal to cls_ptr across both MethodInfo structs
-        uint32_t found_koff = 0xFFFFFFFFU;
-        for (uint32_t koff = 0x08U; koff <= 0x48U; koff += 8U) {
-            uint64_t k0 = 0, k1 = 0;
-            std::memcpy(&k0, mb0 + koff, 8);
-            std::memcpy(&k1, mb1 + koff, 8);
-            if (byte_mem::Client::UntagUserPtr(k0) == cls_ptr &&
-                byte_mem::Client::UntagUserPtr(k1) == cls_ptr) {
-                found_koff = koff;
-                break;
-            }
-        }
-        if (found_koff == 0xFFFFFFFFU) continue;
-
-        // 2. Find ASCII method name pointer across both MethodInfo structs
-        uint32_t found_noff = 0xFFFFFFFFU;
-        std::string n0, n1;
-        for (uint32_t noff = 0x08U; noff <= 0x48U; noff += 8U) {
-            if (noff == found_koff) continue;
-            uint64_t p0 = 0, p1 = 0;
-            std::memcpy(&p0, mb0 + noff, 8);
-            std::memcpy(&p1, mb1 + noff, 8);
-            if (!IsValidUserAddr(p0) || !IsValidUserAddr(p1)) continue;
-            std::string s0 = ReadCString(cli, p0, 40);
-            std::string s1 = ReadCString(cli, p1, 40);
-            if (IsPrintableIdent(s0) && IsPrintableIdent(s1)) {
-                found_noff = noff; n0 = s0; n1 = s1;
-                break;
-            }
-        }
-        if (found_noff == 0xFFFFFFFFU) continue;
-
-        // 3. Detect methodPointer offset (usually +0x00, check +0x00..+0x18 against exec_segs)
-        uint32_t found_foff = 0x00U;
-        for (uint32_t foff = 0x00U; foff <= 0x18U; foff += 8U) {
-            uint64_t f0 = 0, f1 = 0;
-            std::memcpy(&f0, mb0 + foff, 8);
-            std::memcpy(&f1, mb1 + foff, 8);
-            if (AddrInExecSegs(f0, exec_segs) || AddrInExecSegs(f1, exec_segs)) {
-                found_foff = foff;
-                break;
-            }
-        }
-
-        // 4. Find uint16_t method_count in cls_buf (+0xA0..+0x198) by boundary check in marr[]
-        uint32_t found_coff = 0;
-        uint16_t found_cnt  = 0;
-        for (uint32_t coff = 0xA0U; coff + 2U <= sizeof(cls_buf); coff += 2U) {
-            uint16_t cval = 0;
-            std::memcpy(&cval, cls_buf + coff, 2);
-            if (cval < 2U || cval > 512U) continue;
-            uint64_t last_m = 0, past_m = 0;
-            if (!cli.Read<uint64_t>(marr + static_cast<uint64_t>(cval - 1U) * 8ULL, last_m) || !IsValidPtr(last_m)) continue;
-            uint64_t last_k = 0;
-            if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(last_m) + found_koff, last_k) ||
-                byte_mem::Client::UntagUserPtr(last_k) != cls_ptr) continue;
-            bool past_belongs = false;
-            if (cli.Read<uint64_t>(marr + static_cast<uint64_t>(cval) * 8ULL, past_m) && IsValidPtr(past_m)) {
-                uint64_t pk = 0;
-                if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(past_m) + found_koff, pk) &&
-                    byte_mem::Client::UntagUserPtr(pk) == cls_ptr) {
-                    past_belongs = true;
-                }
-            }
-            if (!past_belongs) {
-                found_coff = coff; found_cnt = cval;
-                break;
-            }
-        }
-
-        out.valid       = true;
-        out.methods_off = moff;
-        out.mcnt_off    = found_coff;
-        out.fn_off      = found_foff;
-        out.name_off    = found_noff;
-        out.klass_off   = found_koff;
-        if (f) {
-            uint64_t cn_p = 0;
-            std::string cname = cli.Read<uint64_t>(cls_ptr + mlbb::Il2Cpp::kClassNameOff, cn_p) ? ReadCString(cli, cn_p, 40) : "?";
-            uint64_t fn0 = 0; std::memcpy(&fn0, mb0 + found_foff, 8);
-            std::fprintf(f, "Il2CppMethodLayout: OK on '%s'(0x%llx) methods=+0x%X mcnt=+0x%X(n=%u) fn=+0x%X name=+0x%X klass=+0x%X\n",
-                         cname.c_str(), static_cast<unsigned long long>(cls_ptr),
-                         out.methods_off, out.mcnt_off, found_cnt, out.fn_off, out.name_off, out.klass_off);
-            std::fprintf(f, "  Sample[0..1]: '%s'(fn=0x%llx) '%s'\n",
-                         n0.c_str(), static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(fn0)), n1.c_str());
-        }
-        return true;
-    }
-    return false;
-}
-
-static void DumpElfIl2CppExports(const byte_mem::Client& cli, const char* tag, uint64_t base, FILE* f) {
-    if (!f || !IsValidPtr(base)) return;
+static ElfSymHit ScanElfIl2CppExports(const byte_mem::Client& cli, const char* tag, uint64_t base, FILE* f) {
+    ElfSymHit out{};
+    if (!IsValidPtr(base)) return out;
     base = byte_mem::Client::UntagUserPtr(base);
     uint8_t ehdr[64] = {};
-    if (!cli.ReadTextPatch(base, ehdr, sizeof(ehdr)) && !cli.ReadRaw(base, ehdr, sizeof(ehdr))) return;
-    if (ehdr[0] != 0x7F || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' || ehdr[4] != 2) return;
+    if (!cli.ReadTextPatch(base, ehdr, sizeof(ehdr)) && !cli.ReadRaw(base, ehdr, sizeof(ehdr))) return out;
+    if (ehdr[0] != 0x7F || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' || ehdr[4] != 2) return out;
     uint64_t e_phoff = 0; uint16_t e_phentsize = 0, e_phnum = 0;
-    std::memcpy(&e_phoff,     ehdr + 32, 8);
+    std::memcpy(&e_phoff, ehdr + 32, 8);
     std::memcpy(&e_phentsize, ehdr + 54, 2);
-    std::memcpy(&e_phnum,     ehdr + 56, 2);
-    if (e_phentsize < 56 || e_phnum == 0 || e_phnum > 32) return;
+    std::memcpy(&e_phnum, ehdr + 56, 2);
+    if (e_phentsize < 56 || e_phnum == 0 || e_phnum > 32) return out;
 
     uint64_t dyn_va = 0, dyn_sz = 0;
     for (uint16_t i = 0; i < e_phnum; ++i) {
@@ -4875,21 +4744,17 @@ static void DumpElfIl2CppExports(const byte_mem::Client& cli, const char* tag, u
         const uint64_t pa = base + e_phoff + static_cast<uint64_t>(i) * e_phentsize;
         if (!cli.ReadTextPatch(pa, ph, 56) && !cli.ReadRaw(pa, ph, 56)) continue;
         uint32_t p_type = 0; uint64_t p_vaddr = 0, p_memsz = 0;
-        std::memcpy(&p_type,  ph + 0,  4);
+        std::memcpy(&p_type, ph + 0, 4);
         std::memcpy(&p_vaddr, ph + 16, 8);
         std::memcpy(&p_memsz, ph + 40, 8);
-        if (p_type == 2U) { // PT_DYNAMIC
-            dyn_va = base + p_vaddr;
-            dyn_sz = std::min<uint64_t>(p_memsz, 4096ULL);
-            break;
-        }
+        if (p_type == 2U) { dyn_va = base + p_vaddr; dyn_sz = std::min<uint64_t>(p_memsz, 4096ULL); break; }
     }
-    if (!dyn_va || dyn_sz < 16ULL) return;
+    if (!dyn_va || dyn_sz < 16ULL) return out;
     std::vector<uint64_t> dyn(static_cast<size_t>(dyn_sz / 8ULL), 0ULL);
     if (!cli.ReadRaw(dyn_va, dyn.data(), static_cast<uint32_t>(dyn_sz)) &&
-        !cli.ReadTextPatch(dyn_va, dyn.data(), static_cast<uint32_t>(dyn_sz))) return;
+        !cli.ReadTextPatch(dyn_va, dyn.data(), static_cast<uint32_t>(dyn_sz))) return out;
 
-    uint64_t strtab = 0, symtab = 0, strsz = 0, hash_va = 0, gnuhash_va = 0;
+    uint64_t strtab = 0, symtab = 0, strsz = 0, hash_va = 0;
     for (size_t i = 0; i + 1 < dyn.size(); i += 2) {
         const uint64_t d_tag = dyn[i], d_val = dyn[i + 1];
         if (d_tag == 0ULL) break;
@@ -4897,9 +4762,8 @@ static void DumpElfIl2CppExports(const byte_mem::Client& cli, const char* tag, u
         if (d_tag == 6ULL)  symtab = (d_val < base) ? (base + d_val) : d_val;
         if (d_tag == 10ULL) strsz  = d_val;
         if (d_tag == 4ULL)  hash_va = (d_val < base) ? (base + d_val) : d_val;
-        if (d_tag == 0x6ffffef5ULL) gnuhash_va = (d_val < base) ? (base + d_val) : d_val;
     }
-    if (!strtab || !symtab) return;
+    if (!strtab || !symtab) return out;
     uint32_t nsyms = 2048U;
     if (hash_va) {
         uint32_t h[2] = {};
@@ -4907,124 +4771,56 @@ static void DumpElfIl2CppExports(const byte_mem::Client& cli, const char* tag, u
             if (h[1] > 0U && h[1] < 200000U) nsyms = std::min<uint32_t>(h[1], 12000U);
         }
     }
-    (void)gnuhash_va;
-    std::fprintf(f, "ElfExports [%s] symtab=0x%llx strtab=0x%llx(sz=0x%llx) scan=%u:\n",
-                 tag, static_cast<unsigned long long>(symtab), static_cast<unsigned long long>(strtab),
-                 static_cast<unsigned long long>(strsz), nsyms);
     struct Elf64Sym { uint32_t st_name; uint8_t st_info; uint8_t st_other; uint16_t st_shndx; uint64_t st_value; uint64_t st_size; };
     std::vector<Elf64Sym> syms(128);
-    int hits = 0;
-    for (uint32_t off = 0; off < nsyms && hits < 28; off += 128U) {
+    for (uint32_t off = 0; off < nsyms; off += 128U) {
         const uint32_t cnt = std::min<uint32_t>(128U, nsyms - off);
         const uint64_t sa = symtab + static_cast<uint64_t>(off) * 24ULL;
         if (!cli.ReadRaw(sa, syms.data(), cnt * 24U) && !cli.ReadTextPatch(sa, syms.data(), cnt * 24U)) break;
-        for (uint32_t i = 0; i < cnt && hits < 28; ++i) {
+        for (uint32_t i = 0; i < cnt; ++i) {
             if (syms[i].st_value == 0ULL || syms[i].st_name == 0U) continue;
             if (strsz > 0ULL && syms[i].st_name >= strsz) continue;
             const std::string nm = ReadCString(cli, strtab + syms[i].st_name, 48);
-            if (nm.rfind("il2cpp_class_get_method", 0) == 0 ||
-                nm.rfind("il2cpp_method_get_", 0) == 0 ||
-                nm.rfind("il2cpp_thread_attach", 0) == 0 ||
-                nm.rfind("il2cpp_domain_get", 0) == 0 ||
-                nm.rfind("il2cpp_type_get_name", 0) == 0 ||
-                nm.rfind("il2cpp_runtime_invoke", 0) == 0 ||
-                ContainsCaseInsensitive(nm, "SendSkillRequest")) {
-                std::fprintf(f, "  %s = %s+0x%llX (0x%llx)\n",
-                             nm.c_str(), tag,
-                             static_cast<unsigned long long>(syms[i].st_value),
-                             static_cast<unsigned long long>(base + syms[i].st_value));
-                hits++;
-            }
+            const uint64_t va = base + syms[i].st_value;
+            if (nm == "il2cpp_method_get_name") out.method_get_name = va;
+            else if (nm == "il2cpp_method_get_param_count") out.method_get_param_count = va;
+            else if (nm == "il2cpp_method_get_param") out.method_get_param = va;
+            else if (nm == "il2cpp_method_get_param_name") out.method_get_param_name = va;
+            else if (nm == "il2cpp_class_get_method_from_name") out.class_get_method_from_name = va;
+            else if (nm == "il2cpp_runtime_invoke") out.runtime_invoke = va;
         }
     }
-}
-
-static void DumpMetadataStringPoolHits(const byte_mem::Client& cli, int32_t pid, uint64_t bm_cls, FILE* f) {
-    if (!f || pid <= 0 || !IsValidPtr(bm_cls)) return;
-    uint64_t name_p = 0;
-    if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(bm_cls) + mlbb::Il2Cpp::kClassNameOff, name_p) ||
-        !IsValidUserAddr(name_p)) return;
-    name_p = byte_mem::Client::UntagUserPtr(name_p);
-
-    char mpath[64];
-    const std::string mp_fmt = DC_STR("/proc/%d/maps");
-    std::snprintf(mpath, sizeof(mpath), mp_fmt.c_str(), pid);
-    std::ifstream mf(mpath);
-    std::string line;
-    uint64_t vma_s = 0, vma_e = 0;
-    std::string vma_info;
-    while (std::getline(mf, line)) {
-        const size_t dash = line.find('-');
-        if (dash == std::string::npos) continue;
-        const uint64_t s = std::strtoull(line.c_str(), nullptr, 16);
-        const uint64_t e = std::strtoull(line.c_str() + dash + 1, nullptr, 16);
-        if (name_p >= s && name_p < e) {
-            vma_s = s; vma_e = e; vma_info = line; break;
-        }
+    if (f) {
+        std::fprintf(f, "Il2CppApi [%s]: get_name=0x%llx param_cnt=0x%llx param=0x%llx param_name=0x%llx cls_get_m=0x%llx invoke=0x%llx\n",
+                     tag,
+                     static_cast<unsigned long long>(out.method_get_name),
+                     static_cast<unsigned long long>(out.method_get_param_count),
+                     static_cast<unsigned long long>(out.method_get_param),
+                     static_cast<unsigned long long>(out.method_get_param_name),
+                     static_cast<unsigned long long>(out.class_get_method_from_name),
+                     static_cast<unsigned long long>(out.runtime_invoke));
+        if (out.method_get_name)        DumpArm64Words(cli, "  get_name",  out.method_get_name,        8, f, true);
+        if (out.method_get_param_count) DumpArm64Words(cli, "  param_cnt", out.method_get_param_count, 8, f, true);
+        if (out.method_get_param)       DumpArm64Words(cli, "  get_param", out.method_get_param,       8, f, true);
+        if (out.method_get_param_name)  DumpArm64Words(cli, "  param_nm",  out.method_get_param_name,  8, f, true);
     }
-    if (!vma_s || vma_e <= vma_s) return;
-    const uint64_t max_scan = std::min<uint64_t>(vma_e - vma_s, 32ULL * 1024ULL * 1024ULL);
-    std::fprintf(f, "StringPoolVMA (BM->name=0x%llx): 0x%llx-0x%llx (sz=0x%llx) '%s'\n",
-                 static_cast<unsigned long long>(name_p),
-                 static_cast<unsigned long long>(vma_s), static_cast<unsigned long long>(vma_e),
-                 static_cast<unsigned long long>(vma_e - vma_s), vma_info.c_str());
-
-    // Scan VMA in 64KB chunks for "SendSkillRequest" / "SkillRequest" / "SendUseSkill"
-    const uint32_t chunk_sz = 65536U;
-    std::vector<char> buf(chunk_sz + 32U, 0);
-    int found = 0;
-    const char* needles[3] = { "SendSkillRequest", "SkillRequest", "SendUseSkill" };
-    for (uint64_t off = 0; off < max_scan && found < 24; off += chunk_sz) {
-        const uint32_t nb = static_cast<uint32_t>(std::min<uint64_t>(chunk_sz, max_scan - off));
-        if (!cli.ReadRaw(vma_s + off, buf.data(), nb)) continue;
-        for (int ni = 0; ni < 3 && found < 24; ++ni) {
-            const char* ndl = needles[ni];
-            const size_t nlen = std::strlen(ndl);
-            for (uint32_t p = 0; p + nlen < nb && found < 24; ++p) {
-                if (buf[p] == ndl[0] && std::memcmp(buf.data() + p, ndl, nlen) == 0) {
-                    // Expand back to previous NUL and forward to next NUL
-                    uint32_t a = p;
-                    while (a > 0 && p - a < 32 && buf[a - 1] >= 32 && buf[a - 1] < 127) --a;
-                    uint32_t b = p + static_cast<uint32_t>(nlen);
-                    while (b < nb && b - a < 64 && buf[b] >= 32 && buf[b] < 127) ++b;
-                    std::string full(buf.data() + a, b - a);
-                    std::fprintf(f, "  StrHit[%d] @0x%llx: '%s'\n",
-                                 found, static_cast<unsigned long long>(vma_s + off + a), full.c_str());
-                    found++;
-                    p = b;
-                }
-            }
-        }
-    }
-    if (found == 0) std::fprintf(f, "  (0 string hits in BM->name VMA)\n");
+    return out;
 }
 
 static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSnapshot& ws,
                                       const MlbbTypeCache& tc, const ModuleMaps& logic_m,
                                       const ModuleMaps& csharp_m, const ModuleMaps& unity_m, FILE* f) {
     if (!f || ws.pid <= 0) return;
-    std::fprintf(f, "\n=== Stage 4.9b No-Touch Discovery Probe (UnityMain + SendSkillRequest + Ctrl) ===\n");
+    std::fprintf(f, "\n=== Stage 4.9c Internal Ling (No-Touch) Exact ABI & Ctrl Resolver ===\n");
     std::fprintf(f, "DriverCaps: HasTextPatch=%d\n", cli.HasTextPatch() ? 1 : 0);
 
-    // 1. Find UnityMain TID & TracerPid from /proc/<pid>/task & /proc/<pid>/status
+    // 1. UnityMain TID + Exec segments
     {
-        char spath[64];
-        const std::string st_fmt = DC_STR("/proc/%d/status");
-        std::snprintf(spath, sizeof(spath), st_fmt.c_str(), ws.pid);
-        std::ifstream sf(spath);
-        std::string ln;
-        int tracer_pid = -1;
-        while (std::getline(sf, ln)) {
-            if (ln.rfind("TracerPid:", 0) == 0) {
-                tracer_pid = std::atoi(ln.c_str() + 10);
-                break;
-            }
-        }
         char tdir[64];
         const std::string tk_fmt = DC_STR("/proc/%d/task");
         std::snprintf(tdir, sizeof(tdir), tk_fmt.c_str(), ws.pid);
         DIR* d = opendir(tdir);
-        int unity_tid = -1, render_tid = -1, total_tids = 0;
+        int unity_tid = -1, total_tids = 0;
         if (d) {
             struct dirent* e = nullptr;
             while ((e = readdir(d)) != nullptr) {
@@ -5037,17 +4833,20 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                 if (std::getline(cf, comm)) {
                     while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
                     if (comm == "UnityMain") unity_tid = std::atoi(e->d_name);
-                    else if (comm.find("UnityGfx") != std::string::npos) render_tid = std::atoi(e->d_name);
                 }
             }
             closedir(d);
         }
-        std::fprintf(f, "ProcTask: pid=%d UnityMain_tid=%d UnityGfx_tid=%d totalThreads=%d TracerPid=%d\n",
-                     ws.pid, unity_tid, render_tid, total_tids, tracer_pid);
+        std::fprintf(f, "ProcTask: pid=%d UnityMain_tid=%d totalThreads=%d\n", ws.pid, unity_tid, total_tids);
     }
 
-    // 2. Collect executable & RWX ranges from /proc/<pid>/maps
     std::vector<ProbeExecSeg> exec_segs;
+    uint64_t meta_s = 0, meta_e = 0;
+    uint64_t bm_name_p = 0;
+    if (IsValidPtr(tc.cls_bm)) {
+        cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(tc.cls_bm) + mlbb::Il2Cpp::kClassNameOff, bm_name_p);
+        bm_name_p = byte_mem::Client::UntagUserPtr(bm_name_p);
+    }
     {
         char mpath[64];
         const std::string mp_fmt = DC_STR("/proc/%d/maps");
@@ -5057,36 +4856,26 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
         const std::string s_cs  = DC_STR("libcsharp.so");
         const std::string s_uni = DC_STR("libunity.so");
         std::string line;
-        int rwx_shown = 0;
         while (std::getline(mf, line)) {
             std::istringstream iss(line);
             std::string rng, perms;
             if (!(iss >> rng >> perms)) continue;
-            if (perms.size() < 3 || perms[2] != 'x') continue;
             const size_t dash = rng.find('-');
             if (dash == std::string::npos) continue;
             const uint64_t s = std::strtoull(rng.substr(0, dash).c_str(), nullptr, 16);
             const uint64_t e = std::strtoull(rng.substr(dash + 1).c_str(), nullptr, 16);
-            const bool is_rwx = (perms[1] == 'w');
-            const char* tag = nullptr;
-            if (line.find(s_log) != std::string::npos)      tag = "logic";
-            else if (line.find(s_cs) != std::string::npos)  tag = "csharp";
-            else if (line.find(s_uni) != std::string::npos) tag = "unity";
-            if (tag) {
-                ProbeExecSeg es{ s, e, "", "" };
-                std::snprintf(es.tag, sizeof(es.tag), "%s", tag);
-                std::snprintf(es.perms, sizeof(es.perms), "%s", perms.c_str());
-                exec_segs.push_back(es);
-                std::fprintf(f, "  ExecSeg [%s] %s 0x%llx-0x%llx (sz=0x%llx)\n",
-                             es.tag, es.perms,
-                             static_cast<unsigned long long>(s), static_cast<unsigned long long>(e),
-                             static_cast<unsigned long long>(e - s));
-            } else if (is_rwx && rwx_shown < 8) {
-                std::fprintf(f, "  RWXSeg  %s 0x%llx-0x%llx (sz=0x%llx)\n",
-                             perms.c_str(),
-                             static_cast<unsigned long long>(s), static_cast<unsigned long long>(e),
-                             static_cast<unsigned long long>(e - s));
-                rwx_shown++;
+            if (bm_name_p >= s && bm_name_p < e) { meta_s = s; meta_e = e; }
+            if (perms.size() >= 3 && perms[2] == 'x') {
+                const char* tag = nullptr;
+                if (line.find(s_log) != std::string::npos)      tag = "logic";
+                else if (line.find(s_cs) != std::string::npos)  tag = "csharp";
+                else if (line.find(s_uni) != std::string::npos) tag = "unity";
+                if (tag) {
+                    ProbeExecSeg es{ s, e, "", "" };
+                    std::snprintf(es.tag, sizeof(es.tag), "%s", tag);
+                    std::snprintf(es.perms, sizeof(es.perms), "%s", perms.c_str());
+                    exec_segs.push_back(es);
+                }
             }
         }
     }
@@ -5105,356 +4894,389 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
         std::snprintf(out_buf, out_sz, "raw=0x%llx", static_cast<unsigned long long>(u));
     };
 
-    // 3. Always dump ELF exports of liblogic.so & libcsharp.so + StringPool VMA hits!
-    DumpElfIl2CppExports(cli, "logic",  logic_m.base,  f);
-    DumpElfIl2CppExports(cli, "csharp", csharp_m.base, f);
-    DumpMetadataStringPoolHits(cli, ws.pid, tc.cls_bm, f);
+    // 2. Disassemble il2cpp_method_get_name / param_count / get_param / param_name right from liblogic.so!
+    (void)ScanElfIl2CppExports(cli, "logic", logic_m.base, f);
 
-    // 4. Dump raw Il2CppClass layout of BattleManager & ShowSelfPlayer (exposes exact methods/vtable/MethodInfo offsets!)
-    uint64_t self_show_cls = 0, self_logic_cls = 0;
-    if (IsValidPtr(ws.self_show_ptr))  cli.Read<uint64_t>(ws.self_show_ptr,  self_show_cls);
-    if (IsValidPtr(ws.bot_self_logic)) cli.Read<uint64_t>(ws.bot_self_logic, self_logic_cls);
-    self_show_cls  = byte_mem::Client::UntagUserPtr(self_show_cls);
-    self_logic_cls = byte_mem::Client::UntagUserPtr(self_logic_cls);
-    DumpIl2CppClassRawLayout(cli, "BattleManager",  tc.cls_bm,      exec_segs, f);
-    DumpIl2CppClassRawLayout(cli, "ShowSelfPlayer", self_show_cls,  exec_segs, f);
+    // 3. Dump Raw MethodInfo structs of ShowSelfPlayer & BattleManager (+0x90 methods array!)
+    uint64_t self_show_cls = 0;
+    if (IsValidPtr(ws.self_show_ptr)) {
+        cli.Read<uint64_t>(ws.self_show_ptr, self_show_cls);
+        self_show_cls = byte_mem::Client::UntagUserPtr(self_show_cls);
+    }
+    DumpRawMethodInfosOfClass(cli, "ShowSelfPlayer", self_show_cls, meta_s, meta_e, exec_segs, f);
+    DumpRawMethodInfosOfClass(cli, "BattleManager",  tc.cls_bm,     meta_s, meta_e, exec_segs, f);
 
-    // 5. Multi-class Il2CppMethodLayout calibration (BM, LBM, SBC, SD, SelfShow, SelfLogic, then slot_tables[1..3]!)
-    Il2CppMethodLayout ml{};
-    const uint64_t seed_cls[] = { tc.cls_bm, tc.cls_lbm, tc.cls_sbc, tc.cls_sysdata, self_show_cls, self_logic_cls };
-    for (uint64_t sc : seed_cls) {
-        if (TryCalibrateOnClass(cli, sc, exec_segs, ml, f)) break;
-    }
-    if (!ml.valid) {
-        int tried = 0;
-        for (int s = 1; s < 8 && !ml.valid && tried < 600; ++s) {
-            if (!IsValidPtr(tc.slot_tables[s])) continue;
-            uint64_t raw[128];
-            for (uint32_t idx = 0; idx < 4096U && !ml.valid && tried < 600; idx += 128U) {
-                if (!cli.ReadRaw(tc.slot_tables[s] + static_cast<uint64_t>(idx) * 8ULL, raw, sizeof(raw))) break;
-                for (int k = 0; k < 128 && !ml.valid && tried < 600; ++k) {
-                    if (!IsValidPtr(raw[k])) continue;
-                    tried++;
-                    TryCalibrateOnClass(cli, raw[k], exec_segs, ml, f);
-                }
-            }
-        }
-        if (!ml.valid) {
-            std::fprintf(f, "Il2CppMethodLayout: FAILED across %d sampled classes (see RawClass dumps above)\n", tried);
-        }
-    }
-
-    // 6. Build class scan spans (AssembliesVec preferred, direct slot_tables[1..7] automatic fallback!)
-    struct ImgSpan { uint32_t slot; uint32_t start; uint32_t count; };
-    std::vector<ImgSpan> spans;
-    uint64_t vec_ptr = 0;
-    if (IsValidPtr(logic_m.base) &&
-        cli.Read<uint64_t>(logic_m.base + mlbb::Il2Cpp::kRvaAssembliesVec, vec_ptr) && IsValidPtr(vec_ptr)) {
-        uint64_t bounds[2] = {};
-        if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(vec_ptr), bounds, sizeof(bounds)) &&
-            IsValidPtr(bounds[0]) && IsValidPtr(bounds[1]) && bounds[1] > bounds[0]) {
-            const uint64_t cnt = (byte_mem::Client::UntagUserPtr(bounds[1]) - byte_mem::Client::UntagUserPtr(bounds[0])) / 8ULL;
-            if (cnt >= 1ULL && cnt <= 256ULL) {
-                std::vector<uint64_t> asms(static_cast<size_t>(cnt), 0ULL);
-                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(bounds[0]), asms.data(), static_cast<uint32_t>(cnt * 8ULL))) {
-                    for (uint64_t a : asms) {
-                        if (!IsValidPtr(a)) continue;
-                        uint64_t img = 0;
-                        if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(a), img) || !IsValidPtr(img)) continue;
-                        uint32_t tp[2] = {};
-                        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(img) + mlbb::Il2Cpp::kImageTypeStartOff, tp, sizeof(tp))) continue;
-                        const uint32_t slot = (tp[0] >> 24) & 7U;
-                        const uint32_t lst  = tp[0] & 0x00FFFFFFU;
-                        const uint32_t tcnt = tp[1];
-                        if (tcnt > 0U && tcnt <= 200000U && IsValidPtr(tc.slot_tables[slot])) {
-                            spans.push_back(ImgSpan{ slot, lst, tcnt });
-                        }
-                    }
-                    std::sort(spans.begin(), spans.end(), [](const ImgSpan& a, const ImgSpan& b) { return a.count > b.count; });
-                }
-            }
-        }
-    }
-    if (spans.empty()) {
-        for (uint32_t s = 0; s < 8U; ++s) {
-            if (IsValidPtr(tc.slot_tables[s])) spans.push_back(ImgSpan{ s, 0U, 49152U });
-        }
-        std::fprintf(f, "SplitMetaScan: Using direct slot_tables fallback (%zu slots)\n", spans.size());
-    }
-
-    // 7. Scan classes for: (a) Ctrl/Bridge/KeySkill/Operate classes (ALWAYS!), (b) SendSkillRequest methods (when ml.valid!)
-    struct MatchedMethod {
+    // 4. Direct global-csharp-metadata.dat Header + MethodDefinition + ParameterDefinition + TypeDefinition Parser!
+    struct MetaSendHit {
         std::string cls_name;
         std::string m_name;
-        uint64_t    cls_ptr = 0;
-        uint64_t    mi_ptr  = 0;
-        uint64_t    fn_ptr  = 0;
-        int         prio    = 0;
+        int32_t     local_method_idx = -1;
+        int32_t     global_method_idx = -1;
+        uint16_t    param_cnt = 0;
     };
-    std::vector<MatchedMethod> matches;
-    std::vector<uint64_t> owner_classes;
-    std::vector<std::pair<std::string, uint64_t>> ctrl_classes;
+    std::vector<MetaSendHit> meta_hits;
+    std::vector<uint64_t> str_hit_vas;
 
-    auto inspect_class_methods = [&](uint64_t cls_ptr, const std::string& cls_name, bool want_update_only) {
-        if (!ml.valid || !IsValidPtr(cls_ptr)) return;
-        uint64_t marr = 0;
-        uint16_t mcnt = 0;
-        if (!cli.Read<uint64_t>(cls_ptr + ml.methods_off, marr) || !IsValidPtr(marr)) return;
-        marr = byte_mem::Client::UntagUserPtr(marr);
-        if (ml.mcnt_off != 0U) {
-            cli.Read<uint16_t>(cls_ptr + ml.mcnt_off, mcnt);
-            if (mcnt == 0U || mcnt > 512U) return;
-        } else {
-            mcnt = 96U;
-        }
-        const uint32_t cap = std::min<uint32_t>(mcnt, 256U);
-        std::vector<uint64_t> mptrs(cap, 0ULL);
-        if (!cli.ReadRaw(marr, mptrs.data(), cap * 8U)) return;
-
-        std::vector<uint64_t> valid_mi;
-        valid_mi.reserve(cap);
-        for (uint32_t i = 0; i < cap; ++i) {
-            if (IsValidPtr(mptrs[i])) valid_mi.push_back(byte_mem::Client::UntagUserPtr(mptrs[i]));
-            else if (ml.mcnt_off == 0U) break;
-        }
-        if (valid_mi.empty()) return;
-
-        struct MiniMi { uint64_t fn; uint64_t np; };
-        std::vector<MiniMi> infos(valid_mi.size());
-        std::vector<byte_batch_item> batch;
-        batch.reserve(valid_mi.size() * 2U);
-        for (size_t i = 0; i < valid_mi.size(); ++i) {
-            batch.push_back({ valid_mi[i] + ml.fn_off,   reinterpret_cast<uint64_t>(&infos[i].fn), 8U, 0 });
-            batch.push_back({ valid_mi[i] + ml.name_off, reinterpret_cast<uint64_t>(&infos[i].np), 8U, 0 });
-        }
-        if (!cli.BatchRead(batch)) return;
-
-        for (size_t i = 0; i < valid_mi.size(); ++i) {
-            if (!IsValidUserAddr(infos[i].np)) continue;
-            const std::string mn = ReadCString(cli, infos[i].np, 48);
-            if (mn.empty()) continue;
-
-            int prio = 0;
-            if (want_update_only) {
-                if (mn == "Update" || mn == "LateUpdate" || mn == "FixedUpdate" || mn == "LogicUpdate") prio = 1;
-            } else {
-                if (ContainsCaseInsensitive(mn, "SendSkillRequest")) prio = 3;
-                else if (ContainsCaseInsensitive(mn, "SkillRequest") ||
-                         ContainsCaseInsensitive(mn, "SendUseSkill") ||
-                         ContainsCaseInsensitive(mn, "SendCastSkill") ||
-                         ContainsCaseInsensitive(mn, "CastSkillReq") ||
-                         mn == "SendSkill" || mn == "UseSkill" || mn == "ReleaseSkill") prio = 2;
+    if (meta_s != 0ULL && meta_e > meta_s) {
+        const uint64_t meta_sz = meta_e - meta_s;
+        uint32_t hdr[64] = {};
+        if (cli.ReadRaw(meta_s, hdr, sizeof(hdr))) {
+            std::fprintf(f, "\nGlobalMetadata @0x%llx (sz=0x%llx) sanity=0x%08X ver=%u:\n",
+                         static_cast<unsigned long long>(meta_s), static_cast<unsigned long long>(meta_sz),
+                         hdr[0], hdr[1]);
+            for (int row = 0; row < 48; row += 4) {
+                std::fprintf(f, "  H[+0x%02X]: %08X %08X %08X %08X\n",
+                             row * 4, hdr[row], hdr[row + 1], hdr[row + 2], hdr[row + 3]);
             }
-            if (prio > 0) {
-                if (ml.mcnt_off == 0U) {
-                    uint64_t kp = 0;
-                    if (!cli.Read<uint64_t>(valid_mi[i] + ml.klass_off, kp) ||
-                        byte_mem::Client::UntagUserPtr(kp) != cls_ptr) continue;
-                }
-                matches.push_back(MatchedMethod{
-                    cls_name, mn, cls_ptr, valid_mi[i], byte_mem::Client::UntagUserPtr(infos[i].fn), prio
-                });
-                if (prio == 3) {
-                    if (std::find(owner_classes.begin(), owner_classes.end(), cls_ptr) == owner_classes.end() &&
-                        owner_classes.size() < 8U) {
-                        owner_classes.push_back(cls_ptr);
-                    }
+
+            uint32_t str_off = 0, str_sz = 0;
+            const uint64_t bm_rel = bm_name_p - meta_s;
+            for (int hi = 2; hi + 1 < 48; hi += 2) {
+                const uint32_t o = hdr[hi], s = hdr[hi + 1];
+                if (o > 0U && s > 0x10000U && static_cast<uint64_t>(o) + s <= meta_sz &&
+                    bm_rel >= o && bm_rel < static_cast<uint64_t>(o) + s) {
+                    str_off = o; str_sz = s;
+                    std::fprintf(f, "  Detected StringTable: H[+0x%02X] off=0x%X sz=0x%X (BM_idx=0x%llX)\n",
+                                 hi * 4, str_off, str_sz, static_cast<unsigned long long>(bm_rel - str_off));
+                    break;
                 }
             }
-        }
-    };
 
-    if (ml.valid) {
-        if (IsValidPtr(tc.cls_bm))  inspect_class_methods(tc.cls_bm,  "BattleManager",    true);
-        if (IsValidPtr(tc.cls_sbc)) inspect_class_methods(tc.cls_sbc, "ShowBattleCamera", true);
-        if (IsValidPtr(tc.cls_ubm)) inspect_class_methods(tc.cls_ubm, "UIBattleMgr",      true);
-    }
-
-    {
-        const size_t max_sp = std::min<size_t>(spans.size(), 4U);
-        uint64_t raw[512];
-        for (size_t si = 0; si < max_sp; ++si) {
-            const auto& sp = spans[si];
-            const uint64_t tbl = tc.slot_tables[sp.slot];
-            const uint64_t begin_a = tbl + static_cast<uint64_t>(sp.start) * 8ULL;
-            const uint64_t end_a   = begin_a + static_cast<uint64_t>(sp.count) * 8ULL;
-            int unmapped_pages = 0;
-            for (uint64_t cur = begin_a; cur < end_a; ) {
-                const uint64_t pg_rem  = 0x1000ULL - (cur & 0xFFFULL);
-                const uint64_t chunk_b = std::min<uint64_t>(pg_rem, end_a - cur);
-                const uint32_t n       = static_cast<uint32_t>(chunk_b / 8ULL);
-                const uint64_t raddr   = cur;
-                cur += chunk_b;
-                if (n == 0U || !cli.ReadRaw(raddr, raw, n * 8U)) {
-                    if (++unmapped_pages >= 4) break;
-                    continue;
-                }
-                unmapped_pages = 0;
-
-                std::vector<uint64_t> cls_list;
-                cls_list.reserve(n);
-                for (uint32_t k = 0; k < n; ++k) {
-                    if (IsValidPtr(raw[k])) cls_list.push_back(byte_mem::Client::UntagUserPtr(raw[k]));
-                }
-                if (cls_list.empty()) continue;
-
-                std::vector<uint64_t> nptrs(cls_list.size(), 0ULL);
-                std::vector<byte_batch_item> batch;
-                batch.reserve(cls_list.size());
-                for (size_t i = 0; i < cls_list.size(); ++i) {
-                    batch.push_back({ cls_list[i] + mlbb::Il2Cpp::kClassNameOff, reinterpret_cast<uint64_t>(&nptrs[i]), 8U, 0 });
-                }
-                if (!cli.BatchRead(batch)) continue;
-
-                for (size_t i = 0; i < cls_list.size(); ++i) {
-                    if (batch[i].status != 0 || !IsValidUserAddr(nptrs[i])) continue;
-                    const std::string cn = ReadCString(cli, nptrs[i], 44);
-                    if (cn.empty()) continue;
-
-                    const bool is_ctrl_cand =
-                        cn == "UIBattleMgr" || cn == "BattleBridge" || cn == "UIKeySkill" || cn == "ShowSelfPlayer" ||
-                        ContainsCaseInsensitive(cn, "SkillCtrl") || ContainsCaseInsensitive(cn, "BattleCtrl") ||
-                        ContainsCaseInsensitive(cn, "FightCtrl") || ContainsCaseInsensitive(cn, "OperateCtrl") ||
-                        ContainsCaseInsensitive(cn, "InputCtrl") || ContainsCaseInsensitive(cn, "PlayerCtrl") ||
-                        ContainsCaseInsensitive(cn, "SendSkill") || ContainsCaseInsensitive(cn, "SkillReq") ||
-                        ContainsCaseInsensitive(cn, "LockStep");
-                    if (is_ctrl_cand && ctrl_classes.size() < 48U) {
-                        ctrl_classes.emplace_back(cn, cls_list[i]);
-                    }
-
-                    if (ml.valid && matches.size() < 64U) {
-                        const bool hit = is_ctrl_cand ||
-                            ContainsCaseInsensitive(cn, "Skill")   || ContainsCaseInsensitive(cn, "Battle") ||
-                            ContainsCaseInsensitive(cn, "Ctrl")    || ContainsCaseInsensitive(cn, "Fight")  ||
-                            ContainsCaseInsensitive(cn, "Operate") || ContainsCaseInsensitive(cn, "Player") ||
-                            ContainsCaseInsensitive(cn, "Input")   || ContainsCaseInsensitive(cn, "Sync")   ||
-                            ContainsCaseInsensitive(cn, "Send")    || ContainsCaseInsensitive(cn, "Cast")   ||
-                            ContainsCaseInsensitive(cn, "Action")  || ContainsCaseInsensitive(cn, "Cmd");
-                        if (hit) inspect_class_methods(cls_list[i], cn, false);
-                    }
-                }
-            }
-        }
-    }
-
-    std::fprintf(f, "Ctrl/Bridge/Skill Candidate Classes (%zu):\n", ctrl_classes.size());
-    for (const auto& cc : ctrl_classes) {
-        uint64_t sf = 0, s0 = 0;
-        if (cli.Read<uint64_t>(cc.second + tc.static_off, sf) && IsValidPtr(sf)) {
-            cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(sf), s0);
-        }
-        uint64_t marr = 0;
-        if (ml.valid) cli.Read<uint64_t>(cc.second + ml.methods_off, marr);
-        std::fprintf(f, "  %-32s cls=0x%llx sf=0x%llx s0=0x%llx marr=0x%llx\n",
-                     cc.first.c_str(),
-                     static_cast<unsigned long long>(cc.second),
-                     static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(sf)),
-                     static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(s0)),
-                     static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(marr)));
-    }
-
-    std::sort(matches.begin(), matches.end(), [](const MatchedMethod& a, const MatchedMethod& b) {
-        if (a.prio != b.prio) return a.prio > b.prio;
-        return a.cls_name < b.cls_name;
-    });
-    std::fprintf(f, "Matched Methods (%zu):\n", matches.size());
-    const size_t max_dump = std::min<size_t>(matches.size(), 36U);
-    for (size_t i = 0; i < max_dump; ++i) {
-        const auto& m = matches[i];
-        char rva_buf[48] = {};
-        fmt_fn_rva(m.fn_ptr, rva_buf, sizeof(rva_buf));
-        std::fprintf(f, "  [P%d] %s::%s | cls=0x%llx mi=0x%llx Fn=0x%llx (%s)\n",
-                     m.prio, m.cls_name.c_str(), m.m_name.c_str(),
-                     static_cast<unsigned long long>(m.cls_ptr),
-                     static_cast<unsigned long long>(m.mi_ptr),
-                     static_cast<unsigned long long>(m.fn_ptr), rva_buf);
-
-        if (m.prio >= 3 || (m.prio == 2 && i < 12U)) {
-            uint64_t mi_q[10] = {};
-            if (cli.ReadRaw(m.mi_ptr, mi_q, sizeof(mi_q))) {
-                const uint8_t* mb = reinterpret_cast<const uint8_t*>(mi_q);
-                std::fprintf(f, "       MI[+00..+48]: %016llx %016llx %016llx %016llx %016llx | %016llx %016llx %016llx %016llx %016llx\n",
-                             static_cast<unsigned long long>(mi_q[0]), static_cast<unsigned long long>(mi_q[1]),
-                             static_cast<unsigned long long>(mi_q[2]), static_cast<unsigned long long>(mi_q[3]),
-                             static_cast<unsigned long long>(mi_q[4]), static_cast<unsigned long long>(mi_q[5]),
-                             static_cast<unsigned long long>(mi_q[6]), static_cast<unsigned long long>(mi_q[7]),
-                             static_cast<unsigned long long>(mi_q[8]), static_cast<unsigned long long>(mi_q[9]));
-                std::fprintf(f, "       MI_u8[+38..+4F]:");
-                for (int bi = 0x38; bi < 0x50; ++bi) std::fprintf(f, " %02X", mb[bi]);
-                std::fprintf(f, "\n");
-                for (int pi_slot : { 5, 6 }) {
-                    const uint64_t p_arr = byte_mem::Client::UntagUserPtr(mi_q[pi_slot]);
-                    if (!IsValidPtr(p_arr)) continue;
-                    struct ParamInfo24 { uint64_t name_p; int32_t pos; uint32_t tok; uint64_t type_p; };
-                    ParamInfo24 pis[8]{};
-                    if (!cli.ReadRaw(p_arr, pis, sizeof(pis))) continue;
-                    const std::string pn0 = IsValidUserAddr(pis[0].name_p) ? ReadCString(cli, pis[0].name_p, 32) : "";
-                    if (pis[0].pos == 0 && (IsPrintableIdent(pn0, 1) || IsValidPtr(pis[0].type_p))) {
-                        std::fprintf(f, "       Params(@+0x%02X=0x%llx):", pi_slot * 8, static_cast<unsigned long long>(p_arr));
-                        for (int k = 0; k < 8; ++k) {
-                            if (pis[k].pos != k) break;
-                            const std::string pnk = IsValidUserAddr(pis[k].name_p) ? ReadCString(cli, pis[k].name_p, 24) : "?";
-                            uint32_t ta = 0;
-                            if (IsValidPtr(pis[k].type_p)) cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(pis[k].type_p) + 8ULL, ta);
-                            std::fprintf(f, " [%d]%s(t=0x%02X,a=0x%08X)", k, pnk.c_str(), (ta >> 16) & 0xFFU, ta);
+            const uint64_t scan_s = str_off ? (meta_s + str_off) : meta_s;
+            const uint64_t scan_l = str_off ? static_cast<uint64_t>(str_sz) : std::min<uint64_t>(meta_sz, 32ULL << 20);
+            std::vector<uint32_t> target_name_idxs;
+            std::vector<std::string> target_names;
+            uint32_t update_name_idx = 0xFFFFFFFFU;
+            const uint32_t ch_sz = 65536U;
+            std::vector<char> sbuf(ch_sz + 32U, 0);
+            const char* ndls[4] = { "SendSkillRequest", "SendUseSkill", "CastSkillRequest", "SendSkill" };
+            for (uint64_t off = 0; off < scan_l; off += ch_sz) {
+                const uint32_t nb = static_cast<uint32_t>(std::min<uint64_t>(ch_sz, scan_l - off));
+                if (!cli.ReadRaw(scan_s + off, sbuf.data(), nb)) continue;
+                // Find exact NUL-bounded "Update\0" once for Option A UpPC hook!
+                if (update_name_idx == 0xFFFFFFFFU) {
+                    for (uint32_t p = 1; p + 7 < nb; ++p) {
+                        if (sbuf[p - 1] == '\0' && std::memcmp(sbuf.data() + p, "Update\0", 7) == 0) {
+                            update_name_idx = static_cast<uint32_t>(off + p);
+                            break;
                         }
-                        std::fprintf(f, "\n");
-                        break;
+                    }
+                }
+                for (int ni = 0; ni < 4 && str_hit_vas.size() < 24U; ++ni) {
+                    const size_t nlen = std::strlen(ndls[ni]);
+                    for (uint32_t p = 0; p + nlen < nb && str_hit_vas.size() < 24U; ++p) {
+                        if (sbuf[p] == ndls[ni][0] && std::memcmp(sbuf.data() + p, ndls[ni], nlen) == 0) {
+                            uint32_t a = p;
+                            while (a > 0 && p - a < 32 && sbuf[a - 1] >= 32 && sbuf[a - 1] < 127) --a;
+                            uint32_t b = p + static_cast<uint32_t>(nlen);
+                            while (b < nb && b - a < 64 && sbuf[b] >= 32 && sbuf[b] < 127) ++b;
+                            const uint64_t va = scan_s + off + a;
+                            if (std::find(str_hit_vas.begin(), str_hit_vas.end(), va) == str_hit_vas.end()) {
+                                const std::string full(sbuf.data() + a, b - a);
+                                str_hit_vas.push_back(va);
+                                const uint32_t nidx = static_cast<uint32_t>(va - scan_s);
+                                target_name_idxs.push_back(nidx);
+                                target_names.push_back(full);
+                                std::fprintf(f, "  MetaStr[%zu]: va=0x%llx idx=0x%X '%s'\n",
+                                             str_hit_vas.size() - 1, static_cast<unsigned long long>(va), nidx, full.c_str());
+                            }
+                            p = b;
+                        }
                     }
                 }
             }
-            if (IsValidAddr4(m.fn_ptr)) {
-                uint32_t code[16] = {};
-                if (cli.ReadTextPatch(m.fn_ptr, code, sizeof(code)) || cli.ReadRaw(m.fn_ptr, code, sizeof(code))) {
-                    std::fprintf(f, "       ARM64[0..7] : %08X %08X %08X %08X %08X %08X %08X %08X\n",
-                                 code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
-                    std::fprintf(f, "       ARM64[8..15]: %08X %08X %08X %08X %08X %08X %08X %08X\n",
-                                 code[8], code[9], code[10], code[11], code[12], code[13], code[14], code[15]);
+
+            uint32_t methods_off = 0, methods_sz = 0, method_stride = 0;
+            uint32_t params_off  = 0, params_sz  = 0;
+            uint32_t tdefs_off   = 0, tdefs_sz   = 0, tdef_stride = 0;
+            if (str_off != 0U && !target_name_idxs.empty()) {
+                auto try_methods_hdr = [&](int hi) -> bool {
+                    const uint32_t mo = hdr[hi], ms = hdr[hi + 1];
+                    if (mo < 0x100U || ms < 0x10000U || static_cast<uint64_t>(mo) + ms > meta_sz) return false;
+                    if (mo == str_off) return false;
+                    uint8_t mbuf[512] = {};
+                    if (!cli.ReadRaw(meta_s + mo, mbuf, sizeof(mbuf))) return false;
+                    for (uint32_t st : { 32U, 36U, 40U, 48U }) {
+                        if (ms % st != 0U) continue;
+                        int ok_names = 0;
+                        for (int k = 0; k < 6 && (k + 1) * st <= sizeof(mbuf); ++k) {
+                            uint32_t ni = 0; std::memcpy(&ni, mbuf + k * st, 4);
+                            if (ni < str_sz) {
+                                const std::string s = ReadCString(cli, meta_s + str_off + ni, 40);
+                                if (IsPrintableIdent(s, 2)) ok_names++;
+                            }
+                        }
+                        if (ok_names >= 5) {
+                            methods_off = mo; methods_sz = ms; method_stride = st;
+                            std::fprintf(f, "  Detected MethodDefs: H[+0x%02X] off=0x%X sz=0x%X stride=%u count=%u\n",
+                                         hi * 4, mo, ms, st, ms / st);
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (!try_methods_hdr(12)) {
+                    for (int hi = 8; hi + 1 < 48; hi += 2) {
+                        if (hi != 12 && try_methods_hdr(hi)) break;
+                    }
+                }
+
+                auto try_params_hdr = [&](int hi) -> bool {
+                    const uint32_t po = hdr[hi], ps = hdr[hi + 1];
+                    if (po < 0x100U || ps < 0x1000U || (ps % 12U) != 0U || static_cast<uint64_t>(po) + ps > meta_sz) return false;
+                    if (po == str_off || po == methods_off) return false;
+                    uint32_t pb[24] = {};
+                    if (!cli.ReadRaw(meta_s + po, pb, sizeof(pb))) return false;
+                    int ok = 0;
+                    for (int k = 0; k < 6; ++k) {
+                        const uint32_t ni = pb[k * 3 + 0];
+                        const uint32_t tk = pb[k * 3 + 1];
+                        if (ni < str_sz && (tk >> 24) == 0x08U) ok++;
+                    }
+                    if (ok >= 4) {
+                        params_off = po; params_sz = ps;
+                        std::fprintf(f, "  Detected ParamDefs : H[+0x%02X] off=0x%X sz=0x%X count=%u\n",
+                                     hi * 4, po, ps, ps / 12U);
+                        return true;
+                    }
+                    return false;
+                };
+                for (int hi = 14; hi + 1 < 48; hi += 2) {
+                    if (try_params_hdr(hi)) break;
+                }
+
+                const uint32_t bm_idx = static_cast<uint32_t>(bm_rel - str_off);
+                for (int hi = 32; hi + 1 < 64; hi += 2) {
+                    const uint32_t to = hdr[hi], ts = hdr[hi + 1];
+                    if (to < 0x100U || ts < 0x10000U || static_cast<uint64_t>(to) + ts > meta_sz) continue;
+                    if (to == str_off || to == methods_off || to == params_off) continue;
+                    uint8_t tbuf[512] = {};
+                    if (!cli.ReadRaw(meta_s + to, tbuf, sizeof(tbuf))) continue;
+                    for (uint32_t st : { 88U, 92U, 96U, 100U, 104U, 108U, 112U, 80U, 84U }) {
+                        if (ts % st != 0U) continue;
+                        int ok = 0;
+                        for (int k = 0; k < 4 && (k + 1) * st <= sizeof(tbuf); ++k) {
+                            uint32_t ni = 0; std::memcpy(&ni, tbuf + k * st, 4);
+                            if (ni < str_sz) {
+                                const std::string s = ReadCString(cli, meta_s + str_off + ni, 40);
+                                if (IsPrintableIdent(s, 2)) ok++;
+                            }
+                        }
+                        if (ok >= 3) {
+                            tdefs_off = to; tdefs_sz = ts; tdef_stride = st;
+                            std::fprintf(f, "  Detected TypeDefs  : H[+0x%02X] off=0x%X sz=0x%X stride=%u count=%u (bm_idx=0x%X)\n",
+                                         hi * 4, to, ts, st, ts / st, bm_idx);
+                            break;
+                        }
+                    }
+                    if (tdefs_off) break;
+                }
+
+                if (methods_off && method_stride >= 32U) {
+                    const uint32_t total_m = methods_sz / method_stride;
+                    const uint32_t batch_m = 1024U;
+                    std::vector<uint8_t> mb(batch_m * method_stride, 0U);
+                    for (uint32_t mi = 0; mi < total_m && meta_hits.size() < 24U; mi += batch_m) {
+                        const uint32_t cnt = std::min<uint32_t>(batch_m, total_m - mi);
+                        if (!cli.ReadRaw(meta_s + methods_off + static_cast<uint64_t>(mi) * method_stride,
+                                         mb.data(), cnt * method_stride)) continue;
+                        for (uint32_t j = 0; j < cnt; ++j) {
+                            uint32_t ni = 0;
+                            std::memcpy(&ni, mb.data() + j * method_stride, 4);
+                            bool matched_send = false;
+                            std::string m_lbl;
+                            for (size_t ti = 0; ti < target_name_idxs.size(); ++ti) {
+                                if (ni == target_name_idxs[ti]) { matched_send = true; m_lbl = target_names[ti]; break; }
+                            }
+                            const bool is_upd = (!matched_send && ni == update_name_idx);
+                            if (!matched_send && !is_upd) continue;
+
+                            const uint32_t gidx = mi + j;
+                            const uint8_t* md = mb.data() + j * method_stride;
+                            uint32_t f0[8] = {};
+                            std::memcpy(f0, md, 32);
+                            const int32_t  decl_type = static_cast<int32_t>(f0[1]);
+                            const int32_t  ret_type  = static_cast<int32_t>(f0[2]);
+                            const int32_t  param_st  = static_cast<int32_t>(f0[3]);
+                            const uint32_t token     = f0[5];
+                            const uint16_t flags     = static_cast<uint16_t>(f0[6] & 0xFFFFU);
+                            const uint16_t slot      = static_cast<uint16_t>(f0[7] & 0xFFFFU);
+                            const uint16_t param_cnt = static_cast<uint16_t>((f0[7] >> 16) & 0xFFFFU);
+
+                            std::string owner_cls = "?";
+                            int32_t local_idx = -1;
+                            if (tdefs_off && tdef_stride && decl_type >= 0 &&
+                                static_cast<uint32_t>(decl_type) < (tdefs_sz / tdef_stride)) {
+                                uint32_t td[28] = {};
+                                if (cli.ReadRaw(meta_s + tdefs_off + static_cast<uint64_t>(decl_type) * tdef_stride,
+                                                td, std::min<uint32_t>(tdef_stride, sizeof(td)))) {
+                                    if (td[0] < str_sz) owner_cls = ReadCString(cli, meta_s + str_off + td[0], 48);
+                                    for (int k = 8; k < 20; ++k) {
+                                        if (td[k] <= gidx && gidx < td[k] + 512U) {
+                                            local_idx = static_cast<int32_t>(gidx - td[k]);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (is_upd) {
+                                if (owner_cls != "BattleManager" && owner_cls != "ShowBattleCamera" && owner_cls != "BattleBridge") continue;
+                                m_lbl = "Update";
+                            }
+                            std::fprintf(f, "  >>> META METHOD HIT: %s::%s | gidx=%u localIdx=%d declType=%d retType=%d tok=0x%08X flags=0x%04X slot=%u paramStart=%d paramCnt=%u\n",
+                                         owner_cls.c_str(), m_lbl.c_str(), gidx, local_idx,
+                                         decl_type, ret_type, token, flags, slot, param_st, param_cnt);
+                            if (params_off && param_st >= 0 && param_cnt > 0 && param_cnt <= 16) {
+                                std::fprintf(f, "      Params:");
+                                for (uint16_t pk = 0; pk < param_cnt; ++pk) {
+                                    uint32_t pd[3] = {};
+                                    if (cli.ReadRaw(meta_s + params_off + static_cast<uint64_t>(param_st + pk) * 12ULL, pd, 12)) {
+                                        const std::string pnm = (pd[0] < str_sz) ? ReadCString(cli, meta_s + str_off + pd[0], 32) : "?";
+                                        std::fprintf(f, " [%u]%s(typeIdx=%d,tok=0x%08X)", pk, pnm.c_str(), static_cast<int32_t>(pd[2]), pd[1]);
+                                    }
+                                }
+                                std::fprintf(f, "\n");
+                            }
+                            meta_hits.push_back(MetaSendHit{ owner_cls, m_lbl, local_idx, static_cast<int32_t>(gidx), param_cnt });
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 8. Live Ctrl/Bridge/Skill Object Hunt on BM, LBM, LocalPlayer, SelfLogic (works even if ml.valid == false!)
-    std::fprintf(f, "Live Ctrl/Skill/Bridge Object Fields:\n");
-    auto dump_interesting_fields = [&](const char* root_lbl, uint64_t root_obj, uint32_t max_off) {
-        if (!IsValidPtr(root_obj)) return;
-        root_obj = byte_mem::Client::UntagUserPtr(root_obj);
-        const uint32_t nq = std::min<uint32_t>(max_off / 8U, 320U);
-        std::vector<uint64_t> q(nq, 0ULL);
-        for (uint32_t done = 0; done < nq; done += 64U) {
-            const uint32_t ch = std::min<uint32_t>(64U, nq - done);
-            if (!cli.ReadRaw(root_obj + static_cast<uint64_t>(done) * 8ULL, q.data() + done, ch * 8U)) break;
-        }
-        int shown = 0;
-        for (uint32_t i = 2U; i < nq && shown < 20; ++i) {
-            if (!IsValidPtr(q[i])) continue;
-            const uint64_t p = byte_mem::Client::UntagUserPtr(q[i]);
-            uint64_t k = 0;
-            if (!cli.Read<uint64_t>(p, k) || !IsValidPtr(k)) continue;
-            k = byte_mem::Client::UntagUserPtr(k);
-            const std::string cn = ReadObjClassName(cli, p);
-            if (cn.empty()) continue;
-            bool is_owner = (std::find(owner_classes.begin(), owner_classes.end(), k) != owner_classes.end());
-            const bool interesting = is_owner ||
-                ContainsCaseInsensitive(cn, "Ctrl") || ContainsCaseInsensitive(cn, "Bridge") ||
-                ContainsCaseInsensitive(cn, "KeySkill") || ContainsCaseInsensitive(cn, "Operate") ||
-                ContainsCaseInsensitive(cn, "Send") || ContainsCaseInsensitive(cn, "Sync") ||
-                ContainsCaseInsensitive(cn, "Input") || ContainsCaseInsensitive(cn, "SkillComp");
-            if (interesting) {
-                std::fprintf(f, "  %s+0x%03X -> 0x%llx Class='%s' cls=0x%llx%s\n",
-                             root_lbl, i * 8U,
-                             static_cast<unsigned long long>(p), cn.c_str(),
-                             static_cast<unsigned long long>(k),
-                             is_owner ? " [OWNER_HIT]" : "");
-                shown++;
+    // 5. Find live Il2CppClass* for every discovered owner class + BattleManager / BattleBridge / UIBattleMgr / UIKeySkill / ShowSelfPlayer
+    std::vector<std::pair<std::string, uint64_t>> resolved_classes;
+    auto want_cls_name = [&](const std::string& cn) -> bool {
+        if (cn == "BattleBridge" || cn == "UIBattleMgr" || cn == "UIKeySkill" || cn == "ShowSelfPlayer" || cn == "BattleManager") return true;
+        for (const auto& mh : meta_hits) if (cn == mh.cls_name) return true;
+        return false;
+    };
+
+    for (uint32_t s = 0; s < 8U; ++s) {
+        if (!IsValidPtr(tc.slot_tables[s])) continue;
+        uint64_t raw[512];
+        int unmapped = 0;
+        for (uint32_t idx = 0; idx < 49152U; idx += 512U) {
+            if (!cli.ReadRaw(tc.slot_tables[s] + static_cast<uint64_t>(idx) * 8ULL, raw, sizeof(raw))) {
+                if (++unmapped >= 4) break;
+                continue;
+            }
+            unmapped = 0;
+            std::vector<uint64_t> cls_list;
+            cls_list.reserve(512);
+            for (int k = 0; k < 512; ++k) if (IsValidPtr(raw[k])) cls_list.push_back(byte_mem::Client::UntagUserPtr(raw[k]));
+            if (cls_list.empty()) continue;
+
+            std::vector<uint64_t> nptrs(cls_list.size(), 0ULL);
+            std::vector<byte_batch_item> batch;
+            batch.reserve(cls_list.size());
+            for (size_t i = 0; i < cls_list.size(); ++i) {
+                batch.push_back({ cls_list[i] + mlbb::Il2Cpp::kClassNameOff, reinterpret_cast<uint64_t>(&nptrs[i]), 8U, 0 });
+            }
+            if (!cli.BatchRead(batch)) continue;
+            for (size_t i = 0; i < cls_list.size(); ++i) {
+                if (batch[i].status != 0 || !IsValidUserAddr(nptrs[i])) continue;
+                const std::string cn = ReadCString(cli, nptrs[i], 48);
+                if (want_cls_name(cn)) {
+                    bool dup = false;
+                    for (const auto& rc : resolved_classes) if (rc.second == cls_list[i]) { dup = true; break; }
+                    if (!dup) resolved_classes.emplace_back(cn, cls_list[i]);
+                }
             }
         }
-    };
-    dump_interesting_fields("BM",          ws.bm_inst,        0x480U);
-    dump_interesting_fields("LBM",         ws.lbm_inst,       0x480U);
-    dump_interesting_fields("LocalPlayer", ws.self_show_ptr,  0xA00U);
-    dump_interesting_fields("SelfLogic",   ws.bot_self_logic, 0x600U);
+    }
+
+    // 6. For every resolved owner class: dump static_fields (+0x00..+0x80), MethodInfo[localIdx], Fn + ARM64[0..23]!
+    std::fprintf(f, "\nResolved Owner / Bridge Classes (%zu):\n", resolved_classes.size());
+    std::vector<uint64_t> hunt_classes;
+    for (const auto& rc : resolved_classes) {
+        const uint64_t cls = rc.second;
+        uint64_t sf = 0, marr = 0;
+        uint16_t mcnt = 0;
+        cli.Read<uint64_t>(cls + tc.static_off, sf);
+        cli.Read<uint64_t>(cls + 0x90ULL, marr);
+        cli.Read<uint16_t>(cls + 0x100ULL, mcnt);
+        sf   = byte_mem::Client::UntagUserPtr(sf);
+        marr = byte_mem::Client::UntagUserPtr(marr);
+        std::fprintf(f, "  CLASS '%s' cls=0x%llx sf=0x%llx marr=0x%llx mcnt=%u\n",
+                     rc.first.c_str(), static_cast<unsigned long long>(cls),
+                     static_cast<unsigned long long>(sf), static_cast<unsigned long long>(marr), mcnt);
+        if (IsValidPtr(sf)) {
+            uint64_t sfq[16] = {};
+            if (cli.ReadRaw(sf, sfq, sizeof(sfq))) {
+                for (int k = 0; k < 16; ++k) {
+                    if (!IsValidPtr(sfq[k])) continue;
+                    const uint64_t o = byte_mem::Client::UntagUserPtr(sfq[k]);
+                    const std::string ocn = ReadObjClassName(cli, o);
+                    if (!ocn.empty()) {
+                        std::fprintf(f, "    sf+0x%02X -> 0x%llx ('%s')\n", k * 8, static_cast<unsigned long long>(o), ocn.c_str());
+                    }
+                }
+            }
+        }
+        if (rc.first == "BattleBridge" || rc.first == "UIKeySkill") {
+            DumpRawMethodInfosOfClass(cli, rc.first.c_str(), cls, meta_s, meta_e, exec_segs, f);
+        }
+
+        for (const auto& mh : meta_hits) {
+            if (mh.cls_name != rc.first) continue;
+            if (mh.m_name != "Update") hunt_classes.push_back(cls);
+            if (!IsValidPtr(marr) || mh.local_method_idx < 0 || mh.local_method_idx >= static_cast<int32_t>(mcnt)) continue;
+            uint64_t mi = 0;
+            if (!cli.Read<uint64_t>(marr + static_cast<uint64_t>(mh.local_method_idx) * 8ULL, mi) || !IsValidPtr(mi)) continue;
+            mi = byte_mem::Client::UntagUserPtr(mi);
+            uint64_t fn = 0, inv = 0;
+            cli.Read<uint64_t>(mi + 0x00ULL, fn);
+            cli.Read<uint64_t>(mi + 0x08ULL, inv);
+            fn  = byte_mem::Client::UntagUserPtr(fn);
+            inv = byte_mem::Client::UntagUserPtr(inv);
+            char rva_b[48] = {};
+            fmt_fn_rva(fn, rva_b, sizeof(rva_b));
+            std::fprintf(f, "    >>> LIVE FN %s::%s (idx=%d/%u): mi=0x%llx Fn=0x%llx (%s) inv=0x%llx\n",
+                         rc.first.c_str(), mh.m_name.c_str(), mh.local_method_idx, mcnt,
+                         static_cast<unsigned long long>(mi), static_cast<unsigned long long>(fn), rva_b,
+                         static_cast<unsigned long long>(inv));
+            DumpArm64Words(cli, "      FN_ARM64", fn, 24, f, false);
+        }
+    }
+
+    // 7. Live Ctrl (`this`) Pointer Hunt across BM, LBM, LocalPlayer, SelfLogic
+    if (!hunt_classes.empty()) {
+        std::fprintf(f, "\nLive Ctrl (`this`) Hunt for SendSkillRequest Owner(s):\n");
+        auto hunt_root = [&](const char* rlbl, uint64_t robj, uint32_t max_off) {
+            if (!IsValidPtr(robj)) return;
+            robj = byte_mem::Client::UntagUserPtr(robj);
+            uint64_t rk = 0;
+            if (cli.Read<uint64_t>(robj, rk)) {
+                rk = byte_mem::Client::UntagUserPtr(rk);
+                if (std::find(hunt_classes.begin(), hunt_classes.end(), rk) != hunt_classes.end()) {
+                    std::fprintf(f, "  CTRL DIRECT: %s = 0x%llx ('%s')\n", rlbl, static_cast<unsigned long long>(robj), ReadObjClassName(cli, robj).c_str());
+                }
+            }
+            const uint32_t nq = std::min<uint32_t>(max_off / 8U, 320U);
+            std::vector<uint64_t> q(nq, 0ULL);
+            for (uint32_t done = 0; done < nq; done += 64U) {
+                const uint32_t ch = std::min<uint32_t>(64U, nq - done);
+                if (!cli.ReadRaw(robj + static_cast<uint64_t>(done) * 8ULL, q.data() + done, ch * 8U)) break;
+            }
+            for (uint32_t i = 2U; i < nq; ++i) {
+                if (!IsValidPtr(q[i])) continue;
+                const uint64_t p = byte_mem::Client::UntagUserPtr(q[i]);
+                uint64_t k = 0;
+                if (!cli.Read<uint64_t>(p, k) || !IsValidPtr(k)) continue;
+                k = byte_mem::Client::UntagUserPtr(k);
+                if (std::find(hunt_classes.begin(), hunt_classes.end(), k) != hunt_classes.end()) {
+                    std::fprintf(f, "  CTRL FIELD : %s+0x%03X -> 0x%llx ('%s')\n",
+                                 rlbl, i * 8U, static_cast<unsigned long long>(p), ReadObjClassName(cli, p).c_str());
+                }
+            }
+        };
+        hunt_root("BM",          ws.bm_inst,        0x480U);
+        hunt_root("LBM",         ws.lbm_inst,       0x480U);
+        hunt_root("LocalPlayer", ws.self_show_ptr,  0xA00U);
+        hunt_root("SelfLogic",   ws.bot_self_logic, 0x600U);
+    }
 }
 
 // Practice-Mode Diagnostic Dumper (Manual Trigger Only)
@@ -5466,7 +5288,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.9b) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.9c) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -9035,7 +8857,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.9b · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.9c · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
