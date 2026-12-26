@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.9i External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.9j External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -4776,7 +4776,7 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                                       const MlbbTypeCache& tc, const ModuleMaps& logic_m,
                                       const ModuleMaps& csharp_m, const ModuleMaps& unity_m, FILE* f) {
     if (!f || ws.pid <= 0) return;
-    std::fprintf(f, "\n=== Stage 4.9i Internal Ling (No-Touch) Exact ABI & CodeGen MethodPointers Resolver ===\n");
+    std::fprintf(f, "\n=== Stage 4.9j Internal Ling (No-Touch) Exact ABI & CodeGen MethodPointers Resolver ===\n");
     std::fprintf(f, "DriverCaps: HasTextPatch=%d\n", cli.HasTextPatch() ? 1 : 0);
 
     // 1. UnityMain TID + Exec segments + global-csharp-metadata.dat VMA
@@ -4842,7 +4842,7 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                     std::snprintf(es.perms, sizeof(es.perms), "%s", perms.c_str());
                     exec_segs.push_back(es);
                 }
-            } else if (perms.size() >= 1 && perms[0] == 'r' && (e - s) <= (64ULL << 20)) {
+            } else if (perms.size() >= 1 && perms[0] == 'r' && (e - s) <= (128ULL << 20)) {
                 const char* dtag = nullptr;
                 if (line.find(s_cs) != std::string::npos)       dtag = "csharp";
                 else if (line.find(s_log) != std::string::npos) dtag = "logic";
@@ -5162,7 +5162,8 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
     auto want_cls_name = [&](const std::string& cn) -> bool {
         if (cn == "BattleReceiveMessage" || cn == "CommonAttackOmniDirectional_New" ||
             cn == "KeySkillContinuous" || cn == "BattleBridge" || cn == "UIKeySkill" ||
-            cn == "UIBattleMgr" || cn == "ShowSkillComp" || cn == "LogicSkillComp") return true;
+            cn == "UIBattleMgr" || cn == "ShowSkillComp" || cn == "LogicSkillComp" ||
+            cn == "OperType_Battle_CastSkill") return true;
         for (const auto& oc : discovered_owner_cls) if (cn == oc) return true;
         return false;
     };
@@ -5210,6 +5211,8 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                  resolved_classes.size(), cls_methods_off, mi_cls_off, mi_params_off);
     std::vector<uint64_t> hunt_classes;
     uint64_t uibattle_inst = 0;
+    uint64_t verify_upd_fn = 0;
+    uint32_t verify_upd_tok = 0;
 
     for (const auto& rc : resolved_classes) {
         const uint64_t cls = rc.second;
@@ -5236,6 +5239,29 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                                      si * 8, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(sfq[si])), scn.c_str());
                         if (rc.first == "UIBattleMgr" && scn == "UIBattleMgr") uibattle_inst = byte_mem::Client::UntagUserPtr(sfq[si]);
                     }
+                }
+            }
+        }
+        if (rc.first == "OperType_Battle_CastSkill") {
+            uint64_t ocq[24] = {};
+            if (ReadDiagMem(cli, cls, ocq, sizeof(ocq))) {
+                for (uint32_t fi = 13U; fi < 20U; ++fi) {
+                    if (!IsValidPtr(ocq[fi])) continue;
+                    uint64_t f0[4] = {};
+                    if (!ReadDiagMem(cli, ocq[fi], f0, sizeof(f0)) || byte_mem::Client::UntagUserPtr(f0[2]) != cls) continue;
+                    const uint64_t farr = byte_mem::Client::UntagUserPtr(ocq[fi]);
+                    std::fprintf(f, "    OperType_Battle_CastSkill fields@+0x%X = 0x%llx:\n", fi * 8U, static_cast<unsigned long long>(farr));
+                    for (uint32_t fk = 0; fk < 48U; ++fk) {
+                        uint64_t fe[4] = {};
+                        if (!ReadDiagMem(cli, farr + static_cast<uint64_t>(fk) * 32ULL, fe, sizeof(fe))) break;
+                        if (byte_mem::Client::UntagUserPtr(fe[2]) != cls) break;
+                        const std::string fnm = IsValidUserAddr(fe[0]) ? ReadCString(cli, fe[0], 40) : "";
+                        const int32_t foff = static_cast<int32_t>(fe[3] & 0xFFFFFFFFULL);
+                        uint8_t ftb[16] = {}; const char* ftn = "?";
+                        if (IsValidPtr(fe[1]) && ReadDiagMem(cli, fe[1], ftb, 16)) ftn = Il2CppTypeEnumName(ftb[10]);
+                        std::fprintf(f, "      +0x%02X %-6s '%s'\n", foff, ftn, fnm.c_str());
+                    }
+                    break;
                 }
             }
         }
@@ -5372,8 +5398,11 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
             params_ptr = byte_mem::Client::UntagUserPtr(params_ptr);
             char rva_b[48] = {};
             fmt_fn_rva(fn, rva_b, sizeof(rva_b));
-            std::fprintf(f, "    >>> LIVE FN %s::%s (idx=%u nidx=0x%08X flg=0x%04X(%s) pcnt=%u): mi=0x%llx Fn=0x%llx (%s)\n",
-                         rc.first.c_str(), mname.c_str(), idx, mi_nidx, mflags,
+            uint32_t mi_tok = 0;
+            std::memcpy(&mi_tok, mb + 0x40, 4);
+            if (rc.first == "BattleManager" && mname == "Update") { verify_upd_fn = fn; verify_upd_tok = mi_tok; }
+            std::fprintf(f, "    >>> LIVE FN %s::%s (idx=%u tok=0x%08X nidx=0x%08X flg=0x%04X(%s) pcnt=%u): mi=0x%llx Fn=0x%llx (%s)\n",
+                         rc.first.c_str(), mname.c_str(), idx, mi_tok, mi_nidx, mflags,
                          (mflags & 0x0010U) ? "STATIC" : "INST", pcnt,
                          static_cast<unsigned long long>(mi), static_cast<unsigned long long>(fn), rva_b);
 
@@ -5461,21 +5490,26 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
         hunt_root("UIBattleMgr",   uibattle_inst,     0x400U);
     }
 
-    // 8. Exact Il2CppCodeGenModule::methodPointers[] Resolver (resolves non-lazy AOT methods like NewSendSkillBattleOperData & SendSkillRequest!)
-    if (IsValidPtr(anchor_fn0) && IsValidPtr(anchor_fn1) && (anchor_tok0 & 0x00FFFFFFU) > 0U && !md_hit_recs.empty()) {
-        std::fprintf(f, "\n=== Step 8: CodeGenModule methodPointers[] Exact AOT Resolution ===\n");
+    // 8. Exact Il2CppCodeGenModule::methodPointers[] Resolver (4-byte ARM64 alignment safe!)
+    std::fprintf(f, "\n=== Step 8: CodeGenModule methodPointers[] Exact AOT Resolution ===\n");
+    if (IsValidAddr4(anchor_fn0) && IsValidAddr4(anchor_fn1) && (anchor_tok0 & 0x00FFFFFFU) > 0U && !md_hit_recs.empty()) {
         const uint32_t a0_rid  = anchor_tok0 & 0x00FFFFFFU;
         const uint32_t a0_gidx = (meta_s != 0ULL && methods_off > 0U && anchor_md0 >= meta_s + methods_off)
             ? static_cast<uint32_t>((anchor_md0 - (meta_s + methods_off)) / 32ULL) : 0U;
-        std::fprintf(f, "Anchor: tok0=0x%08X(rid=%u,gidx=%u) fn0=0x%llx | tok1=0x%08X fn1=0x%llx | dataSegs=%zu\n",
-                     anchor_tok0, a0_rid, a0_gidx, static_cast<unsigned long long>(anchor_fn0),
-                     anchor_tok1, static_cast<unsigned long long>(anchor_fn1), data_segs.size());
+        const uint32_t rva0_u32 = (csharp_m.base != 0ULL && anchor_fn0 > csharp_m.base) ? static_cast<uint32_t>(anchor_fn0 - csharp_m.base) : 0U;
+        const uint32_t rva1_u32 = (csharp_m.base != 0ULL && anchor_fn1 > csharp_m.base) ? static_cast<uint32_t>(anchor_fn1 - csharp_m.base) : 0U;
+        std::fprintf(f, "Anchor: tok0=0x%08X(rid=%u,gidx=%u) fn0=0x%llx(rva=0x%X) | tok1=0x%08X fn1=0x%llx(rva=0x%X) | dataSegs=%zu\n",
+                     anchor_tok0, a0_rid, a0_gidx, static_cast<unsigned long long>(anchor_fn0), rva0_u32,
+                     anchor_tok1, static_cast<unsigned long long>(anchor_fn1), rva1_u32, data_segs.size());
 
         uint64_t mp_hit_addr = 0ULL;
         const char* mp_hit_tag = "";
+        bool mp_is_u32_rva = false;
         std::vector<uint64_t> scan_buf(8192U, 0ULL); // 64KB chunks
         for (const auto& ds : data_segs) {
             if (mp_hit_addr != 0ULL) break;
+            uint64_t prev_q = 0ULL;
+            uint32_t prev_d = 0U;
             for (uint64_t cur = ds.s; cur < ds.e && mp_hit_addr == 0ULL; cur += 65536ULL) {
                 const uint32_t nb = static_cast<uint32_t>(std::min<uint64_t>(65536ULL, ds.e - cur));
                 if (nb < 16U) break;
@@ -5486,35 +5520,78 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                     ok = (::syscall(__NR_process_vm_readv, ws.pid, &liv, 1UL, &riv, 1UL, 0UL) == static_cast<ssize_t>(nb));
                 }
                 if (!ok) ok = ReadDiagMem(cli, cur, scan_buf.data(), nb);
-                if (!ok) continue;
+                if (!ok) { prev_q = 0ULL; prev_d = 0U; continue; }
+
                 const uint32_t nq = nb / 8U;
+                if (prev_q == anchor_fn0 && byte_mem::Client::UntagUserPtr(scan_buf[0]) == anchor_fn1) {
+                    mp_hit_addr = cur - 8ULL; mp_hit_tag = ds.tag; mp_is_u32_rva = false; break;
+                }
                 for (uint32_t k = 0U; k + 1U < nq; ++k) {
                     if (byte_mem::Client::UntagUserPtr(scan_buf[k]) == anchor_fn0 &&
                         byte_mem::Client::UntagUserPtr(scan_buf[k + 1U]) == anchor_fn1) {
                         mp_hit_addr = cur + static_cast<uint64_t>(k) * 8ULL;
                         mp_hit_tag  = ds.tag;
+                        mp_is_u32_rva = false;
                         break;
                     }
+                }
+                if (mp_hit_addr != 0ULL) break;
+                prev_q = byte_mem::Client::UntagUserPtr(scan_buf[nq - 1U]);
+
+                if (rva0_u32 != 0U && rva1_u32 != 0U) {
+                    const uint32_t* d32 = reinterpret_cast<const uint32_t*>(scan_buf.data());
+                    const uint32_t nd = nb / 4U;
+                    if (prev_d == rva0_u32 && d32[0] == rva1_u32) {
+                        mp_hit_addr = cur - 4ULL; mp_hit_tag = ds.tag; mp_is_u32_rva = true; break;
+                    }
+                    for (uint32_t k = 0U; k + 1U < nd; ++k) {
+                        if (d32[k] == rva0_u32 && d32[k + 1U] == rva1_u32) {
+                            mp_hit_addr = cur + static_cast<uint64_t>(k) * 4ULL;
+                            mp_hit_tag  = ds.tag;
+                            mp_is_u32_rva = true;
+                            break;
+                        }
+                    }
+                    prev_d = d32[nd - 1U];
                 }
             }
         }
 
         if (mp_hit_addr != 0ULL) {
-            const uint64_t mp_base_rid  = mp_hit_addr - static_cast<uint64_t>(a0_rid - 1U) * 8ULL;
-            const uint64_t mp_base_gidx = (a0_gidx > 0U) ? (mp_hit_addr - static_cast<uint64_t>(a0_gidx) * 8ULL) : 0ULL;
-            std::fprintf(f, "FOUND methodPointers hit @0x%llx (%s)! base_rid=0x%llx base_gidx=0x%llx\n",
+            const uint64_t elem_sz      = mp_is_u32_rva ? 4ULL : 8ULL;
+            const uint64_t mp_base_rid  = mp_hit_addr - static_cast<uint64_t>(a0_rid - 1U) * elem_sz;
+            const uint64_t mp_base_gidx = (a0_gidx > 0U) ? (mp_hit_addr - static_cast<uint64_t>(a0_gidx) * elem_sz) : 0ULL;
+            auto read_mp_fn = [&](uint64_t base_a, uint64_t idx_v) -> uint64_t {
+                if (base_a == 0ULL) return 0ULL;
+                if (mp_is_u32_rva) {
+                    uint32_t rv = 0U;
+                    if (!ReadDiagT<uint32_t>(cli, base_a + idx_v * 4ULL, rv) || rv == 0U) return 0ULL;
+                    return csharp_m.base + rv;
+                }
+                uint64_t p = 0ULL;
+                ReadDiagT<uint64_t>(cli, base_a + idx_v * 8ULL, p);
+                return byte_mem::Client::UntagUserPtr(p);
+            };
+
+            bool rid_verified = false;
+            if (IsValidAddr4(verify_upd_fn) && (verify_upd_tok & 0x00FFFFFFU) > 0U) {
+                const uint64_t chk = read_mp_fn(mp_base_rid, static_cast<uint64_t>((verify_upd_tok & 0x00FFFFFFU) - 1U));
+                rid_verified = (chk == verify_upd_fn);
+                std::fprintf(f, "CrossCheck BM::Update (tok=0x%08X): expected=0x%llx got_rid=0x%llx -> %s\n",
+                             verify_upd_tok, static_cast<unsigned long long>(verify_upd_fn),
+                             static_cast<unsigned long long>(chk), rid_verified ? "EXACT MATCH!" : "MISMATCH");
+            }
+            std::fprintf(f, "FOUND methodPointers hit @0x%llx (%s, fmt=%s)! base_rid=0x%llx base_gidx=0x%llx\n",
                          static_cast<unsigned long long>(mp_hit_addr), mp_hit_tag,
+                         mp_is_u32_rva ? "u32_rva" : "u64_ptr",
                          static_cast<unsigned long long>(mp_base_rid),
                          static_cast<unsigned long long>(mp_base_gidx));
 
             for (size_t i = 0; i < md_hit_recs.size(); ++i) {
                 const auto& h = md_hit_recs[i];
                 const uint32_t rid = h.token & 0x00FFFFFFU;
-                uint64_t fn_rid = 0ULL, fn_gidx = 0ULL;
-                if (rid > 0U) ReadDiagT<uint64_t>(cli, mp_base_rid + static_cast<uint64_t>(rid - 1U) * 8ULL, fn_rid);
-                if (mp_base_gidx != 0ULL) ReadDiagT<uint64_t>(cli, mp_base_gidx + static_cast<uint64_t>(h.gidx) * 8ULL, fn_gidx);
-                fn_rid  = byte_mem::Client::UntagUserPtr(fn_rid);
-                fn_gidx = byte_mem::Client::UntagUserPtr(fn_gidx);
+                const uint64_t fn_rid  = (rid > 0U) ? read_mp_fn(mp_base_rid, static_cast<uint64_t>(rid - 1U)) : 0ULL;
+                const uint64_t fn_gidx = (mp_base_gidx != 0ULL) ? read_mp_fn(mp_base_gidx, static_cast<uint64_t>(h.gidx)) : 0ULL;
                 const bool ok_rid  = AddrInExecSegs(fn_rid, exec_segs);
                 const bool ok_gidx = AddrInExecSegs(fn_gidx, exec_segs);
                 char rva_r[48] = {}, rva_g[48] = {};
@@ -5533,8 +5610,17 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                 }
             }
         } else {
-            std::fprintf(f, "methodPointers pair not found in %zu data segments\n", data_segs.size());
+            std::fprintf(f, "methodPointers pair NOT found in %zu data segments:\n", data_segs.size());
+            for (const auto& ds : data_segs) {
+                std::fprintf(f, "  seg %s %s 0x%llx-0x%llx (%.1fMB)\n", ds.tag, ds.perms,
+                             static_cast<unsigned long long>(ds.s), static_cast<unsigned long long>(ds.e),
+                             static_cast<double>(ds.e - ds.s) / (1024.0 * 1024.0));
+            }
         }
+    } else {
+        std::fprintf(f, "Step 8 skipped: fn0=0x%llx fn1=0x%llx tok0=0x%08X hits=%zu\n",
+                     static_cast<unsigned long long>(anchor_fn0), static_cast<unsigned long long>(anchor_fn1),
+                     anchor_tok0, md_hit_recs.size());
     }
 }
 
@@ -5547,7 +5633,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.9i) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.9j) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -9116,7 +9202,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.9i · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.9j · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
