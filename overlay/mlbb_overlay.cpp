@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.8 External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.9 External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -2232,6 +2232,43 @@ static HeroCooldowns ReadHeroCooldowns(const byte_mem::Client& cli, uint64_t her
     return out;
 }
 
+// Instant Logic-layer Ling S2 cooldown reader (LBM -> RealSelfPlayer -> SkillComp+0xD8 -> Dict+0x18: keys 8420 & 8425)
+static bool ReadLogicLingS2Cd(const byte_mem::Client& cli, uint64_t lbm, uint32_t frame_ms, float& out_s2_sec) {
+    if (!IsValidPtr(lbm) || frame_ms == 0U) return false;
+    uint64_t self_logic = 0, lsc = 0, lcd = 0, dic = 0, ents = 0;
+    int32_t cnt = 0;
+    if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lbm) + mlbb::LogicBattleManager::kRealSelfPlayer, self_logic) || !IsValidPtr(self_logic)) return false;
+    if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(self_logic) + mlbb::LogicFighter::kSkillComp, lsc) || !IsValidPtr(lsc)) return false;
+    if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lsc) + mlbb::LogicSkillComp::kCoolDownComp, lcd) || !IsValidPtr(lcd)) return false;
+    if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lcd) + 0x18ULL, dic) || !IsValidPtr(dic)) return false;
+    dic = byte_mem::Client::UntagUserPtr(dic);
+    if (!cli.Read<uint64_t>(dic + 0x18ULL, ents) || !IsValidPtr(ents)) return false;
+    if (!cli.Read<int32_t>(dic + 0x20ULL, cnt) || cnt <= 0) return false;
+    const int n = std::min<int>(cnt, 24);
+    struct DictEnt24 { int32_t hc; int32_t next; int32_t key; int32_t pad; uint64_t val; };
+    DictEnt24 raw_ents[24];
+    if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(ents) + 0x20ULL, raw_ents, static_cast<uint32_t>(n * 24))) return false;
+    bool found = false;
+    float best_rem = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        if (raw_ents[i].hc < 0 || !IsValidPtr(raw_ents[i].val)) continue;
+        if (raw_ents[i].key != 8420 && raw_ents[i].key != 8425) continue;
+        uint32_t cf[4] = {};
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(raw_ents[i].val) + 0x10ULL, cf, sizeof(cf))) continue;
+        float rem_s = 0.0f;
+        if (cf[1] > 0U && cf[1] <= 300000U && cf[3] > 0U && frame_ms >= cf[3]) {
+            const uint64_t end_ms = static_cast<uint64_t>(cf[3]) + static_cast<uint64_t>(cf[1]);
+            if (end_ms > static_cast<uint64_t>(frame_ms)) rem_s = static_cast<float>(end_ms - static_cast<uint64_t>(frame_ms)) * 0.001f;
+        }
+        if (!found || raw_ents[i].key == 8420) {
+            best_rem = rem_s;
+            found = true;
+        }
+    }
+    if (found) out_s2_sec = best_rem;
+    return found;
+}
+
 // =========================================================================
 // Hero/Spell Tables + Smooth Pos + Auto Ling Sword Tracker (Zero Hooks!)
 // =========================================================================
@@ -2392,18 +2429,15 @@ struct LingSwordTracker {
     int64_t        latched_at_ms       = 0;
     int64_t        latched_expire_ms   = 0;
     byte_mem::Vec3 latched_center{};
-    int            pending_latch_idx      = -1;
-    int64_t        pending_latch_ms       = 0;
+    int            pending_latch_idx    = -1;
+    int64_t        pending_latch_ms     = 0;
     byte_mem::Vec3 pending_latch_from{};
-    byte_mem::Vec3 pending_spd_ref_pos{};
-    int64_t        pending_spd_ref_ms     = 0;
-    float          pending_min_dist       = 99.0f;
-    bool           pending_dash_started   = false;
-    bool           pending_hit_sword      = false;
-    bool           pending_used_override  = false;
-    int            pending_ovr_refunds    = 0;
-    int64_t        pending_last_fast_ms   = 0;
-    int64_t        pickup_settle_until    = 0; // Brief 15ms deceleration tail after true landing so Dash #N+1 aims from stopped spot!
+    byte_mem::Vec3 pending_last_pos{};
+    float          pending_min_dist     = 99.0f;
+    bool           pending_dash_started = false;
+    bool           pending_hit_sword    = false;
+    int64_t        pending_last_move_ms = 0;
+    int64_t        pickup_settle_until  = 0; // Brief 22ms deceleration tail after true landing so Dash #N+1 aims from 100% stopped spot!
     std::string    latched_src_tag     = "MEM (8451)";
     std::string    last_latch_summary;
 
@@ -2443,16 +2477,14 @@ struct LingSwordTracker {
     void ClearLatched() {
         latched_count = 0;
         latched_active = false;
-        latched_at_ms = latched_expire_ms = pending_latch_ms = pending_spd_ref_ms = pending_last_fast_ms = pickup_settle_until = 0;
+        latched_at_ms = latched_expire_ms = pending_latch_ms = pending_last_move_ms = pickup_settle_until = 0;
         pending_latch_idx = -1;
         pending_min_dist = 99.0f;
         pending_dash_started = false;
         pending_hit_sword = false;
-        pending_used_override = false;
-        pending_ovr_refunds = 0;
         latched_center = byte_mem::Vec3{};
         pending_latch_from = byte_mem::Vec3{};
-        pending_spd_ref_pos = byte_mem::Vec3{};
+        pending_last_pos = byte_mem::Vec3{};
         for (int i = 0; i < 4; ++i) latched[i] = LatchedSword{};
     }
 
@@ -2862,79 +2894,63 @@ static void DetectLingSwords(const byte_mem::Client& cli, uint64_t lbm, uint64_t
             lt.ClearLatched();
             lt.first_sword_ms = 0;
         } else {
-            // Passive pickup detection for non-pending blades (walk-over or collateral clip inside MLBB ~1.05m hitbox)
+            // Passive pickup detection for non-pending blades (walk-over or collateral clip inside real ~0.90m hitbox)
             for (int i = 0; i < lt.latched_count; ++i) {
                 if (lt.latched[i].collected || i == lt.pending_latch_idx) continue;
                 const float d_now = std::hypot(lt.latched[i].pos.x - self_pos.x, lt.latched[i].pos.z - self_pos.z);
                 const float d_seg = lt.has_prev_self ? DistPointToSegXZ(prev_pos, self_pos, lt.latched[i].pos) : d_now;
-                if (d_now <= 1.05f || d_seg <= 1.00f) {
+                if (d_now <= 0.90f || d_seg <= 0.86f) {
                     lt.latched[i].collected = true;
-                    lt.s2_reset_override_until = now_ms + 950;
-                    lt.pending_ovr_refunds = 0;
+                    lt.s2_reset_override_until = now_ms + 900;
                 }
             }
 
-            // Ping-Adaptive True-Landing Gate (Stage 4.8 — Walking-Joystick Immune!):
-            // Waits for full 3.35m lunge (moved >= 3.00m) OR dash-speed drop (< 9.5 m/s for >= 36ms).
-            // Dash speed is ~21 m/s vs max walking speed ~5.0 m/s -> detects dash stop cleanly even when user holds left stick!
+            // Ping-Adaptive True-Landing Gate:
+            // NEVER unlock Dash #N+1 mid-flight! Wait until Ling completes the 3.35m lunge (moved >= 3.08m)
+            // OR stops dash-speed motion for >= 42ms (>2 full 60Hz frames, immune to user walking on left stick!).
             if (lt.pending_latch_idx >= 0 && lt.pending_latch_idx < lt.latched_count) {
                 const int li = lt.pending_latch_idx;
                 const float d_now_p = std::hypot(lt.latched[li].pos.x - self_pos.x, lt.latched[li].pos.z - self_pos.z);
                 const float d_seg_p = lt.has_prev_self ? DistPointToSegXZ(prev_pos, self_pos, lt.latched[li].pos) : d_now_p;
                 lt.pending_min_dist = std::min(lt.pending_min_dist, std::min(d_now_p, d_seg_p));
-                if (lt.pending_min_dist <= 1.14f) {
+                if (lt.pending_min_dist <= 0.94f) {
                     lt.pending_hit_sword = true;
                 }
 
-                const float moved = std::hypot(self_pos.x - lt.pending_latch_from.x, self_pos.z - lt.pending_latch_from.z);
-                // Rolling 20ms velocity window separates 21 m/s S2 lunge from 4.8 m/s movement-stick walking!
-                const int64_t spd_dt = now_ms - lt.pending_spd_ref_ms;
-                if (spd_dt >= 20) {
-                    const float win_d = std::hypot(self_pos.x - lt.pending_spd_ref_pos.x, self_pos.z - lt.pending_spd_ref_pos.z);
-                    const float spd_mps = win_d / (static_cast<float>(spd_dt) * 0.001f);
-                    if (spd_mps >= 9.5f) {
-                        lt.pending_dash_started = true;
-                        lt.pending_last_fast_ms = now_ms;
-                    }
-                    lt.pending_spd_ref_pos = self_pos;
-                    lt.pending_spd_ref_ms  = now_ms;
+                const float moved   = std::hypot(self_pos.x - lt.pending_latch_from.x, self_pos.z - lt.pending_latch_from.z);
+                const float frame_d = std::hypot(self_pos.x - lt.pending_last_pos.x, self_pos.z - lt.pending_last_pos.z);
+                if (moved >= 0.45f) lt.pending_dash_started = true;
+                // A real 60Hz dash frame jumps ~0.33m; walking is <= 0.075m/frame.
+                // Using 0.11m threshold detects dash stop cleanly even when user holds movement joystick!
+                if (frame_d >= 0.11f) {
+                    lt.pending_last_move_ms = now_ms;
+                    lt.pending_last_pos     = self_pos;
                 }
-                if (moved >= 0.75f && !lt.pending_dash_started) {
-                    lt.pending_dash_started = true;
-                    lt.pending_last_fast_ms = now_ms;
-                }
+                const int64_t dt_ms       = now_ms - lt.pending_latch_ms;
+                const int64_t quiet_ms    = (lt.pending_last_move_ms > 0) ? (now_ms - lt.pending_last_move_ms) : 0;
+                const bool full_lunge     = (moved >= 3.08f);
+                const bool wall_stopped   = lt.pending_dash_started && (moved >= 1.90f) && (quiet_ms >= 42);
+                const bool no_move_to     = (!lt.pending_dash_started && dt_ms >= 230);
+                const bool hard_cap       = (dt_ms >= 420);
 
-                const int64_t dt_ms      = now_ms - lt.pending_latch_ms;
-                const int64_t slow_ms    = (lt.pending_last_fast_ms > 0) ? (now_ms - lt.pending_last_fast_ms) : 0;
-                const bool full_lunge    = lt.pending_dash_started && (moved >= 3.00f);
-                const bool dash_stopped  = lt.pending_dash_started && (moved >= 1.85f) && (slow_ms >= 36);
-                const bool no_move_to    = (!lt.pending_dash_started && dt_ms >= 210);
-                const bool hard_cap      = (dt_ms >= 390);
-
-                if (full_lunge || dash_stopped || no_move_to || hard_cap) {
+                if (full_lunge || wall_stopped || no_move_to || hard_cap) {
                     const float d_dash_seg = DistPointToSegXZ(lt.pending_latch_from, self_pos, lt.latched[li].pos);
                     const float best_d     = std::min(lt.pending_min_dist, d_dash_seg);
-                    if (lt.pending_dash_started && (lt.pending_hit_sword || best_d <= 1.14f)) {
-                        // Confirmed real pickup (covers 0.0..1.14m hitbox even while moving) -> arm Normal-CD S2 reset override!
+                    if (lt.pending_dash_started && (lt.pending_hit_sword || best_d <= 0.94f)) {
+                        // Confirmed real hitbox pickup -> mark collected & arm one-shot Normal-CD S2 reset override!
                         lt.latched[li].collected   = true;
-                        lt.s2_reset_override_until = now_ms + 950;
-                        lt.pending_ovr_refunds     = 0;
-                        lt.pickup_settle_until     = now_ms + (full_lunge ? 15 : 8);
+                        lt.s2_reset_override_until = now_ms + 900;
+                        lt.pickup_settle_until     = now_ms + (full_lunge ? 22 : 10);
                     } else if (lt.pending_dash_started) {
-                        // Confirmed MISS (best_d > 1.14m): keep sword alive & respect real S2 cooldown!
+                        // Confirmed MISS (best_d > 0.94m): keep sword alive & respect real S2 cooldown!
                         lt.s2_reset_override_until = 0;
-                        lt.pickup_settle_until     = now_ms + 20;
-                    } else if (lt.pending_used_override && lt.pending_ovr_refunds < 1) {
-                        // Swallowed cast (Ling never dashed): refund one-shot override ONCE instead of freezing 1.5s!
-                        lt.s2_reset_override_until = now_ms + 700;
-                        lt.pending_ovr_refunds++;
+                        lt.pickup_settle_until     = now_ms + 25;
                     }
-                    lt.pending_latch_idx     = -1;
-                    lt.pending_min_dist      = 99.0f;
-                    lt.pending_dash_started  = false;
-                    lt.pending_hit_sword     = false;
-                    lt.pending_used_override = false;
-                    lt.pending_last_fast_ms  = 0;
+                    lt.pending_latch_idx    = -1;
+                    lt.pending_min_dist     = 99.0f;
+                    lt.pending_dash_started = false;
+                    lt.pending_hit_sword    = false;
+                    lt.pending_last_move_ms = 0;
                 }
             }
 
@@ -4607,6 +4623,609 @@ static void UpdateExternalBotTools(const byte_mem::Client& cli, uint64_t lbm,
 }
 
 // =========================================================================
+
+// =========================================================================
+// Stage 4.9 Read-Only No-Touch Discovery Probe (Runs ONLY on Dump Diag!)
+// Auto-calibrates Il2CppClass::methods + MethodInfo layout, finds SendSkillRequest
+// (Fn, RVA, params, ARM64 prologue), hunts live Ctrl (`this`) pointer chains,
+// and captures UnityMain TID + executable/RWX maps for Option A & Option B!
+// =========================================================================
+struct Il2CppMethodLayout {
+    bool     valid       = false;
+    uint32_t methods_off = 0; // Offset of `const MethodInfo** methods` inside Il2CppClass
+    uint32_t mcnt_off    = 0; // Offset of `uint16_t method_count` inside Il2CppClass
+    uint32_t fn_off      = 0; // Offset of `methodPointer` inside MethodInfo
+    uint32_t name_off    = 0; // Offset of `const char* name` inside MethodInfo
+    uint32_t klass_off   = 0; // Offset of `Il2CppClass* klass` inside MethodInfo
+};
+
+static bool IsPrintableIdent(const std::string& s, size_t min_len = 2) {
+    if (s.size() < min_len || s.size() > 64) return false;
+    for (unsigned char c : s) {
+        if (c < 32 || c >= 127) return false;
+    }
+    return true;
+}
+
+static bool ContainsCaseInsensitive(const std::string& hay, const char* needle) {
+    if (!needle || !needle[0]) return false;
+    const size_t nlen = std::strlen(needle);
+    if (hay.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (std::tolower(static_cast<unsigned char>(hay[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                ok = false; break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+static bool CalibrateIl2CppMethodLayout(const byte_mem::Client& cli, uint64_t cls_bm,
+                                        Il2CppMethodLayout& out, FILE* f) {
+    out = Il2CppMethodLayout{};
+    if (!IsValidPtr(cls_bm)) return false;
+    cls_bm = byte_mem::Client::UntagUserPtr(cls_bm);
+
+    uint8_t cls_buf[0x170] = {};
+    if (!cli.ReadRaw(cls_bm, cls_buf, sizeof(cls_buf))) return false;
+
+    for (uint32_t moff = 0x58U; moff <= 0xC8U; moff += 8U) {
+        uint64_t marr = 0;
+        std::memcpy(&marr, cls_buf + moff, 8);
+        if (!IsValidPtr(marr)) continue;
+        marr = byte_mem::Client::UntagUserPtr(marr);
+
+        uint64_t mptrs[6] = {};
+        if (!cli.ReadRaw(marr, mptrs, sizeof(mptrs))) continue;
+        if (!IsValidPtr(mptrs[0]) || !IsValidPtr(mptrs[1]) || !IsValidPtr(mptrs[2])) continue;
+
+        uint8_t mb0[0x60] = {}, mb1[0x60] = {}, mb2[0x60] = {};
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(mptrs[0]), mb0, sizeof(mb0))) continue;
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(mptrs[1]), mb1, sizeof(mb1))) continue;
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(mptrs[2]), mb2, sizeof(mb2))) continue;
+
+        // Find klass back-pointer equal to cls_bm across all 3 MethodInfo structs
+        uint32_t found_koff = 0xFFFFFFFFU;
+        for (uint32_t koff = 0x08U; koff <= 0x38U; koff += 8U) {
+            uint64_t k0 = 0, k1 = 0, k2 = 0;
+            std::memcpy(&k0, mb0 + koff, 8);
+            std::memcpy(&k1, mb1 + koff, 8);
+            std::memcpy(&k2, mb2 + koff, 8);
+            if (byte_mem::Client::UntagUserPtr(k0) == cls_bm &&
+                byte_mem::Client::UntagUserPtr(k1) == cls_bm &&
+                byte_mem::Client::UntagUserPtr(k2) == cls_bm) {
+                found_koff = koff;
+                break;
+            }
+        }
+        if (found_koff == 0xFFFFFFFFU) continue;
+
+        // Find ASCII method name pointer across all 3 MethodInfo structs
+        uint32_t found_noff = 0xFFFFFFFFU;
+        std::string n0, n1, n2;
+        for (uint32_t noff = 0x08U; noff <= 0x30U; noff += 8U) {
+            if (noff == found_koff) continue;
+            uint64_t p0 = 0, p1 = 0, p2 = 0;
+            std::memcpy(&p0, mb0 + noff, 8);
+            std::memcpy(&p1, mb1 + noff, 8);
+            std::memcpy(&p2, mb2 + noff, 8);
+            if (!IsValidUserAddr(p0) || !IsValidUserAddr(p1) || !IsValidUserAddr(p2)) continue;
+            std::string s0 = ReadCString(cli, p0, 40);
+            std::string s1 = ReadCString(cli, p1, 40);
+            std::string s2 = ReadCString(cli, p2, 40);
+            if (IsPrintableIdent(s0) && IsPrintableIdent(s1) && IsPrintableIdent(s2)) {
+                found_noff = noff;
+                n0 = s0; n1 = s1; n2 = s2;
+                break;
+            }
+        }
+        if (found_noff == 0xFFFFFFFFU) continue;
+
+        // Find exact uint16_t method_count in cls_buf (+0xB0 .. +0x168) by verifying boundary in marr[]
+        uint32_t found_coff = 0;
+        uint16_t found_cnt  = 0;
+        for (uint32_t coff = 0xB0U; coff + 2U <= sizeof(cls_buf); coff += 2U) {
+            uint16_t cval = 0;
+            std::memcpy(&cval, cls_buf + coff, 2);
+            if (cval < 6U || cval > 400U) continue;
+            uint64_t last_m = 0, past_m = 0;
+            if (!cli.Read<uint64_t>(marr + static_cast<uint64_t>(cval - 1U) * 8ULL, last_m) || !IsValidPtr(last_m)) continue;
+            uint64_t last_k = 0;
+            if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(last_m) + found_koff, last_k) ||
+                byte_mem::Client::UntagUserPtr(last_k) != cls_bm) continue;
+            // Check boundary element at index `cval` does NOT belong to cls_bm
+            bool past_belongs = false;
+            if (cli.Read<uint64_t>(marr + static_cast<uint64_t>(cval) * 8ULL, past_m) && IsValidPtr(past_m)) {
+                uint64_t pk = 0;
+                if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(past_m) + found_koff, pk) &&
+                    byte_mem::Client::UntagUserPtr(pk) == cls_bm) {
+                    past_belongs = true;
+                }
+            }
+            if (!past_belongs) {
+                found_coff = coff;
+                found_cnt  = cval;
+                break;
+            }
+        }
+
+        out.valid       = true;
+        out.methods_off = moff;
+        out.mcnt_off    = found_coff;
+        out.fn_off      = 0x00U; // Standard IL2CPP MethodInfo::methodPointer at +0x00
+        out.name_off    = found_noff;
+        out.klass_off   = found_koff;
+        if (f) {
+            uint64_t fn0 = 0; std::memcpy(&fn0, mb0 + out.fn_off, 8);
+            std::fprintf(f, "Il2CppMethodLayout: OK methods=+0x%X mcnt=+0x%X(BM=%u) fn=+0x%X name=+0x%X klass=+0x%X\n",
+                         out.methods_off, out.mcnt_off, found_cnt, out.fn_off, out.name_off, out.klass_off);
+            std::fprintf(f, "  BM Sample[0..2]: '%s'(fn=0x%llx) '%s' '%s'\n",
+                         n0.c_str(), static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(fn0)),
+                         n1.c_str(), n2.c_str());
+        }
+        return true;
+    }
+    if (f) std::fprintf(f, "Il2CppMethodLayout: CALIBRATION FAILED on BM_cls=0x%llx\n",
+                        static_cast<unsigned long long>(cls_bm));
+    return false;
+}
+
+static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSnapshot& ws,
+                                      const MlbbTypeCache& tc, const ModuleMaps& logic_m,
+                                      const ModuleMaps& csharp_m, const ModuleMaps& unity_m, FILE* f) {
+    if (!f || ws.pid <= 0) return;
+    std::fprintf(f, "\n=== Stage 4.9 No-Touch Discovery Probe (UnityMain + SendSkillRequest + Ctrl) ===\n");
+
+    // 1. Find UnityMain TID & TracerPid from /proc/<pid>/task & /proc/<pid>/status
+    {
+        char spath[64];
+        const std::string st_fmt = DC_STR("/proc/%d/status");
+        std::snprintf(spath, sizeof(spath), st_fmt.c_str(), ws.pid);
+        std::ifstream sf(spath);
+        std::string ln;
+        int tracer_pid = -1;
+        while (std::getline(sf, ln)) {
+            if (ln.rfind("TracerPid:", 0) == 0) {
+                tracer_pid = std::atoi(ln.c_str() + 10);
+                break;
+            }
+        }
+        char tdir[64];
+        const std::string tk_fmt = DC_STR("/proc/%d/task");
+        std::snprintf(tdir, sizeof(tdir), tk_fmt.c_str(), ws.pid);
+        DIR* d = opendir(tdir);
+        int unity_tid = -1, render_tid = -1, total_tids = 0;
+        if (d) {
+            struct dirent* e = nullptr;
+            while ((e = readdir(d)) != nullptr) {
+                if (!std::isdigit(static_cast<unsigned char>(e->d_name[0]))) continue;
+                total_tids++;
+                char cpath[96];
+                std::snprintf(cpath, sizeof(cpath), "%s/%s/comm", tdir, e->d_name);
+                std::ifstream cf(cpath);
+                std::string comm;
+                if (std::getline(cf, comm)) {
+                    while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+                    if (comm == "UnityMain") unity_tid = std::atoi(e->d_name);
+                    else if (comm.find("UnityGfx") != std::string::npos) render_tid = std::atoi(e->d_name);
+                }
+            }
+            closedir(d);
+        }
+        std::fprintf(f, "ProcTask: pid=%d UnityMain_tid=%d UnityGfx_tid=%d totalThreads=%d TracerPid=%d\n",
+                     ws.pid, unity_tid, render_tid, total_tids, tracer_pid);
+    }
+
+    // 2. Collect executable & RWX ranges from /proc/<pid>/maps (for Mod+RVA formatting & Option A code-cave survey)
+    struct ExecSeg { uint64_t s; uint64_t e; char tag[16]; char perms[8]; };
+    std::vector<ExecSeg> exec_segs;
+    {
+        char mpath[64];
+        const std::string mp_fmt = DC_STR("/proc/%d/maps");
+        std::snprintf(mpath, sizeof(mpath), mp_fmt.c_str(), ws.pid);
+        std::ifstream mf(mpath);
+        const std::string s_log = DC_STR("liblogic.so");
+        const std::string s_cs  = DC_STR("libcsharp.so");
+        const std::string s_uni = DC_STR("libunity.so");
+        std::string line;
+        int rwx_shown = 0;
+        while (std::getline(mf, line)) {
+            std::istringstream iss(line);
+            std::string rng, perms;
+            if (!(iss >> rng >> perms)) continue;
+            if (perms.size() < 3 || perms[2] != 'x') continue;
+            const size_t dash = rng.find('-');
+            if (dash == std::string::npos) continue;
+            const uint64_t s = std::strtoull(rng.substr(0, dash).c_str(), nullptr, 16);
+            const uint64_t e = std::strtoull(rng.substr(dash + 1).c_str(), nullptr, 16);
+            const bool is_rwx = (perms[1] == 'w');
+            const char* tag = nullptr;
+            if (line.find(s_log) != std::string::npos)      tag = "logic";
+            else if (line.find(s_cs) != std::string::npos)  tag = "csharp";
+            else if (line.find(s_uni) != std::string::npos) tag = "unity";
+            if (tag) {
+                ExecSeg es{ s, e, "", "" };
+                std::snprintf(es.tag, sizeof(es.tag), "%s", tag);
+                std::snprintf(es.perms, sizeof(es.perms), "%s", perms.c_str());
+                exec_segs.push_back(es);
+                std::fprintf(f, "  ExecSeg [%s] %s 0x%llx-0x%llx (sz=0x%llx)\n",
+                             es.tag, es.perms,
+                             static_cast<unsigned long long>(s), static_cast<unsigned long long>(e),
+                             static_cast<unsigned long long>(e - s));
+            } else if (is_rwx && rwx_shown < 8) {
+                std::fprintf(f, "  RWXSeg  %s 0x%llx-0x%llx (sz=0x%llx)\n",
+                             perms.c_str(),
+                             static_cast<unsigned long long>(s), static_cast<unsigned long long>(e),
+                             static_cast<unsigned long long>(e - s));
+                rwx_shown++;
+            }
+        }
+    }
+
+    auto fmt_fn_rva = [&](uint64_t fn_addr, char* out_buf, size_t out_sz) {
+        const uint64_t u = byte_mem::Client::UntagUserPtr(fn_addr);
+        for (const auto& es : exec_segs) {
+            if (u >= es.s && u < es.e) {
+                const uint64_t base = (std::strcmp(es.tag, "logic") == 0)  ? logic_m.base
+                                    : (std::strcmp(es.tag, "csharp") == 0) ? csharp_m.base
+                                                                           : unity_m.base;
+                std::snprintf(out_buf, out_sz, "%s+0x%llX", es.tag, static_cast<unsigned long long>(u - base));
+                return;
+            }
+        }
+        std::snprintf(out_buf, out_sz, "raw=0x%llx", static_cast<unsigned long long>(u));
+    };
+
+    // 3. Auto-calibrate Il2CppClass::methods & MethodInfo layout on BattleManager
+    Il2CppMethodLayout ml{};
+    if (!CalibrateIl2CppMethodLayout(cli, tc.cls_bm, ml, f)) return;
+
+    // 4. Scan SplitMeta main assembly for *SendSkillRequest* (and skill-send / Update methods)
+    struct MatchedMethod {
+        std::string cls_name;
+        std::string m_name;
+        uint64_t    cls_ptr = 0;
+        uint64_t    mi_ptr  = 0;
+        uint64_t    fn_ptr  = 0;
+        int         prio    = 0; // 3=SendSkillRequest, 2=SkillRequest/SendSkill, 1=Update
+    };
+    std::vector<MatchedMethod> matches;
+    std::vector<uint64_t> owner_classes;
+
+    auto inspect_class_methods = [&](uint64_t cls_ptr, const std::string& cls_name, bool want_update_only) {
+        if (!IsValidPtr(cls_ptr)) return;
+        uint64_t marr = 0;
+        uint16_t mcnt = 0;
+        if (!cli.Read<uint64_t>(cls_ptr + ml.methods_off, marr) || !IsValidPtr(marr)) return;
+        marr = byte_mem::Client::UntagUserPtr(marr);
+        if (ml.mcnt_off != 0U) {
+            cli.Read<uint16_t>(cls_ptr + ml.mcnt_off, mcnt);
+            if (mcnt == 0U || mcnt > 512U) return;
+        } else {
+            mcnt = 96U;
+        }
+        const uint32_t cap = std::min<uint32_t>(mcnt, 256U);
+        std::vector<uint64_t> mptrs(cap, 0ULL);
+        if (!cli.ReadRaw(marr, mptrs.data(), cap * 8U)) return;
+
+        // Batch-read method name pointers for all methods of this class in 1 ioctl
+        std::vector<uint64_t> valid_mi;
+        valid_mi.reserve(cap);
+        for (uint32_t i = 0; i < cap; ++i) {
+            if (IsValidPtr(mptrs[i])) valid_mi.push_back(byte_mem::Client::UntagUserPtr(mptrs[i]));
+            else if (ml.mcnt_off == 0U) break;
+        }
+        if (valid_mi.empty()) return;
+
+        struct MiniMi { uint64_t fn; uint64_t np; uint64_t kp; };
+        std::vector<MiniMi> infos(valid_mi.size());
+        std::vector<byte_batch_item> batch;
+        batch.reserve(valid_mi.size() * 2U);
+        for (size_t i = 0; i < valid_mi.size(); ++i) {
+            batch.push_back({ valid_mi[i] + ml.fn_off,   reinterpret_cast<uint64_t>(&infos[i].fn), 8U, 0 });
+            batch.push_back({ valid_mi[i] + ml.name_off, reinterpret_cast<uint64_t>(&infos[i].np), 8U, 0 });
+        }
+        if (!cli.BatchRead(batch)) return;
+
+        for (size_t i = 0; i < valid_mi.size(); ++i) {
+            if (!IsValidUserAddr(infos[i].np)) continue;
+            const std::string mn = ReadCString(cli, infos[i].np, 48);
+            if (mn.empty()) continue;
+
+            int prio = 0;
+            if (want_update_only) {
+                if (mn == "Update" || mn == "LateUpdate" || mn == "FixedUpdate" || mn == "LogicUpdate") prio = 1;
+            } else {
+                if (ContainsCaseInsensitive(mn, "SendSkillRequest")) prio = 3;
+                else if (ContainsCaseInsensitive(mn, "SkillRequest") ||
+                         ContainsCaseInsensitive(mn, "SendUseSkill") ||
+                         ContainsCaseInsensitive(mn, "SendCastSkill") ||
+                         ContainsCaseInsensitive(mn, "CastSkillReq") ||
+                         mn == "SendSkill" || mn == "UseSkill" || mn == "ReleaseSkill") prio = 2;
+            }
+            if (prio > 0) {
+                if (ml.mcnt_off == 0U) {
+                    uint64_t kp = 0;
+                    if (!cli.Read<uint64_t>(valid_mi[i] + ml.klass_off, kp) ||
+                        byte_mem::Client::UntagUserPtr(kp) != cls_ptr) continue;
+                }
+                matches.push_back(MatchedMethod{
+                    cls_name, mn, cls_ptr, valid_mi[i], byte_mem::Client::UntagUserPtr(infos[i].fn), prio
+                });
+                if (prio == 3) {
+                    if (std::find(owner_classes.begin(), owner_classes.end(), cls_ptr) == owner_classes.end() &&
+                        owner_classes.size() < 8U) {
+                        owner_classes.push_back(cls_ptr);
+                    }
+                }
+            }
+        }
+    };
+
+    // Always inspect core singletons for Update hooks (UpPC candidates)
+    if (IsValidPtr(tc.cls_bm))  inspect_class_methods(tc.cls_bm,  "BattleManager",    true);
+    if (IsValidPtr(tc.cls_sbc)) inspect_class_methods(tc.cls_sbc, "ShowBattleCamera", true);
+    if (IsValidPtr(tc.cls_ubm)) inspect_class_methods(tc.cls_ubm, "UIBattleMgr",      true);
+
+    // Collect main assembly spans from SplitMeta
+    struct ImgSpan { uint32_t slot; uint32_t start; uint32_t count; };
+    std::vector<ImgSpan> spans;
+    uint64_t vec_ptr = 0;
+    if (IsValidPtr(logic_m.base) &&
+        cli.Read<uint64_t>(logic_m.base + mlbb::Il2Cpp::kRvaAssembliesVec, vec_ptr) && IsValidPtr(vec_ptr)) {
+        uint64_t bounds[2] = {};
+        if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(vec_ptr), bounds, sizeof(bounds)) &&
+            IsValidPtr(bounds[0]) && IsValidPtr(bounds[1]) && bounds[1] > bounds[0]) {
+            const uint64_t cnt = (byte_mem::Client::UntagUserPtr(bounds[1]) - byte_mem::Client::UntagUserPtr(bounds[0])) / 8ULL;
+            if (cnt >= 1ULL && cnt <= 256ULL) {
+                std::vector<uint64_t> asms(static_cast<size_t>(cnt), 0ULL);
+                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(bounds[0]), asms.data(), static_cast<uint32_t>(cnt * 8ULL))) {
+                    for (uint64_t a : asms) {
+                        if (!IsValidPtr(a)) continue;
+                        uint64_t img = 0;
+                        if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(a), img) || !IsValidPtr(img)) continue;
+                        uint32_t tp[2] = {};
+                        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(img) + mlbb::Il2Cpp::kImageTypeStartOff, tp, sizeof(tp))) continue;
+                        const uint32_t slot = (tp[0] >> 24) & 7U;
+                        const uint32_t lst  = tp[0] & 0x00FFFFFFU;
+                        const uint32_t tcnt = tp[1];
+                        if (tcnt > 0U && tcnt <= 200000U && IsValidPtr(tc.slot_tables[slot])) {
+                            spans.push_back(ImgSpan{ slot, lst, tcnt });
+                        }
+                    }
+                    std::sort(spans.begin(), spans.end(), [](const ImgSpan& a, const ImgSpan& b) { return a.count > b.count; });
+                }
+            }
+        }
+    }
+
+    auto scan_spans_for_skills = [&](bool filtered_only) {
+        const size_t max_sp = std::min<size_t>(spans.size(), 3U);
+        uint64_t raw[512];
+        for (size_t si = 0; si < max_sp; ++si) {
+            const auto& sp = spans[si];
+            const uint64_t tbl = tc.slot_tables[sp.slot];
+            const uint64_t begin_a = tbl + static_cast<uint64_t>(sp.start) * 8ULL;
+            const uint64_t end_a   = begin_a + static_cast<uint64_t>(sp.count) * 8ULL;
+            for (uint64_t cur = begin_a; cur < end_a; ) {
+                const uint64_t pg_rem  = 0x1000ULL - (cur & 0xFFFULL);
+                const uint64_t chunk_b = std::min<uint64_t>(pg_rem, end_a - cur);
+                const uint32_t n       = static_cast<uint32_t>(chunk_b / 8ULL);
+                const uint64_t raddr   = cur;
+                cur += chunk_b;
+                if (n == 0U || !cli.ReadRaw(raddr, raw, n * 8U)) continue;
+
+                std::vector<uint64_t> cls_list;
+                cls_list.reserve(n);
+                for (uint32_t k = 0; k < n; ++k) {
+                    if (IsValidPtr(raw[k])) cls_list.push_back(byte_mem::Client::UntagUserPtr(raw[k]));
+                }
+                if (cls_list.empty()) continue;
+
+                // Batch-read class name ptrs
+                std::vector<uint64_t> nptrs(cls_list.size(), 0ULL);
+                std::vector<byte_batch_item> batch;
+                batch.reserve(cls_list.size());
+                for (size_t i = 0; i < cls_list.size(); ++i) {
+                    batch.push_back({ cls_list[i] + mlbb::Il2Cpp::kClassNameOff, reinterpret_cast<uint64_t>(&nptrs[i]), 8U, 0 });
+                }
+                if (!cli.BatchRead(batch)) continue;
+
+                for (size_t i = 0; i < cls_list.size(); ++i) {
+                    if (batch[i].status != 0 || !IsValidUserAddr(nptrs[i])) continue;
+                    const std::string cn = ReadCString(cli, nptrs[i], 44);
+                    if (cn.empty()) continue;
+                    if (filtered_only) {
+                        const bool hit =
+                            ContainsCaseInsensitive(cn, "Skill")   || ContainsCaseInsensitive(cn, "Battle") ||
+                            ContainsCaseInsensitive(cn, "Ctrl")    || ContainsCaseInsensitive(cn, "Fight")  ||
+                            ContainsCaseInsensitive(cn, "Operate") || ContainsCaseInsensitive(cn, "Player") ||
+                            ContainsCaseInsensitive(cn, "Input")   || ContainsCaseInsensitive(cn, "Sync")   ||
+                            ContainsCaseInsensitive(cn, "LockStep")|| ContainsCaseInsensitive(cn, "Send")   ||
+                            ContainsCaseInsensitive(cn, "Cast")    || ContainsCaseInsensitive(cn, "Action") ||
+                            ContainsCaseInsensitive(cn, "Cmd")     || ContainsCaseInsensitive(cn, "Joy")    ||
+                            ContainsCaseInsensitive(cn, "Stick")   || ContainsCaseInsensitive(cn, "Hero");
+                        if (!hit) continue;
+                    }
+                    inspect_class_methods(cls_list[i], cn, false);
+                    if (matches.size() >= 64U) return;
+                }
+            }
+        }
+    };
+
+    // Fast filtered scan first; automatic full-assembly fallback if 0 SendSkillRequest hits
+    scan_spans_for_skills(true);
+    bool have_prio3 = false;
+    for (const auto& m : matches) if (m.prio >= 3) { have_prio3 = true; break; }
+    if (!have_prio3 && !spans.empty()) {
+        std::fprintf(f, "  (Fast filter found 0 SendSkillRequest hits — running full spans[0] sweep)\n");
+        scan_spans_for_skills(false);
+    }
+
+    // Sort matches by priority descending
+    std::sort(matches.begin(), matches.end(), [](const MatchedMethod& a, const MatchedMethod& b) {
+        if (a.prio != b.prio) return a.prio > b.prio;
+        return a.cls_name < b.cls_name;
+    });
+
+    std::fprintf(f, "Matched Methods (%zu):\n", matches.size());
+    const size_t max_dump = std::min<size_t>(matches.size(), 36U);
+    for (size_t i = 0; i < max_dump; ++i) {
+        const auto& m = matches[i];
+        char rva_buf[48] = {};
+        fmt_fn_rva(m.fn_ptr, rva_buf, sizeof(rva_buf));
+        std::fprintf(f, "  [P%d] %s::%s | cls=0x%llx mi=0x%llx Fn=0x%llx (%s)\n",
+                     m.prio, m.cls_name.c_str(), m.m_name.c_str(),
+                     static_cast<unsigned long long>(m.cls_ptr),
+                     static_cast<unsigned long long>(m.mi_ptr),
+                     static_cast<unsigned long long>(m.fn_ptr), rva_buf);
+
+        // For prio >= 3 (SendSkillRequest) and top prio 2 hits: dump MethodInfo raw fields + ARM64 prologue!
+        if (m.prio >= 3 || (m.prio == 2 && i < 12U)) {
+            uint64_t mi_q[10] = {};
+            if (cli.ReadRaw(m.mi_ptr, mi_q, sizeof(mi_q))) {
+                const uint8_t* mb = reinterpret_cast<const uint8_t*>(mi_q);
+                std::fprintf(f, "       MI[+00..+48]: %016llx %016llx %016llx %016llx %016llx | %016llx %016llx %016llx %016llx %016llx\n",
+                             static_cast<unsigned long long>(mi_q[0]), static_cast<unsigned long long>(mi_q[1]),
+                             static_cast<unsigned long long>(mi_q[2]), static_cast<unsigned long long>(mi_q[3]),
+                             static_cast<unsigned long long>(mi_q[4]), static_cast<unsigned long long>(mi_q[5]),
+                             static_cast<unsigned long long>(mi_q[6]), static_cast<unsigned long long>(mi_q[7]),
+                             static_cast<unsigned long long>(mi_q[8]), static_cast<unsigned long long>(mi_q[9]));
+                // Dump tail bytes (+0x38..+0x4F) as u8 so parameters_count is immediately readable!
+                std::fprintf(f, "       MI_u8[+38..+4F]:");
+                for (int bi = 0x38; bi < 0x50; ++bi) std::fprintf(f, " %02X", mb[bi]);
+                std::fprintf(f, "\n");
+                // Try decoding ParameterInfo array at +0x28 or +0x30 (standard IL2CPP 64-bit: 24B/entry {const char* name, int32 pos, uint32 tok, const Il2CppType* type})
+                for (int pi_slot : { 5, 6 }) { // +0x28, +0x30
+                    const uint64_t p_arr = byte_mem::Client::UntagUserPtr(mi_q[pi_slot]);
+                    if (!IsValidPtr(p_arr)) continue;
+                    struct ParamInfo24 { uint64_t name_p; int32_t pos; uint32_t tok; uint64_t type_p; };
+                    ParamInfo24 pis[8]{};
+                    if (!cli.ReadRaw(p_arr, pis, sizeof(pis))) continue;
+                    // Validate entry[0]: pos == 0 and valid ASCII name or valid type_p
+                    const std::string pn0 = IsValidUserAddr(pis[0].name_p) ? ReadCString(cli, pis[0].name_p, 32) : "";
+                    if (pis[0].pos == 0 && (IsPrintableIdent(pn0, 1) || IsValidPtr(pis[0].type_p))) {
+                        std::fprintf(f, "       Params(@+0x%02X=0x%llx):", pi_slot * 8, static_cast<unsigned long long>(p_arr));
+                        for (int k = 0; k < 8; ++k) {
+                            if (pis[k].pos != k) break;
+                            const std::string pnk = IsValidUserAddr(pis[k].name_p) ? ReadCString(cli, pis[k].name_p, 24) : "?";
+                            uint64_t td = 0; uint32_t ta = 0;
+                            if (IsValidPtr(pis[k].type_p)) {
+                                cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(pis[k].type_p), td);
+                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(pis[k].type_p) + 8ULL, ta);
+                            }
+                            const uint32_t ty_enum = (ta >> 16) & 0xFFU;
+                            std::fprintf(f, " [%d]%s(t=0x%02X,a=0x%08X)", k, pnk.c_str(), ty_enum, ta);
+                        }
+                        std::fprintf(f, "\n");
+                        break;
+                    }
+                }
+            }
+            // Dump first 16 ARM64 instructions (64 bytes) of Fn so we can verify exact register ABI!
+            if (IsValidAddr4(m.fn_ptr)) {
+                uint32_t code[16] = {};
+                if (cli.ReadRaw(m.fn_ptr, code, sizeof(code))) {
+                    std::fprintf(f, "       ARM64[0..7] : %08X %08X %08X %08X %08X %08X %08X %08X\n",
+                                 code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+                    std::fprintf(f, "       ARM64[8..15]: %08X %08X %08X %08X %08X %08X %08X %08X\n",
+                                 code[8], code[9], code[10], code[11], code[12], code[13], code[14], code[15]);
+                }
+            }
+        }
+    }
+
+    // 5. Live Ctrl (`this`) Instance Hunt for every SendSkillRequest owning class!
+    if (!owner_classes.empty()) {
+        std::fprintf(f, "Live Ctrl (`this`) Instance Hunt (%zu owner classes):\n", owner_classes.size());
+        auto check_obj_fields = [&](const char* root_lbl, uint64_t root_obj, uint32_t max_off, bool recurse_once) {
+            if (!IsValidPtr(root_obj)) return;
+            root_obj = byte_mem::Client::UntagUserPtr(root_obj);
+            const uint32_t nq = std::min<uint32_t>(max_off / 8U, 320U);
+            std::vector<uint64_t> q(nq, 0ULL);
+            for (uint32_t done = 0; done < nq; done += 64U) {
+                const uint32_t ch = std::min<uint32_t>(64U, nq - done);
+                if (!cli.ReadRaw(root_obj + static_cast<uint64_t>(done) * 8ULL, q.data() + done, ch * 8U)) break;
+            }
+            for (uint32_t i = 0; i < nq; ++i) {
+                if (!IsValidPtr(q[i])) continue;
+                const uint64_t p = byte_mem::Client::UntagUserPtr(q[i]);
+                uint64_t k = 0;
+                if (!cli.Read<uint64_t>(p, k) || !IsValidPtr(k)) continue;
+                k = byte_mem::Client::UntagUserPtr(k);
+                for (uint64_t oc : owner_classes) {
+                    if (k == oc) {
+                        std::fprintf(f, "  CTRL HIT: %s+0x%03X -> 0x%llx (cls=0x%llx '%s')\n",
+                                     root_lbl, i * 8U,
+                                     static_cast<unsigned long long>(p),
+                                     static_cast<unsigned long long>(oc),
+                                     ReadObjClassName(cli, p).c_str());
+                    }
+                }
+                if (recurse_once && i >= 2U && i < 64U) {
+                    uint64_t subq[48] = {};
+                    if (cli.ReadRaw(p + 0x10ULL, subq, sizeof(subq))) {
+                        for (int j = 0; j < 48; ++j) {
+                            if (!IsValidPtr(subq[j])) continue;
+                            const uint64_t sp = byte_mem::Client::UntagUserPtr(subq[j]);
+                            uint64_t sk = 0;
+                            if (!cli.Read<uint64_t>(sp, sk) || !IsValidPtr(sk)) continue;
+                            sk = byte_mem::Client::UntagUserPtr(sk);
+                            for (uint64_t oc : owner_classes) {
+                                if (sk == oc) {
+                                    std::fprintf(f, "  CTRL HIT: %s+0x%03X('%s')->+0x%03X -> 0x%llx (cls=0x%llx '%s')\n",
+                                                 root_lbl, i * 8U, ReadObjClassName(cli, p).c_str(), 0x10U + j * 8U,
+                                                 static_cast<unsigned long long>(sp),
+                                                 static_cast<unsigned long long>(oc),
+                                                 ReadObjClassName(cli, sp).c_str());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        for (uint64_t oc : owner_classes) {
+            uint64_t sf = 0;
+            if (cli.Read<uint64_t>(oc + tc.static_off, sf) && IsValidPtr(sf)) {
+                char lb[64];
+                std::snprintf(lb, sizeof(lb), "Static(0x%llx)", static_cast<unsigned long long>(oc));
+                check_obj_fields(lb, sf, 0x140U, false);
+            }
+            // Also inspect Update methods on the SendSkillRequest owner class itself!
+            uint64_t onp = 0;
+            std::string oname = (cli.Read<uint64_t>(oc + mlbb::Il2Cpp::kClassNameOff, onp)) ? ReadCString(cli, onp, 40) : "Owner";
+            std::vector<MatchedMethod> owner_ups;
+            matches.clear();
+            inspect_class_methods(oc, oname, true);
+            for (const auto& um : matches) {
+                char rva_buf[48] = {};
+                fmt_fn_rva(um.fn_ptr, rva_buf, sizeof(rva_buf));
+                std::fprintf(f, "  OwnerUpdate: %s::%s Fn=0x%llx (%s)\n",
+                             um.cls_name.c_str(), um.m_name.c_str(),
+                             static_cast<unsigned long long>(um.fn_ptr), rva_buf);
+            }
+        }
+        check_obj_fields("BM",            ws.bm_inst,       0x480U, true);
+        check_obj_fields("LBM",           ws.lbm_inst,      0x480U, false);
+        check_obj_fields("LocalPlayer",   ws.self_show_ptr, 0xA00U, false);
+        check_obj_fields("SelfLogic",     ws.bot_self_logic,0x600U, false);
+        if (IsValidPtr(ws.self_show_ptr)) {
+            uint64_t ssc = 0, osc = 0;
+            if (cli.Read<uint64_t>(ws.self_show_ptr + mlbb::ShowEntity::kSkillComp, ssc) && IsValidPtr(ssc))
+                check_obj_fields("ShowSkillComp", ssc, 0x280U, false);
+            if (cli.Read<uint64_t>(ws.self_show_ptr + mlbb::ShowEntity::kOwnSkillComp, osc) && IsValidPtr(osc))
+                check_obj_fields("OwnSkillComp",  osc, 0x280U, false);
+        }
+    }
+}
+
 // Practice-Mode Diagnostic Dumper (Manual Trigger Only)
 // =========================================================================
 static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot& ws,
@@ -4616,7 +5235,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.8) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.9) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -5026,31 +5645,30 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
                                  static_cast<unsigned long long>(raw[i]),
                                  static_cast<unsigned long long>(raw[i + 1]));
                 }
-                if (IsValidPtr(raw[1])) {
-                    uint64_t ld_ed = 0; int32_t ld_cnt = 0;
-                    std::vector<ProbedDictEntry> ld_ents;
-                    const uint32_t ld_st = DetectIntDictStride(cli, raw[1], ld_ed, ld_cnt, ld_ents);
-                    std::fprintf(f, "  LogicCD Dict(+0x18): class='%s' stride=%u live=%zu/%d\n",
-                                 ReadObjClassName(cli, raw[1]).c_str(), ld_st, ld_ents.size(), ld_cnt);
-                    for (size_t di = 0; di < ld_ents.size() && di < 16U; ++di) {
-                        const auto& de = ld_ents[di];
-                        uint64_t vp = 0;
-                        if (ld_st >= 24U) std::memcpy(&vp, de.raw + 16, 8);
-                        if (ld_st >= 24U && IsValidPtr(vp)) {
-                            uint32_t lf[6] = {};
-                            cli.ReadRaw(byte_mem::Client::UntagUserPtr(vp) + 0x10ULL, lf, sizeof(lf));
-                            std::fprintf(f, "    LCD[%2zu] k=%-6d ptr=0x%llx cf=(%u,%u,%u,%u,%u,%u)\n",
-                                         di, de.key, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(vp)),
-                                         lf[0], lf[1], lf[2], lf[3], lf[4], lf[5]);
-                        } else {
-                            int32_t iv = 0; std::memcpy(&iv, de.raw + 12, 4);
-                            std::fprintf(f, "    LCD[%2zu] k=%-6d v=%d\n", di, de.key, iv);
-                        }
+            }
+            uint64_t ldic = 0;
+            if (cli.Read<uint64_t>(lcd + 0x18ULL, ldic) && IsValidPtr(ldic)) {
+                uint64_t edata = 0; int32_t dcnt = 0;
+                std::vector<ProbedDictEntry> ldents;
+                const uint32_t lst = DetectIntDictStride(cli, ldic, edata, dcnt, ldents);
+                std::fprintf(f, "  LogicCD Dict(+0x18): class='%s' stride=%u live=%zu/%d\n",
+                             ReadObjClassName(cli, ldic).c_str(), lst, ldents.size(), dcnt);
+                for (size_t di = 0; di < ldents.size() && di < 16U; ++di) {
+                    uint64_t vp = 0;
+                    if (lst >= 24U) std::memcpy(&vp, ldents[di].raw + 16, 8);
+                    if (IsValidPtr(vp)) {
+                        uint32_t cf[6] = {};
+                        cli.ReadRaw(byte_mem::Client::UntagUserPtr(vp) + 0x10ULL, cf, sizeof(cf));
+                        std::fprintf(f, "    LCD[%2zu] k=%-6d ptr=0x%llx cf=(%u,%u,%u,%u,%u,%u)\n",
+                                     di, ldents[di].key, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(vp)),
+                                     cf[0], cf[1], cf[2], cf[3], cf[4], cf[5]);
                     }
                 }
             }
         }
     }
+
+    DumpNoTouchDiscoveryProbe(cli, ws, tc, logic_m, csharp_m, unity_m, f);
 
     std::fclose(f);
     SetToast("Saved MLBB diag");
@@ -6070,9 +6688,11 @@ static void ReaderThreadMain() {
         const HeroCooldowns self_cds = ((cfg.retri_enabled || need_ling) && IsValidPtr(local_player) && live_frame_ms > 0U)
             ? ReadHeroCooldowns(cli, local_player, ws.self_spell_id, live_frame_ms) : HeroCooldowns{};
         const bool self_retri_ready = (!self_cds.valid || self_cds.spell_sec <= 0.05f);
-        ws.ling_s2_cd    = self_cds.valid ? self_cds.s2_sec  : 0.0f;
+        float logic_s2_sec = self_cds.valid ? self_cds.s2_sec : 0.0f;
+        const bool has_logic_s2 = (need_ling && live_frame_ms > 0U && ReadLogicLingS2Cd(cli, lbm, live_frame_ms, logic_s2_sec));
+        ws.ling_s2_cd    = has_logic_s2 ? logic_s2_sec : (self_cds.valid ? self_cds.s2_sec : 0.0f);
         ws.ling_ult_cd   = self_cds.valid ? self_cds.ult_sec : 0.0f;
-        ws.ling_s2_ready = (!self_cds.valid || self_cds.s2_sec <= 0.08f);
+        ws.ling_s2_ready = has_logic_s2 ? (logic_s2_sec <= 0.06f) : (!self_cds.valid || self_cds.s2_sec <= 0.08f);
 
         // 5. Read Enemy Heroes — ONLY when an enemy-using feature is actually ON!
         const bool need_enemies_esp = cfg.esp_enabled && (cfg.esp_enemy_callout || cfg.esp_snaplines ||
@@ -6558,11 +7178,10 @@ static void ReaderThreadMain() {
                 int plan_ord[4] = {};
                 int plan_len = 0;
                 const int64_t since_dash_pre = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_ling_dash_tp).count();
-                const float lead_t = (since_dash_pre >= 260) ? 0.075f : 0.0f;
-                float lx = ling_rt.self_vx * lead_t, lz = ling_rt.self_vz * lead_t;
-                const float ll = std::hypot(lx, lz);
-                if (ll > 0.45f) { lx *= (0.45f / ll); lz *= (0.45f / ll); }
-                const byte_mem::Vec3 aim_from{ ws.self_pos.x + lx, ws.self_pos.y, ws.self_pos.z + lz };
+                const float lead_t = (since_dash_pre >= 300) ? 0.030f : 0.0f;
+                const byte_mem::Vec3 aim_from{ ws.self_pos.x + ling_rt.self_vx * lead_t,
+                                               ws.self_pos.y,
+                                               ws.self_pos.z + ling_rt.self_vz * lead_t };
                 if (PlanOptimalLingChain(aim_from, ws.ling_swords, plan_idx, planned_dx, planned_dz, plan_ord, plan_len) &&
                     plan_idx >= 0 && plan_idx < static_cast<int>(ws.ling_swords.size())) {
                     // Reorder ws.ling_swords to display exact Mini-Max chain (#1->#2->#3->#4) on 3D ESP
@@ -6650,22 +7269,19 @@ static void ReaderThreadMain() {
                 }
                 if (dir_ok) {
                     last_ling_dash_tp = loop_start;
-                    const bool used_ovr_now = (!ws.ling_s2_ready) && s2_override_on;
                     // Consume one-shot pickup reset override so any genuine miss respects real S2 cooldown!
                     ling_rt.s2_reset_override_until = 0;
                     if (target_sw != nullptr) {
                         if (target_sw->from_mem && target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
                             const int li = static_cast<int>(target_sw->ent_ptr - 1ULL);
-                            ling_rt.pending_latch_idx     = li;
-                            ling_rt.pending_latch_ms      = track_now_ms;
-                            ling_rt.pending_latch_from    = ws.self_pos;
-                            ling_rt.pending_spd_ref_pos   = ws.self_pos;
-                            ling_rt.pending_spd_ref_ms    = track_now_ms;
-                            ling_rt.pending_min_dist      = target_sw->dist_m;
-                            ling_rt.pending_dash_started  = false;
-                            ling_rt.pending_hit_sword     = false;
-                            ling_rt.pending_used_override = used_ovr_now;
-                            ling_rt.pending_last_fast_ms  = 0;
+                            ling_rt.pending_latch_idx    = li;
+                            ling_rt.pending_latch_ms     = track_now_ms;
+                            ling_rt.pending_latch_from   = ws.self_pos;
+                            ling_rt.pending_last_pos     = ws.self_pos;
+                            ling_rt.pending_min_dist     = target_sw->dist_m;
+                            ling_rt.pending_dash_started = false;
+                            ling_rt.pending_hit_sword    = false;
+                            ling_rt.pending_last_move_ms = track_now_ms;
                             ling_rt.latched[li].attempts++;
                         } else if (!target_sw->from_mem && target_sw->ent_ptr >= 1ULL && target_sw->ent_ptr <= 4ULL) {
                             const int gi = static_cast<int>(target_sw->ent_ptr - 1ULL);
@@ -8188,7 +8804,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.8 · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.9 · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
