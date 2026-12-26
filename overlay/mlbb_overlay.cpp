@@ -1,4 +1,4 @@
-// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.9g External Display Host Module
+// Mobile Legends: Bang Bang (64-bit IL2CPP) Stage 4.9h External Display Host Module
 // ZERO game hooks — Read-only in PvP; Bot-Match-Only kernel BotTools (1-Hit / God / Gold) + /dev/uinput Retri
 // Shares DisplayCompositorHost.java + StudioFonts.h + byte_mem_client.hpp (EGL + GLES3 + Dear ImGui)
 
@@ -4775,7 +4775,7 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                                       const MlbbTypeCache& tc, const ModuleMaps& logic_m,
                                       const ModuleMaps& csharp_m, const ModuleMaps& unity_m, FILE* f) {
     if (!f || ws.pid <= 0) return;
-    std::fprintf(f, "\n=== Stage 4.9g Internal Ling (No-Touch) Exact ABI & Ctrl Resolver ===\n");
+    std::fprintf(f, "\n=== Stage 4.9h Internal Ling (No-Touch) Exact ABI & Ctrl Resolver ===\n");
     std::fprintf(f, "DriverCaps: HasTextPatch=%d\n", cli.HasTextPatch() ? 1 : 0);
 
     // 1. UnityMain TID + Exec segments + global-csharp-metadata.dat VMA
@@ -4929,14 +4929,17 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
         const uint64_t bmc = byte_mem::Client::UntagUserPtr(tc.cls_bm);
         uint64_t cq[40] = {};
         if (ReadDiagMem(cli, bmc, cq, sizeof(cq))) {
-            for (uint32_t fi = 10U; fi < 28U && !cls_cal_ok; ++fi) {
+            // Score EVERY candidate pointer field in Il2CppClass (+0x50..+0xE0) across 8 entries!
+            // cls+0x88 is PropertyInfo[] (~2/8 hits on get/set), whereas TRUE cls->methods (+0x90) hits 8/8!
+            int best_m_hits = 0;
+            for (uint32_t fi = 10U; fi < 28U; ++fi) {
                 if (!IsValidPtr(cq[fi])) continue;
                 const uint64_t cand_arr = byte_mem::Client::UntagUserPtr(cq[fi]);
-                uint64_t mp[4] = {};
+                uint64_t mp[8] = {};
                 if (!ReadDiagMem(cli, cand_arr, mp, sizeof(mp))) continue;
                 int hits = 0;
                 uint32_t found_j = 0;
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < 8; ++k) {
                     if (!IsValidPtr(mp[k])) continue;
                     uint64_t mq[12] = {};
                     if (!ReadDiagMem(cli, mp[k], mq, sizeof(mq))) continue;
@@ -4946,7 +4949,8 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
                         }
                     }
                 }
-                if (hits >= 2) {
+                if (hits >= 4 && hits > best_m_hits) {
+                    best_m_hits     = hits;
                     cls_methods_off = fi * 8U;
                     mi_cls_off      = found_j * 8U;
                     cls_cal_ok      = true;
@@ -5216,13 +5220,34 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
             uint64_t opt_obj = 0;
             if (ReadDiagT<uint64_t>(cli, sf + 0x78ULL, opt_obj) && IsValidPtr(opt_obj)) {
                 opt_obj = byte_mem::Client::UntagUserPtr(opt_obj);
-                uint32_t ow[32] = {};
-                if (ReadDiagMem(cli, opt_obj + 0x10ULL, ow, sizeof(ow))) {
-                    std::fprintf(f, "    CastSkill_Opt @0x%llx (+0x10..+0x8C):\n", static_cast<unsigned long long>(opt_obj));
-                    for (int row = 0; row < 32; row += 8) {
-                        std::fprintf(f, "      +0x%02X:", 0x10 + row * 4);
-                        for (int k = row; k < row + 8; ++k) std::fprintf(f, " %08X", ow[k]);
-                        std::fprintf(f, "\n");
+                uint64_t opt_cls = 0;
+                if (ReadDiagT<uint64_t>(cli, opt_obj, opt_cls) && IsValidPtr(opt_cls)) {
+                    opt_cls = byte_mem::Client::UntagUserPtr(opt_cls);
+                    std::fprintf(f, "    CastSkill_Opt @0x%llx cls=0x%llx Field Layout:\n",
+                                 static_cast<unsigned long long>(opt_obj), static_cast<unsigned long long>(opt_cls));
+                    // Auto-locate FieldInfo* array on opt_cls (+0x68..+0x90) by matching FieldInfo->parent == opt_cls!
+                    uint64_t ocq[24] = {};
+                    if (ReadDiagMem(cli, opt_cls, ocq, sizeof(ocq))) {
+                        for (uint32_t fi = 13U; fi < 20U; ++fi) {
+                            if (!IsValidPtr(ocq[fi])) continue;
+                            uint64_t f0[4] = {};
+                            if (!ReadDiagMem(cli, ocq[fi], f0, sizeof(f0))) continue;
+                            if (byte_mem::Client::UntagUserPtr(f0[2]) != opt_cls) continue;
+                            const uint64_t farr = byte_mem::Client::UntagUserPtr(ocq[fi]);
+                            std::fprintf(f, "      fields@+0x%X = 0x%llx:\n", fi * 8U, static_cast<unsigned long long>(farr));
+                            for (uint32_t fk = 0; fk < 40U; ++fk) {
+                                uint64_t fe[4] = {};
+                                if (!ReadDiagMem(cli, farr + static_cast<uint64_t>(fk) * 32ULL, fe, sizeof(fe))) break;
+                                if (byte_mem::Client::UntagUserPtr(fe[2]) != opt_cls) break;
+                                const std::string fnm = IsValidUserAddr(fe[0]) ? ReadCString(cli, fe[0], 40) : "";
+                                const int32_t foff = static_cast<int32_t>(fe[3] & 0xFFFFFFFFULL);
+                                uint8_t ftb[16] = {};
+                                const char* ftn = "?";
+                                if (IsValidPtr(fe[1]) && ReadDiagMem(cli, fe[1], ftb, 16)) ftn = Il2CppTypeEnumName(ftb[10]);
+                                std::fprintf(f, "        +0x%02X %-6s '%s'\n", foff, ftn, fnm.c_str());
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -5326,7 +5351,7 @@ static void DumpNoTouchDiscoveryProbe(const byte_mem::Client& cli, const WorldSn
             }
             if (is_upd || mname.find("NewSendSkill") != std::string::npos ||
                 mname.find("SendSkill") != std::string::npos || mname.find("SendBattleOper") != std::string::npos) {
-                DumpArm64Words(cli, "      FN_ARM64", fn, 24, f);
+                DumpArm64Words(cli, "      FN_ARM64", fn, 32, f);
             }
         }
         if (matched_in_cls == 0) {
@@ -5384,7 +5409,7 @@ static void DumpMlbbDiagnostics(const byte_mem::Client& cli, const WorldSnapshot
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
 
-    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.9g) ===\n");
+    std::fprintf(f, "=== MLBB External Kernel Diag (Stage 4.9h) ===\n");
     std::fprintf(f, "PID=%d liblogic=0x%llx(rw=%zu) libcsharp=0x%llx(rw=%zu) libunity=0x%llx\n",
                  ws.pid,
                  static_cast<unsigned long long>(logic_m.base), logic_m.rw_ranges.size(),
@@ -8953,7 +8978,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
         // 6. Bottom Status Footer Bar
         const float footMidY = bEnd.y - footH * 0.5f;
         char fLeft[96];
-        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.9g · %s", ws.status_diag.c_str());
+        std::snprintf(fLeft, sizeof(fLeft), "+ Studio 4.9h · %s", ws.status_diag.c_str());
         const ImVec2 flSz = CalcFontSz(fLeft, 12.2f * S, true);
         DrawUiText(d, ImVec2(bPos.x + 12.0f * S, footMidY - flSz.y * 0.5f), 12.2f * S, WithAlphaU32(pal.accent_soft, op), fLeft, true);
 
